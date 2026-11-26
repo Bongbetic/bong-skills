@@ -17,7 +17,7 @@ Do not turn these principles into arbitrary metrics such as line or parameter co
 
 ## 1. Scope and design
 
-- **Apply YAGNI ("You Aren't Gonna Need It").** Implement current, well-understood requirements. Omit speculative features, configuration options, and abstractions. Mention closely related, valuable extensions as optional suggestions without implementing them; ask for a decision only when it affects the current requirements or design.
+- **Apply YAGNI ("You Aren't Gonna Need It").** Implement current, well-understood requirements. Omit speculative features, configuration options, and abstractions. Mention closely related, valuable extensions as optional suggestions without implementing them; ask for a decision only when it affects the current requirements or design. Validation, error handling, and authorization for the requested behavior are part of building it; correctness and security rules do not justify adding behavior the requirements do not need, such as accepting extra input variants or showing output nobody asked for. When the requirements leave a user- or caller-visible behavior undecided, ask; when you cannot ask, keep the existing behavior or choose the option that changes it least, unless that would be insecure or incorrect, and list the alternatives in your report.
 
 - **Choose the simplest sufficient solution.** Prefer clear, explicit logic over clever code. Add complexity, including performance optimizations, only when a concrete requirement or measured evidence (profiling, production data) justifies it.
 
@@ -31,7 +31,7 @@ Do not turn these principles into arbitrary metrics such as line or parameter co
 
 ## 2. Single source of truth and duplication
 
-- **Define each piece of knowledge once.** Every constant, type, schema, configuration value, business rule, and error message has one authoritative definition. Derive or generate other representations (types from schemas, client code from API specs, documentation from code) instead of copying them by hand. When copying is unavoidable, add a check that fails when the copies diverge. Edit the source of a generated file, never its output, and regenerate.
+- **Define each piece of knowledge once.** Every constant, type, schema, configuration value, business rule, and error message has one authoritative definition. Derive or generate other representations (types from schemas, client code from API specs, documentation from code) instead of copying them by hand. When copying is unavoidable, add a check that fails when the copies diverge. Expected values written as literals in tests are independent checks, not copies. In documentation, name or link the authoritative source instead of restating its value where practical. Edit the source of a generated file, never its output, and regenerate.
 
 - **Search before writing.** Before adding a function, type, constant, or helper, search the codebase, its dependencies, and the language's standard library for an existing one. Reuse identical behavior, extend a cohesive abstraction for current requirements, and keep materially different behavior separate. Inspect existing callers before adding branches, parameters, or parallel functions.
 
@@ -90,7 +90,7 @@ Do not turn these principles into arbitrary metrics such as line or parameter co
 
   Exception: throwaway code, exploratory UI, infrastructure work, and projects without a test setup. Use the most effective risk-based verification instead and state which one you used. For a project without a test setup, also propose adding one in your report.
 
-- **Test observable behavior.** Prioritize critical business rules, boundary conditions, and failure paths. Do not couple tests to private implementation details, and do not mock the unit under test. Keep tests deterministic: control time, randomness, and network access.
+- **Test observable behavior.** Prioritize critical business rules, boundary conditions, and failure paths. Do not couple tests to private implementation details, and do not mock the unit under test. Keep tests deterministic: control time, randomness, and network access. When a change alters a constant, limit, or rule, test the boundaries it moves (for example rounding ties, limits, and overflow), not only the expectations that already existed; in a project without a test setup, verify them as the TDD exception above says.
 
 - **Use a balanced test suite.** Favor fast unit tests for focused logic, integration tests across real component boundaries, and a small set of high-value end-to-end tests for critical workflows.
 
@@ -106,7 +106,7 @@ Do not turn these principles into arbitrary metrics such as line or parameter co
 
 - **Manage dependencies conservatively.** Reuse suitable existing dependencies. Add a dependency only for a real need after checking its maintenance, security, license, compatibility, and cost. Lock versions.
 
-- **Review for impact.** During code review, check correctness, security, duplication and drift, test coverage, and operational behavior. Distinguish objective defects from optional stylistic preferences.
+- **Review for impact.** During code review, check correctness, security, duplication and drift, test coverage, and operational behavior. Distinguish objective defects from optional stylistic preferences. When a review of your own or delegated work finds objective defects that your change introduced or that sit in lines you changed, fix them before declaring the work complete, or state in your report why each remains. Report other defects it finds instead of fixing them.
 
 ## 8. Documentation and operations
 
@@ -118,7 +118,7 @@ Do not turn these principles into arbitrary metrics such as line or parameter co
 
 ## Completion checklist
 
-Before declaring coding work complete, confirm each item in your report; do not tick the boxes in this file. An item holds when every applicable rule in that section is met, or a named exception was taken and its reason stated.
+Before declaring coding work complete, end your report with one line per item below, in the form `Section N: met`, `Section N: not applicable`, `Section N: exception, <reason>`, or `Section N: not met, <what remains>`; do not tick the boxes in this file. An item holds when every applicable rule in that section is met, or a named exception was taken and its reason stated.
 
 - [ ] Section 1: Scope and design.
 - [ ] Section 2: Single source of truth and duplication.
