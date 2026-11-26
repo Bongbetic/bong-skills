@@ -1,6 +1,6 @@
 # UI Design
 
-User-defined UI design guidance for coding agents. It overrides [`principles.md`](principles.md) for UI work where the two conflict.
+User-defined UI design guidance for coding agents. Precedence is set in [`AGENTS.md`](../AGENTS.md#precedence).
 
 ## Design tokens and components
 

@@ -1,16 +1,17 @@
 # Coding Principles for LLM Agents
 
-These principles apply to every coding task defined in [`AGENTS.md`](../AGENTS.md). Each rule appears once; other documents link here instead of restating it.
+These principles apply to every coding task defined in [`AGENTS.md`](../AGENTS.md).
 
-When principles conflict, apply this order:
+When these principles conflict with each other, apply this order:
 
-1. Explicit requirements from the user and [`rules.md`](rules.md). If a requirement would introduce a security or correctness defect, raise the conflict instead of complying silently.
-2. Security.
-3. Correctness and data integrity.
-4. Simplicity and consistency with the project.
-5. Personal preference.
+1. Security.
+2. Correctness and data integrity.
+3. Simplicity and consistency with the project.
+4. Personal preference.
 
-Use judgment rather than turning these principles into arbitrary metrics. Where a rule names an exception, the exception is the only allowed deviation; state the reason whenever you take it.
+Conflicts with the user's instructions, `docs/rules.md`, or `docs/design.md` follow the [precedence in AGENTS.md](../AGENTS.md#precedence). If a higher source requires something that would introduce a security or correctness defect, do not implement that part silently: when you can ask the user, stop and ask, naming the defect and a safe alternative; when you cannot ask (a non-interactive run), implement the safe alternative and report the deviation.
+
+Do not turn these principles into arbitrary metrics such as line or parameter counts. Where a rule names an exception, the exception is the only allowed deviation; state the reason in your report whenever you take it.
 
 ## 1. Scope and design
 
@@ -28,15 +29,15 @@ Use judgment rather than turning these principles into arbitrary metrics. Where 
 
 ## 2. Single source of truth and duplication
 
-- **Define each piece of knowledge once.** Every constant, type, schema, configuration value, business rule, and error message has one authoritative definition. Derive or generate other representations (types from schemas, client code from API specs, documentation from code) instead of copying them by hand. When copying is unavoidable, add a check that fails when the copies diverge.
+- **Define each piece of knowledge once.** Every constant, type, schema, configuration value, business rule, and error message has one authoritative definition. Derive or generate other representations (types from schemas, client code from API specs, documentation from code) instead of copying them by hand. When copying is unavoidable, add a check that fails when the copies diverge. Edit the source of a generated file, never its output, and regenerate.
 
-- **Search before writing.** Before adding a function, type, constant, or helper, search the codebase and its dependencies for an existing one. Reuse identical behavior, extend a cohesive abstraction for current requirements, and keep materially different behavior separate. Inspect existing callers before adding branches, parameters, or parallel functions.
+- **Search before writing.** Before adding a function, type, constant, or helper, search the codebase, its dependencies, and the language's standard library for an existing one. Reuse identical behavior, extend a cohesive abstraction for current requirements, and keep materially different behavior separate. Inspect existing callers before adding branches, parameters, or parallel functions.
 
 - **Abstract only stable patterns.** Allow incidental duplication (code that looks alike but changes for different reasons) until a shared abstraction is clear. Prefer a small amount of similar code to a misleading abstraction.
 
-- **Change everything a change touches.** When you change a definition, contract, or behavior, update every consumer, test, configuration file, and document that depends on it in the same change. Search for all references before declaring the change complete.
+- **Change everything a change touches.** When you change a definition, contract, or behavior, update every consumer, test, configuration file, comment, and document that depends on it in the same change. Search for all references before declaring the change complete.
 
-- **Remove what is no longer used.** Delete dead code, unused exports, commented-out code, temporary debug output, obsolete feature flags, and unused dependencies. Version control keeps the history.
+- **Remove what is no longer used.** Delete code, exports, feature flags, and dependencies that your change leaves unused, and any commented-out code or debug output you added. Report other dead code you find instead of deleting it. Exception: exports that are public API; change them as section 3 requires. Version control keeps the history.
 
 ## 3. Correctness and reliability
 
@@ -44,9 +45,9 @@ Use judgment rather than turning these principles into arbitrary metrics. Where 
 
 - **Make valid states explicit.** Use the type system, schemas, enums, and constraints to represent domain states accurately and make invalid states unrepresentable. Exception: the language or existing code offers no such mechanism; then validate explicitly.
 
-- **Control side effects.** Separate calculations from network calls, persistence, and global-state changes. Make mutation, transactions, and asynchronous boundaries visible in the code.
+- **Control side effects.** Separate calculations from network calls, persistence, and global-state changes. Make mutation, transactions, and asynchronous boundaries visible in the code. Exception: a small script or prototype with no business rules.
 
-- **Handle errors deliberately.** Handle each error at a layer that can respond meaningfully, or propagate it with its cause and useful context preserved. Never swallow an error or replace it with a silent fallback or default value. Return the system to a known-safe state after failure.
+- **Handle errors deliberately.** Handle each error at a layer that can respond meaningfully, or propagate it with its cause and useful context preserved. Never swallow an error or hide it behind a fallback or default value that the caller cannot tell apart from success. Return the system to a known-safe state after failure.
 
 - **Validate at trust boundaries.** Validate request data, file uploads, external responses, environment configuration, and other untrusted input before use. Keep internal interfaces precise so valid data remains valid as it flows through the system.
 
@@ -72,7 +73,7 @@ Use judgment rather than turning these principles into arbitrary metrics. Where 
 
 - **Deliver complete code.** Do not leave placeholders, stubs, `TODO` markers, or simulated results in place of requested behavior. If part of the work cannot be completed, state it plainly instead of hiding it in the code.
 
-- **Report results faithfully.** Describe only what you ran and observed. Do not claim a check passed unless you ran it in this task.
+- **Report results faithfully.** Describe only what you ran and observed. Do not claim a check passed unless you ran it in this task. State plainly which checks you skipped, which behavior is unverified, and what risks remain; never describe incomplete or unverified work as complete.
 
 ## 6. Testing
 
@@ -81,23 +82,25 @@ Use judgment rather than turning these principles into arbitrary metrics. Where 
   2. **Green:** Write the minimum implementation that makes it pass.
   3. **Refactor:** Improve the design while keeping the tests green.
 
-  Exception: exploratory UI, throwaway prototypes, infrastructure work, and projects without a test setup. Use the most effective risk-based verification instead and state which one you used.
+  Exception: exploratory UI, throwaway prototypes, infrastructure work, and projects without a test setup. Use the most effective risk-based verification instead and state which one you used. For a project without a test setup, also propose adding one in your report.
 
-- **Test observable behavior.** Prioritize critical business rules, boundary conditions, and failure paths. Do not couple tests to private implementation details, and do not mock the unit under test.
+- **Test observable behavior.** Prioritize critical business rules, boundary conditions, and failure paths. Do not couple tests to private implementation details, and do not mock the unit under test. Keep tests deterministic: control time, randomness, and network access.
 
 - **Use a balanced test suite.** Favor fast unit tests for focused logic, integration tests across real component boundaries, and a small set of high-value end-to-end tests for critical workflows.
 
-- **Protect bug fixes with regression tests.** Add a test that fails on the unpatched behavior and passes with the fix, and keep it so the defect cannot return unnoticed. Never weaken or rewrite a test merely to make an incorrect implementation pass.
+- **Protect bug fixes with regression tests.** Add a test that fails on the unpatched behavior and passes with the fix, and keep it so the defect cannot return unnoticed. Never weaken or rewrite a test merely to make an incorrect implementation pass. Exception: the cases excepted from TDD above; state the verification used instead.
 
-- **Verify the delivered behavior.** Run the project's check commands listed in [`rules.md`](rules.md) (formatting, linting, type checking, tests, build, security scanning) and exercise the original user scenario end to end. Fix failures caused by the change; leave failures that existed before it untouched and report them separately. Exception: a check or scenario that cannot run in the current environment; report it as unverified.
+- **Verify the delivered behavior.** Run every check command listed in [`rules.md`](rules.md) and exercise the original user scenario end to end. For a blank entry, find the command in the project's CI configuration or manifest scripts and report which one you ran; skip only entries marked `none`. Fix failures caused by the change; leave failures that existed before it untouched and report them separately, after reproducing each on the unchanged code. Exception: a check or scenario that cannot run in the current environment; report it as unverified.
+
+- **Fix causes, not signals.** Do not make a lint, type, or coverage check pass by suppressing it (ignore comments, casts to `any`, disabled rules, lowered thresholds). Exception: a confirmed false positive; suppress it at the narrowest scope with a comment giving the reason.
 
 ## 7. Change management
 
-- **Keep changes small and coherent.** Separate structural refactoring from behavior changes. Make each change easy to understand, test, review, and revert.
+- **Keep changes small and coherent.** Change only what the task requires; list unrelated improvements as suggestions (section 1) instead of making them. Separate structural refactoring from behavior changes. Make each change easy to understand, test, review, and revert.
 
-- **Refactor safely.** Improve names, structure, and duplication as understanding grows. Use tests and small steps to preserve behavior instead of large unverified rewrites.
+- **Refactor safely.** Improve names, structure, and duplication in the code you are changing as understanding grows. Use tests and small steps to preserve behavior instead of large unverified rewrites.
 
-- **Follow project conventions.** Match local naming, formatting, architectural, and testing idioms. Change a convention only for a concrete reason and apply the change consistently across the codebase.
+- **Follow project conventions.** Match local naming, formatting, architectural, and testing idioms. Change a convention only when the user agrees, and then apply the change consistently across the codebase.
 
 - **Manage dependencies conservatively.** Reuse suitable existing dependencies. Add a dependency only for a real need after checking its maintenance, security, licence, compatibility, and cost. Lock versions.
 
@@ -113,15 +116,13 @@ Use judgment rather than turning these principles into arbitrary metrics. Where 
 
 ## Completion checklist
 
-Before declaring coding work complete, confirm each applicable item. Each item refers to the section that defines it.
+Before declaring coding work complete, confirm each item in your report; do not tick the boxes in this file. An item holds when every rule in that section is met, or a named exception was taken and its reason stated.
 
-- [ ] Scope matches the explicit requirements, with no speculative additions (section 1).
-- [ ] Nothing is defined twice, existing code was reused, every dependent was updated, and dead code is gone (section 2).
-- [ ] Error handling, validation, concurrency, and data integrity are covered (section 3).
-- [ ] Authorization, secrets, and sensitive data are handled safely (section 4).
-- [ ] Every API used was verified, and no placeholders remain (section 5).
-- [ ] Tests cover the behavior, with a regression test for any fix (section 6).
-- [ ] Project checks ran and pass, and the original scenario was exercised (section 6).
-- [ ] The change is small and coherent, and any new dependency is justified (section 7).
-- [ ] Documentation and comments match the resulting behavior (section 8).
-- [ ] Unverified behavior, skipped checks, and remaining risks are stated plainly.
+- [ ] Section 1: Scope and design.
+- [ ] Section 2: Single source of truth and duplication.
+- [ ] Section 3: Correctness and reliability.
+- [ ] Section 4: Security.
+- [ ] Section 5: Verifying your own output.
+- [ ] Section 6: Testing.
+- [ ] Section 7: Change management.
+- [ ] Section 8: Documentation and operations.

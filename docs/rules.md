@@ -1,10 +1,10 @@
 # Project Rules
 
-Project-specific rules for coding agents. They override [`principles.md`](principles.md) where the two conflict. Keep each rule in one place: do not restate general principles here.
+Project-specific rules for coding agents. Precedence is set in [`AGENTS.md`](../AGENTS.md#precedence).
 
 ## Check commands
 
-<!-- List the exact commands agents must run before declaring work complete. Leave a line empty if the project has no such check. -->
+<!-- List the exact commands agents must run before declaring work complete. Write `none` if the project has no such check; a blank line means not yet filled in. -->
 
 - Format:
 - Lint:
