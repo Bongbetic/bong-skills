@@ -1,0 +1,5 @@
+# Load the agent instructions read-only into every Aider session.
+read:
+  - AGENTS.md
+  - docs/rules.md
+  - docs/principles.md

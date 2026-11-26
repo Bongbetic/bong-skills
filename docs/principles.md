@@ -104,7 +104,7 @@ Do not turn these principles into arbitrary metrics such as line or parameter co
 
 - **Follow project conventions.** Match local naming, formatting, architectural, and testing idioms. Change a convention only when the user agrees, and then apply the change consistently across the codebase.
 
-- **Manage dependencies conservatively.** Reuse suitable existing dependencies. Add a dependency only for a real need after checking its maintenance, security, licence, compatibility, and cost. Lock versions.
+- **Manage dependencies conservatively.** Reuse suitable existing dependencies. Add a dependency only for a real need after checking its maintenance, security, license, compatibility, and cost. Lock versions.
 
 - **Review for impact.** During code review, check correctness, security, duplication and drift, test coverage, and operational behavior. Distinguish objective defects from optional stylistic preferences.
 
