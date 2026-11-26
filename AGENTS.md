@@ -2,33 +2,34 @@
 
 Resolve all paths in this file relative to the directory containing this `AGENTS.md`, regardless of the agent's current working directory.
 
-## Required coding principles
+## Required reading
 
-**Coding work:** At the start of every task that writes, modifies, refactors, reviews, or debugs code—including tests, scripts, migrations, configuration, and infrastructure definitions—read [`docs/princples.md`](docs/princples.md). Apply every applicable principle throughout the task, not only during the final review.
+| When | Read | Contains |
+|---|---|---|
+| Every project task | [`docs/rules.md`](docs/rules.md) | Project-specific rules and the project's check commands |
+| Every task that writes, modifies, refactors, reviews, or debugs code, including tests, scripts, migrations, configuration, and infrastructure definitions | [`docs/principles.md`](docs/principles.md) | Coding standards and the completion checklist |
+| Every task that designs, implements, or reviews UI | [`docs/design.md`](docs/design.md) | UI design guidance |
 
-`docs/princples.md` is the single source of truth for coding standards. Keep its requirements intact unless the user explicitly asks to change them.
+Read them at the start of the task and apply them throughout, not only during the final review.
 
-## Project rules
+## Precedence
 
-At the start of every project task, read [`docs/rules.md`](docs/rules.md) and apply any project-specific rules it defines.
+1. Explicit instructions from the user in the current task.
+2. [`docs/rules.md`](docs/rules.md).
+3. [`docs/design.md`](docs/design.md), for UI work.
+4. [`docs/principles.md`](docs/principles.md).
 
-## UI design
-
-At the start of every task that designs, implements, or reviews UI, read [`docs/design.md`](docs/design.md) and apply the user-defined guidance it contains.
+A higher source overrides a lower one only where they conflict. The conflict-handling rules in `docs/principles.md` still apply: raise a requirement that would introduce a security or correctness defect instead of complying silently.
 
 ## Plans
 
-Store all plan files in [`docs/plans/`](docs/plans/).
+Store plan files in [`docs/plans/`](docs/plans/), named `YYYY-MM-DD-short-topic.md`.
 
-## Required completion gate
+## Completion gate
 
-Before presenting coding work as complete:
-
-1. Evaluate every item in the document's **Completion checklist** and every other principle applicable to the change.
-2. Run the relevant project checks and exercise the original scenario end to end where feasible.
-3. Resolve failures within the requested scope. Preserve unrelated existing failures and identify them separately.
-4. State plainly any required check that could not be run, any unresolved failure, and any unverified behavior. Incomplete or unverified work must not be described as complete.
+Do not present coding work as complete until every applicable item in the **Completion checklist** of [`docs/principles.md`](docs/principles.md) holds. Incomplete or unverified work must not be described as complete.
 
 ## Maintenance
 
-When coding principles change, update `docs/princples.md` rather than duplicating detailed rules in agent entry points. `CLAUDE.md` is a symbolic link to this file. For agents with other instruction-file conventions, use a thin reference to `AGENTS.md`; for agents without project-instruction support, include `AGENTS.md` in the initial project context.
+- Each rule lives in exactly one file: coding standards in `docs/principles.md`, project rules and check commands in `docs/rules.md`, UI guidance in `docs/design.md`. This file only routes to them; do not copy rules into it.
+- `CLAUDE.md` is a symbolic link to this file. For agents with other instruction-file conventions, add a thin reference to `AGENTS.md`; for agents without project-instruction support, include `AGENTS.md` in the initial project context.
