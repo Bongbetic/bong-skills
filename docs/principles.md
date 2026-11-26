@@ -74,6 +74,7 @@ Do not turn these principles into arbitrary metrics such as line or parameter co
 - **Verify every API you use.** Confirm that each library function, option, flag, and version you rely on exists, by reading the installed source, its type definitions, or its official documentation. Do not write code against an API recalled from memory without checking it.
 
 - **Deliver complete code.** Do not leave placeholders, stubs, `TODO` markers, or simulated results in place of requested behavior.
+
 - **Verify the delivered behavior.** Run every check command listed in [`docs/rules.md`](rules.md) and exercise the original user scenario end to end. For a blank entry, use the matching command from the project's CI configuration or manifest scripts, or skip the check if there is none; always skip entries marked `none`. Fix failures caused by the change. Leave failures that existed before it untouched, after reproducing each on the unchanged code. Exception: a check or scenario that cannot run in the current environment.
 
 - **Fix causes, not signals.** Do not make a lint, type, or coverage check pass by suppressing it (ignore comments, casts to `any`, disabled rules, lowered thresholds). Exception: a confirmed false positive; suppress it at the narrowest scope with a comment giving the reason.
