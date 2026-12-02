@@ -14,4 +14,5 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - run: sh scripts/check-principles.sh
+      # Fails when docs/principles.md differs from the checksum recorded by the template.
+      - run: sha256sum --check docs/principles.md.sha256

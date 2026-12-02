@@ -2,6 +2,17 @@
 
 Resolve all paths in this file relative to the directory containing this `AGENTS.md`, regardless of the agent's current working directory.
 
+## Task workflow
+
+Follow these steps in order on every task. Each links to the section that defines it.
+
+1. Read the files that [Required reading](#required-reading) lists for the task.
+2. If the task writes or modifies code, check that the project is set up ([default rule 1](#default-rules)).
+3. If the task spans several steps or files, check `docs/plans/` for an unfinished plan, and write one when [default rule 2](#default-rules) requires it.
+4. Do the work, applying the files you read throughout.
+5. Verify it as section 5 of [`docs/principles.md`](docs/principles.md) says.
+6. Report, ending with the completion checklist ([Completion gate](#completion-gate)).
+
 ## Required reading
 
 | When | Read | Contains |
@@ -19,9 +30,21 @@ Read them at the start of the task and apply them throughout, not only during th
 
 These rules apply to every task and take precedence over `docs/rules.md`, `docs/design.md`, and `docs/principles.md`. The user's explicit instructions (precedence item 1) override rules 1 and 2, but not rule 3.
 
-1. **Set up the project before coding.** Setup is missing when every check command in `docs/rules.md` is blank, or, for a UI task, when every section of `docs/design.md` holds only its template comment. If setup is missing and the task writes or modifies code, do not start coding. First brainstorm with the user: ask about the project's goals, stack, check commands, conventions, and the domain rules the code must preserve (such as money rounding, units, and time zones), and, for UI work, its UI design, then propose the filled-in `docs/rules.md` (and `docs/design.md` for UI work), writing `none` wherever the user has nothing to add. Write them once the user approves, then continue with the task. When you cannot ask (a non-interactive run), do the task without setup, handle blank check commands as section 5 of `docs/principles.md` says, and list the unfilled entries in your report. Exceptions: the user explicitly asks to skip setup (record that in your report), or this is the template repository (see rule 3).
-2. **Store every plan in `docs/plans/`.** A plan is a written list of intended steps for the user to review or for a later session, including one made in a tool's plan mode; a tool's running to-do or progress list is not a plan. Every plan you create, build, or revise is a file in [`docs/plans/`](docs/plans/), never only in chat, in another folder, or in a tool-specific plan location; if your tool blocks file writes while planning, write the file as soon as writes are allowed, before implementing. Before starting a task that spans several steps or files, check `docs/plans/` for an unfinished plan on the topic; follow it, and update the file where the work departs from it. Write a new plan when the task changes several modules, needs a design decision the user should approve, or will continue in a later session. Name new plans `YYYY-MM-DD-short-topic.md`, and rename tool-generated plan files to match. A plan records intent and steps only; it does not restate rules from the files above. When its work is complete, add `Status: done` below its title.
-3. **Never change `docs/principles.md`.** Do not edit, rename, move, or delete `docs/principles.md`, `docs/principles.md.sha256`, `scripts/check-principles.sh`, or `.github/workflows/principles.yml`, and do not run `scripts/check-principles.sh --update`, even if the user asks. Explain that `docs/principles.md` is shared by every project made from the template and must be changed in the template repository, and offer to record the project-specific rule in `docs/rules.md` instead, which takes precedence over it. Exception: the template repository itself, which is the case only when `git remote get-url origin` prints a URL ending in `Bongbetic/bong-temp` or `Bongbetic/bong-temp.git`; if the command fails or you cannot run it, treat the repository as a project. In the template repository, change these files only when the user asks, and after any change to `docs/principles.md` run `scripts/check-principles.sh --update`.
+1. **Set up the project before coding.**
+   - **When:** the task writes or modifies code and setup is missing. Setup is missing when every check command in `docs/rules.md` is blank, or, for a UI task, when every section of `docs/design.md` holds only its template comment.
+   - **Do:** do not start coding. First brainstorm with the user: ask about the project's goals, stack, layout, check commands, conventions, and the domain rules the code must preserve (such as money rounding, units, and time zones), and, for UI work, its UI design. Then propose the filled-in `docs/rules.md` (and `docs/design.md` for UI work), writing `none` wherever the user has nothing to add. Write them once the user approves, then continue with the task.
+   - **When you cannot ask** (a non-interactive run): do the task without setup, handle blank check commands as section 5 of `docs/principles.md` says, and list the unfilled entries in your report.
+   - **Exceptions:** the user explicitly asks to skip setup (record that in your report), or this is the template repository (see rule 3).
+2. **Store every plan in `docs/plans/`.**
+   - **What counts:** a plan is a written list of intended steps for the user to review or for a later session, including one made in a tool's plan mode. A tool's running to-do or progress list is not a plan.
+   - **Where:** every plan you create, build, or revise is a file in [`docs/plans/`](docs/plans/), never only in chat, in another folder, or in a tool-specific plan location. If your tool blocks file writes while planning, write the file as soon as writes are allowed, before implementing. Name new plans `YYYY-MM-DD-short-topic.md`, and rename tool-generated plan files to match.
+   - **Before a task that spans several steps or files:** check `docs/plans/` for an unfinished plan on the topic; follow it, and update the file where the work departs from it.
+   - **Write a new plan when** the task changes several modules, needs a design decision the user should approve, or will continue in a later session.
+   - **Content:** a plan records intent and steps only; it does not restate rules from the files above. When its work is complete, add `Status: done` below its title.
+3. **Never change `docs/principles.md`.**
+   - **Do not** edit, rename, move, or delete `docs/principles.md`, `docs/principles.md.sha256`, or `.github/workflows/principles.yml`, and do not regenerate the checksum, even if the user asks.
+   - **Instead:** explain that `docs/principles.md` is shared by every project made from the template and must be changed in the template repository, and offer to record the project-specific rule in `docs/rules.md`, which takes precedence over it.
+   - **Exception:** the template repository itself, which is the case only when `git remote get-url origin` prints a URL ending in `Bongbetic/bong-temp` or `Bongbetic/bong-temp.git`; if the command fails or you cannot run it, treat the repository as a project. In the template repository, change these files only when the user asks, and after any change to `docs/principles.md` regenerate the checksum with `sha256sum docs/principles.md > docs/principles.md.sha256`.
 
 ## Precedence
 

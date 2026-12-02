@@ -1,6 +1,6 @@
 # Repo cleanup and documentation improvements
 
-Status: awaiting approval; nothing below is implemented yet.
+Status: done
 
 ## Goal
 
@@ -10,7 +10,7 @@ Make the template smaller and more uniform, and raise how reliably agents follow
 
 1. Delete `opencode.json`. opencode still reads `AGENTS.md` and follows its **Required reading** table, like Codex and Cursor.
 2. Delete `scripts/check-principles.sh` and the `scripts/` folder. Replace it in `.github/workflows/principles.yml` with `sha256sum -c docs/principles.md.sha256`; the checksum file is already in that format. The update command becomes `sha256sum docs/principles.md > docs/principles.md.sha256`.
-3. Decision needed: delete `.gemini/settings.json` and `.aider.conf.yml` too (Gemini CLI and Aider then stop loading the instructions automatically), or keep them.
+3. Delete `.gemini/settings.json` and `.aider.conf.yml` too (decided by the user); Gemini CLI and Aider then stop loading the instructions automatically.
 4. Keep `CLAUDE.md`, `.claude/settings.json`, `.gitattributes` (minus the script line), `.github/workflows/principles.yml`.
 5. Update every reference to the removed files: `AGENTS.md` default rule 3, `README.md` (Files table, Supported agents, notes, lock section), `.gitattributes`.
 
@@ -30,7 +30,7 @@ Make the template smaller and more uniform, and raise how reliably agents follow
 2. Add "Understand before changing": read the code being changed, its callers, and its tests before editing. Today this is required only for bug fixes and new helpers.
 3. Add to section 6: tests are maintained code (name states the behaviour, one behaviour per test, expected values not computed by the code under test).
 4. Add to section 7: one logical change per commit, with a message that states the reason.
-5. Tighten wording where a bullet repeats another; no rule removed.
+5. Dropped: no existing bullet was reworded, to keep the change to the locked file minimal.
 
 ## E. `README.md`
 

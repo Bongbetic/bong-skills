@@ -17,6 +17,8 @@ Do not turn these principles into arbitrary metrics such as line or parameter co
 
 ## 1. Scope and design
 
+- **Understand before changing.** Before editing, read the code you will change, its callers, and its tests, so the change fits how the code is used and you know what depends on it.
+
 - **Apply YAGNI ("You Aren't Gonna Need It").** Implement current, well-understood requirements. Omit speculative features, configuration options, and abstractions. Mention closely related, valuable extensions as optional suggestions without implementing them; ask for a decision only when it affects the current requirements or design. Validation, error handling, and authorization for the requested behavior are part of building it; correctness and security rules do not justify adding behavior the requirements do not need, such as accepting extra input variants or showing output nobody asked for. When the requirements leave a user- or caller-visible behavior undecided, ask; when you cannot ask, keep the existing behavior or choose the option that changes it least, unless that would be insecure or incorrect, and list the alternatives in your report.
 
 - **Choose the simplest sufficient solution.** Prefer clear, explicit logic over clever code. Add complexity, including performance optimizations, only when a concrete requirement or measured evidence (profiling, production data) justifies it.
@@ -92,6 +94,8 @@ Do not turn these principles into arbitrary metrics such as line or parameter co
 
 - **Test observable behavior.** Prioritize critical business rules, boundary conditions, and failure paths. Do not couple tests to private implementation details, and do not mock the unit under test. Keep tests deterministic: control time, randomness, and network access. When a change alters a constant, limit, or rule, test the boundaries it moves (for example rounding ties, limits, and overflow), not only the expectations that already existed; in a project without a test setup, verify them as the TDD exception above says.
 
+- **Write tests to be maintained.** Name each test for the behavior it checks, and check one behavior per test, so a failure says what broke. Write expected values as literals; do not compute them with the code under test.
+
 - **Use a balanced test suite.** Favor fast unit tests for focused logic, integration tests across real component boundaries, and a small set of high-value end-to-end tests for critical workflows.
 
 - **Keep regression tests.** Keep the failing test written for a bug fix (the red step above) so the defect cannot return unnoticed. Never weaken or rewrite a test merely to make an incorrect implementation pass.
@@ -99,6 +103,8 @@ Do not turn these principles into arbitrary metrics such as line or parameter co
 ## 7. Change management
 
 - **Keep changes small and coherent.** Change only what the task requires; list unrelated improvements as suggestions (section 1) instead of making them. Separate structural refactoring from behavior changes. Make each change easy to understand, test, review, and revert.
+
+- **Commit one logical change at a time.** When you commit, give each commit one coherent change and a message that states what changed and why, in the project's commit format.
 
 - **Refactor safely.** Improve names, structure, and duplication in the code you are changing as understanding grows. Use tests and small steps to preserve behavior instead of large unverified rewrites.
 
@@ -118,7 +124,7 @@ Do not turn these principles into arbitrary metrics such as line or parameter co
 
 ## Completion checklist
 
-Before declaring coding work complete, end your report with one line per item below, in the form `Section N: met`, `Section N: not applicable`, `Section N: exception, <reason>`, or `Section N: not met, <what remains>`; do not tick the boxes in this file. An item holds when every applicable rule in that section is met, or a named exception was taken and its reason stated.
+Before declaring coding work complete, end your report with one line per item below, in the form `Section N: met, <evidence>`, `Section N: not applicable`, `Section N: exception, <reason>`, or `Section N: not met, <what remains>`; do not tick the boxes in this file. Evidence is a few words naming what you did or observed in this task that shows the section holds; for sections 5 and 6, name the commands you ran and their results. An item holds when every applicable rule in that section is met, or a named exception was taken and its reason stated.
 
 - [ ] Section 1: Scope and design.
 - [ ] Section 2: Single source of truth and duplication.
