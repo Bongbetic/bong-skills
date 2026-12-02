@@ -1,4 +1,3 @@
 # Keep these files byte-identical on every platform so the checksum check matches.
 docs/principles.md text eol=lf
 docs/principles.md.sha256 text eol=lf
-scripts/check-principles.sh text eol=lf
