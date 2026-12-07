@@ -193,7 +193,7 @@ Then T23: one real run of setup, plan and orchestrate on a throwaway repository.
 
 ## Task list
 
-- [ ] T1 Split tests, add CLI test helper
+- [x] T1 Split tests, add CLI test helper
 - [ ] T2 Common: state lock, config validation, id validation, compact output
 - [ ] T3 Confirm host tool names, write host-tools reference
 - [ ] T4 Tracker: ticket states, `blocked`, paging, brief output
