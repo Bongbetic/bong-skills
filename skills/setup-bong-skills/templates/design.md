@@ -2,7 +2,7 @@
 
 Status: pending
 
-<!-- Set Status to `none` for projects without a GUI, or lock this file after `bong-prototype` approval. -->
+<!-- pending: template value until a prototype is approved. active: set by bong-prototype when it locks the approved prototype here. none: set by setup-bong-skills for a project with no GUI. -->
 
 ## Approved Prototype
 

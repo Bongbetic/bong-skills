@@ -30,7 +30,7 @@ Set any workflow state with one command: `python3 .bong/scripts/bong_tracker.py 
 | `needs-grilling` | ambiguous, needs user decisions, or cannot be done without breaking a rule |
 | `closed` | not set by `ticket-state`: run `python3 .bong/scripts/bong_tracker.py ticket-close <id> --verified` once both evidence files pass |
 
-- One workflow label at a time. `ticket-state` removes the other state labels in the same edit.
+- One workflow label at a time. `ticket-state` removes the other state labels and `needs-triage` in the same edit.
 - Flow commands set states too: `gate-ticket` sets `in-review` on pass; `release-ticket <T> --to` sets `ready-for-agent` or `blocked`.
 - A `blocked` ticket keeps its Touches lock: an overlapping ticket stays deferred.
 - `finish-spec` sets `awaiting-merge` on the parent spec issue. A person merges the pull request. Never merge it yourself.
@@ -39,20 +39,23 @@ Set any workflow state with one command: `python3 .bong/scripts/bong_tracker.py 
 
 Both files live in `.bong/handoffs/`.
 
-- `ticket-<T>-checks.json`: `{"ticket", "head_sha", "status": "pass"|"fail", "results": [{"name", "cmd", "exit", "tail"}]}`. `tail` holds at most 20 lines, and only for a failed check. A rule check has `name` `rule:R<n>`.
-- `ticket-<T>-review.md`: line 1 is exactly `Verdict: PASS` or `Verdict: BLOCKED`; line 2 is `Head: <sha>`; line 3 is `Rules: R1 ok, R4 fail`, naming every applying `must` rule with `ok` or `fail` (`Rules: none` when no rule applies).
-- Evidence is valid only for the current head commit of `bong/ticket-<T>`. A new commit makes both files stale.
-- `ticket-close --verified` refuses when a file is missing, is not a pass, is for another head, has no `Rules:` line, or has a `fail` on that line.
+- `ticket-<T>-checks.json`: `{"ticket", "head_sha", "status": "pass"|"fail", "results": [{"name", "cmd", "exit", "tail"}], "gate", "dirty"}`. `tail` holds at most 20 lines, failed checks only. A rule check has `name` `rule:R<n>`.
+- Only a `gate-ticket` file (`"gate": true`, `"dirty": false`) counts. A direct `run-checks` file does not, for `land-ticket` or `ticket-close`.
+- `ticket-<T>-review.md`: line 1 is exactly `Verdict: PASS` or `Verdict: BLOCKED`; line 2 is `Head: <sha>`; line 3 is `Rules: R1 ok, R4 fail`, naming each applying `must` rule `ok` or `fail` (`Rules: none` when no rule applies). A rule id listed twice is refused.
+- Evidence is valid only for the current head commit of `bong/ticket-<T>`. Any later commit makes both files stale.
+- `land-ticket` and `ticket-close --verified` refuse when a file is missing, is not a pass, is for another head, has no `Rules:` line, or has a `fail` on that line. They also refuse on a rules-file error and, for applying `must` rules, on a rule id missing from `Rules:` or a `check` rule with no passing `rule:<ID>` result.
+- `land-ticket` rechecks Touches, then merges exactly the reviewed commit.
 - `--no-evidence "<reason>"` skips that check; the reason goes in the closing comment.
+- `gate-ticket` and `close-wave` skip `e2e`; run it once at the end: `python3 .bong/scripts/bong_worktree.py run-checks <N> --spec`.
 
 ## Project rules
 
-- Format: `- R<n> [must|should] <text> | applies: <glob> | check: <command>`. `applies` and `check` are optional. No `applies` means every ticket.
+- Format: `- R<n> [must|should] <text> | applies: <glob> | check: <command>`. `applies` and `check` are optional. No `applies` means every ticket. Checks and Verification run without a shell; wrap shell syntax as `sh -c '...'`.
 - Limits: 30 rules; 160 characters of text per rule.
-- Rules live in the `Rules` section of `docs/rules.md`. Read them from the main checkout, never from a ticket branch.
+- Rules live in the `Rules` section of `docs/rules.md`. Run the scripts and read the rules from the main checkout, never a ticket branch.
 - Only the user changes rules.
-- Protected files: `docs/rules.md`, `docs/principles.md`, `AGENTS.md`, `.bong/config.json`. A ticket may edit one only when its Touches names that exact file. A glob does not unlock them.
-- `start-ticket` returns the text of each applying `must` rule. The Orchestrator pastes that text into the worker brief.
-- `gate-ticket` runs each applying rule's `check` command. A `fail`, or a missing rule id, blocks `land-ticket` and `ticket-close`.
+- Protected paths: `docs/rules.md`, `docs/principles.md`, `AGENTS.md`, `CLAUDE.md`, `.bong/config.json`, and every file under `.bong/scripts/` and `.bong/refs/`. A ticket may change one only when its Touches names that exact file; a glob does not unlock it.
+- `start-ticket` returns the text of each applying `must` rule; the Orchestrator pastes it into the worker brief. It records Touches and Verification. If they change, `gate-ticket` and `land-ticket` refuse until the Orchestrator accepts the change with `python3 .bong/scripts/bong_flow.py start-ticket <N> <T> --refresh`. Workers never edit issues.
+- `gate-ticket` runs each applying rule's `check` command. A `fail` blocks `land-ticket` and `ticket-close`.
 - A ticket that cannot be done without breaking a rule goes to `needs-grilling`.
 - Precedence: user instruction for the task, then project rules, then `docs/design.md`, then `docs/principles.md`. A rule that names a principle's id switches that principle off.
