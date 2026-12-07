@@ -302,8 +302,8 @@ def _segments_overlap(segs_a: tuple[str, ...], segs_b: tuple[str, ...]) -> bool:
     return _dp(0, 0)
 
 
-def _is_empty_entry(pattern: str) -> bool:
-    """True for a pattern that normalises to no path segment ('/', './', blank, '.'). Only '**' matches all."""
+def matches_no_path(pattern: str) -> bool:
+    """True for a Touches entry that normalises to no path segment ('/', './', blank, '.'). Only '**' matches all."""
     return not _split_segments(pattern)
 
 
@@ -358,7 +358,7 @@ def paths_conflict(touches_a: list[str] | tuple[str, ...], touches_b: list[str] 
     A Touches entry that matches no path cannot be checked for overlap, so a ticket that has one conflicts
     with every other ticket: two tickets must never run in parallel on files they might share.
     """
-    if any(_is_empty_entry(p) for p in (*touches_a, *touches_b)):
+    if any(matches_no_path(p) for p in (*touches_a, *touches_b)):
         return True
     list_a = [normalize_pattern(p) for p in touches_a]
     list_b = [normalize_pattern(p) for p in touches_b]
@@ -478,6 +478,11 @@ _REVIEW_HEAD_MIN_CHARS = 7
 def checks_evidence_path(repo_root: Path, ticket_id: str | int) -> Path:
     """Path of the checks evidence file for a ticket (written by run-checks)."""
     return repo_root / HANDOFFS_DIR / f"ticket-{validate_id(ticket_id)}-checks.json"
+
+
+def worker_handoff_path(repo_root: Path, ticket_id: str | int) -> Path:
+    """Path of the worker's handoff file for a ticket, in the main checkout's handoffs directory."""
+    return repo_root / HANDOFFS_DIR / f"ticket-{validate_id(ticket_id)}-worker.md"
 
 
 def review_evidence_path(repo_root: Path, ticket_id: str | int) -> Path:

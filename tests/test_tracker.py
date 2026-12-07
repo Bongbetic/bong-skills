@@ -1468,13 +1468,17 @@ def _rev(repo: Path, ref: str) -> str:
 
 
 # The record gate-ticket writes: a clean gate run ("dirty": false, "gate": true) is required by evidence_problems.
-def checks_text(head_sha: str, status: str = "pass") -> str:
+def checks_text(head_sha: str, status: str = "pass", rules: list[str] | None = None) -> str:
     record = {"ticket": "7", "head_sha": head_sha, "status": status, "results": [], "dirty": False, "gate": True}
+    if rules is not None:
+        record["rules"] = rules
     return json.dumps(record) + "\n"
 
 
-def checks_with_results(head_sha: str, results: list[dict]) -> str:
+def checks_with_results(head_sha: str, results: list[dict], rules: list[str] | None = None) -> str:
     record = {"ticket": "7", "head_sha": head_sha, "status": "pass", "results": results, "dirty": False, "gate": True}
+    if rules is not None:
+        record["rules"] = rules
     return json.dumps(record) + "\n"
 
 
@@ -1514,8 +1518,11 @@ CLOSE_CMD = ["gh", "issue", "close", "7", "-R", "Bongbetic/demo"]
 
 
 class TestTicketCloseEvidence(unittest.TestCase):
-    def _repo(self, *, branch: bool = True) -> Path:
-        """Temporary repository on main; with branch, bong/ticket-7 holds one commit on top of main."""
+    def _repo(self, *, branch: bool = True, landed: bool = True) -> Path:
+        """Temporary repository on main; with branch, bong/ticket-7 holds one commit on top of main.
+
+        With landed (the default), bong/spec-42 contains the ticket head, as land-ticket leaves it.
+        """
         repo = make_repo()
         self.addCleanup(shutil.rmtree, repo, ignore_errors=True)
         if branch:
@@ -1524,6 +1531,8 @@ class TestTicketCloseEvidence(unittest.TestCase):
             _git(repo, "add", "feature.txt")
             _git(repo, "commit", "-q", "-m", "ticket 7")
             _git(repo, "checkout", "-q", "main")
+            if landed:
+                _git(repo, "branch", "bong/spec-42", "bong/ticket-7")
         return repo
 
     def _write_evidence(self, repo: Path, checks: str | None, review: str | None) -> None:
@@ -1846,6 +1855,55 @@ class TestTicketCloseEvidence(unittest.TestCase):
         self.assertEqual(result["evidence"], "skipped")
         spy.assert_not_called()
         self.assertIn(CLOSE_CMD, _writes(fake.calls))
+
+    def test_unlanded_ticket_with_valid_evidence_is_refused(self) -> None:
+        repo = self._repo(landed=False)
+        self._write_passing(repo)
+        fake = CloseFake()
+        with self.assertRaises(bong_tracker.EvidenceError) as ctx:
+            self._close(fake, repo)
+        self.assertEqual(ctx.exception.problems, ["ticket branch is not merged into its spec branch; run land-ticket"])
+        self.assertEqual(_writes(fake.calls), [])
+
+    def test_no_evidence_closes_an_unlanded_ticket(self) -> None:
+        repo = self._repo(landed=False)
+        fake = CloseFake()
+        result = self._close(fake, repo, no_evidence="prototype approved")
+        self.assertEqual(result["evidence"], "skipped")
+        self.assertIn(CLOSE_CMD, _writes(fake.calls))
+
+    def test_rule_added_after_the_gate_does_not_block_a_landed_ticket(self) -> None:
+        cases = (
+            ("without a check", "- R7 [must] Added later"),
+            ("with a check", "- R7 [must] Added later | check: make lint"),
+        )
+        for name, rule_line in cases:
+            with self.subTest(case=name):
+                repo = self._repo()
+                head = _rev(repo, "bong/ticket-7")
+                self._write_evidence(repo, checks_text(head, rules=[]), review_text(head))
+                self._write_rules(repo, rule_line)
+                fake = CloseFake()
+                fake.views[7] = make_issue(7, READY, "src/a.py")
+                result = self._close(fake, repo)
+                self.assertEqual(result["evidence"], "checked")
+                self.assertEqual(_writes(fake.calls), [CLOSE_CMD])
+
+    def test_rule_in_force_at_the_gate_with_a_fail_still_refuses_the_close(self) -> None:
+        repo = self._repo()
+        head = _rev(repo, "bong/ticket-7")
+        self._write_rules(repo, "- R3 [must] No forbidden file | check: test ! -e forbidden.txt")
+        results = [{"name": "rule:R3", "cmd": "test ! -e forbidden.txt", "exit": 0, "tail": ""}]
+        checks = checks_with_results(head, results, rules=["R3"])
+        self._write_evidence(repo, checks, review_text(head, rules_line="Rules: R3 fail"))
+        fake = CloseFake()
+        fake.views[7] = make_issue(7, READY, "src/a.py")
+        with self.assertRaises(bong_tracker.EvidenceError) as ctx:
+            self._close(fake, repo)
+        self.assertEqual(
+            ctx.exception.problems, ["review file .bong/handoffs/ticket-7-review.md marks rule R3 as fail"]
+        )
+        self.assertEqual(_writes(fake.calls), [])
 
 
 PLATFORMS = ("github", "gitea", "gitlab")
@@ -2185,6 +2243,7 @@ class TestTrackerCliPerPlatform(CliTestCase):
         _git(repo, "add", "feature.txt")
         _git(repo, "commit", "-q", "-m", "ticket 7")
         head = _rev(repo, "bong/ticket-7")
+        _git(repo, "branch", "bong/spec-42", "bong/ticket-7")
         _git(repo, "checkout", "-q", "main")
         (repo / ".bong" / "handoffs").mkdir()
         (repo / CHECKS_FILE).write_text(checks_text(head), encoding="utf-8")

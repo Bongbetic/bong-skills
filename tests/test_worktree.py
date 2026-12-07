@@ -620,6 +620,19 @@ class TestRunChecks(_RepoTestCase):
         self.assertIs(result["gate"], True)
         self.assertIs(self._evidence("ticket-101-checks.json")["gate"], True)
 
+    def test_record_fields_are_written_into_the_gate_evidence_and_plain_runs_keep_the_base_keys(self) -> None:
+        self._ticket("101")
+        self._write_config({"test": _py("import sys; sys.exit(0)")})
+        brief = {"touches": ["src/a.py"], "verification": ""}
+        bong_worktree.run_checks("42", "101", self.repo, gate=True, record_fields={"brief": brief, "rules": ["R1"]})
+        record = self._evidence("ticket-101-checks.json")
+        self.assertEqual(sorted(record), ["brief", "dirty", "gate", "head_sha", "results", "rules", "status", "ticket"])
+        self.assertEqual(record["brief"], {"touches": ["src/a.py"], "verification": ""})
+        self.assertEqual(record["rules"], ["R1"])
+        bong_worktree.run_checks("42", "101", self.repo)
+        plain = ["dirty", "gate", "head_sha", "results", "status", "ticket"]
+        self.assertEqual(sorted(self._evidence("ticket-101-checks.json")), plain)
+
     def test_dirty_flag_is_false_when_check_creates_files_in_worktree(self) -> None:
         wt = self._ticket("101")
         self._write_config({"test": _py("open('made.txt', 'w').write('x')")})

@@ -102,6 +102,13 @@ class TestEmptyTouchesEntries(unittest.TestCase):
                 self.assertFalse(bong_common.patterns_overlap(pattern, "**"))
                 self.assertFalse(bong_common.patterns_overlap(pattern, "src/**"))
 
+    def test_matches_no_path_is_true_for_each_empty_entry_only(self) -> None:
+        for pattern in self.EMPTY_ENTRIES:
+            with self.subTest(pattern=pattern):
+                self.assertTrue(bong_common.matches_no_path(pattern))
+        self.assertFalse(bong_common.matches_no_path("**"))
+        self.assertFalse(bong_common.matches_no_path("src/**"))
+
     def test_explicit_double_star_and_directory_globs_are_unchanged(self) -> None:
         self.assertTrue(bong_common.pattern_matches_file("**", "src/a.py"))
         self.assertTrue(bong_common.pattern_matches_file("src/**", "src/a.py"))
@@ -493,6 +500,12 @@ class TestEvidencePaths(unittest.TestCase):
     def test_bad_ticket_id_is_rejected(self) -> None:
         with self.assertRaisesRegex(ValueError, "invalid id"):
             bong_common.checks_evidence_path(Path("/repo"), "../7")
+
+    def test_worker_handoff_path_is_the_worker_file_under_handoffs(self) -> None:
+        self.assertEqual(
+            bong_common.worker_handoff_path(Path("/repo"), "#7"),
+            Path("/repo/.bong/handoffs/ticket-7-worker.md"),
+        )
 
 
 class TestParseReviewEvidence(unittest.TestCase):

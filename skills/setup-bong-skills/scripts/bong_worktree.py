@@ -583,6 +583,7 @@ def run_checks(
     named_cmds: list[tuple[str, str]] | None = None,
     exclude: list[str] | None = None,
     gate: bool = False,
+    record_fields: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run the configured checks, then named_cmds, then extra_cmds, in a ticket or spec worktree.
 
@@ -590,7 +591,8 @@ def run_checks(
     .bong/worktrees/ticket-<ticket_id>. spec=True (ticket_id None) runs in
     .bong/worktrees/spec-<parent_id>, created when missing. The evidence object is written under
     <repo_root>/.bong/handoffs and returned with its path in "evidence_path". gate=True marks the record
-    as written by gate-ticket; only bong_flow.gate_ticket passes it.
+    as written by gate-ticket; only bong_flow.gate_ticket passes it. record_fields are keys added to the
+    evidence object, such as the brief and rule ids gate-ticket records.
     """
     pid = validate_id(parent_id)
     if spec and ticket_id is not None:
@@ -616,6 +618,7 @@ def run_checks(
     timeout = _check_timeout_s(config)
     results = [_run_one(name, cmd, cwd, timeout) for name, cmd in selected]
     record = _checks_record(label, head_sha, results, dirty, gate)
+    record.update(record_fields or {})
     evidence_path = repo_root / ".bong" / "handoffs" / f"{stem}-checks.json"
     save_json_atomic(evidence_path, record)
     return {**record, "evidence_path": str(evidence_path)}

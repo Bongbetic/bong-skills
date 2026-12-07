@@ -1289,21 +1289,29 @@ class EvidenceError(ValueError):
 def _rule_evidence_problems(config: dict[str, Any], repo_root: Path, tid: str, head: str) -> list[str]:
     """Problems that block closing a ticket at head: the rules file, the evidence files and the rule results.
 
-    This is the check land-ticket and close-wave make (bong_flow), read from the main checkout's rules.
+    This is the check land-ticket and close-wave make (bong_flow), read from the main checkout's rules. Only the
+    must rules the ticket's gate ran under bind the rule results (see bong_flow._close_bound_rules).
     """
     # bong_flow imports this module when it loads, so it is imported here, when both are loaded.
     import bong_flow
 
     parsed = bong_flow.load_rules(repo_root)
     try:
-        applied = bong_flow._ticket_applying_must(config, repo_root, int(tid), parsed)
+        applied = bong_flow._close_bound_rules(
+            repo_root, int(tid), bong_flow._ticket_applying_must(config, repo_root, int(tid), parsed)
+        )
     except (RuntimeError, ValueError, OSError) as exc:
         return [f"cannot read ticket #{tid} for its Touches: {bong_flow._one_line(exc)}"]
     return bong_flow._ticket_evidence_problems(repo_root, int(tid), head, parsed, applied)
 
 
+def _in_spec_branch(repo_root: Path, head: str) -> bool:
+    """True when a local bong/spec-* branch contains the commit, so land-ticket has merged the ticket there."""
+    return bool(run_cmd(["git", "branch", "--list", "bong/spec-*", "--contains", head], cwd=repo_root).stdout.strip())
+
+
 def _check_ticket_evidence(config: dict[str, Any], repo_root: Path, tid: str) -> str:
-    """Return the head of bong/ticket-<tid> when its evidence and rule results pass; raise EvidenceError otherwise."""
+    """Return the head of bong/ticket-<tid> when its evidence, rule results and landing pass; raise EvidenceError."""
     branch = f"bong/ticket-{tid}"
     if not _ref_exists(repo_root, f"refs/heads/{branch}"):
         raise EvidenceError(
@@ -1314,6 +1322,8 @@ def _check_ticket_evidence(config: dict[str, Any], repo_root: Path, tid: str) ->
     problems = _rule_evidence_problems(config, repo_root, tid, head)
     if problems:
         raise EvidenceError(tid, problems)
+    if not _in_spec_branch(repo_root, head):
+        raise EvidenceError(tid, ["ticket branch is not merged into its spec branch; run land-ticket"])
     return head
 
 

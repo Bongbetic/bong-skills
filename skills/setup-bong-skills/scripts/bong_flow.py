@@ -35,11 +35,13 @@ from bong_common import (
     find_repo_root,
     load_config,
     load_state,
+    matches_no_path,
     parse_review_evidence,
     patterns_overlap,
     review_evidence_path,
     review_head_matches,
     run_cmd,
+    worker_handoff_path,
     save_json_atomic,
     ticket_head_sha,
     update_state,
@@ -261,10 +263,45 @@ def _ticket_applying_must(
     return _applying_must(parsed, bong_tracker._extract_touches_from_issue(issue))
 
 
+def _issue_brief(issue: dict[str, Any]) -> dict[str, Any]:
+    """The Touches and Verification command of an issue, as the gate records them in the checks evidence."""
+    touches = bong_tracker._extract_touches_from_issue(issue)
+    return {"touches": touches, "verification": parse_verification(_issue_body(issue))}
+
+
 def _ticket_issue_brief(config: dict[str, Any], repo_root: Path, ticket: int) -> tuple[list[str], str]:
     """Touches and Verification command of a ticket's issue, read from the tracker every time."""
-    issue = bong_tracker.ticket_view(config, repo_root, str(ticket))
-    return bong_tracker._extract_touches_from_issue(issue), parse_verification(_issue_body(issue))
+    brief = _issue_brief(bong_tracker.ticket_view(config, repo_root, str(ticket)))
+    return brief["touches"], brief["verification"]
+
+
+def _checks_record_or_none(repo_root: Path, ticket: int) -> dict[str, Any] | None:
+    """The checks evidence record of a ticket; None when the file is missing, unreadable or not a JSON object."""
+    try:
+        record = json.loads(checks_evidence_path(repo_root, ticket).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return record if isinstance(record, dict) else None
+
+
+def _checks_brief_problems(repo_root: Path, ticket: int, live: dict[str, Any]) -> list[str]:
+    """A problem when gate-written checks ran under other Touches or Verification than the issue has now."""
+    record = _checks_record_or_none(repo_root, ticket)
+    if record is None or record.get("gate") is not True or record.get("brief") == live:
+        return []
+    return ["checks ran under another Touches or Verification; rerun gate-ticket"]
+
+
+def _close_bound_rules(repo_root: Path, ticket: int, applied: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The applying must rules that bind a ticket's close: the ones its gate ran under (rules in the checks record).
+
+    A checks record without the rules list was written before the list existed, so every applying rule binds it.
+    """
+    record = _checks_record_or_none(repo_root, ticket)
+    listed = record.get("rules") if record is not None else None
+    if not isinstance(listed, list):
+        return applied
+    return [rule for rule in applied if rule["id"] in listed]
 
 
 def _ticket_issue_touches(config: dict[str, Any], repo_root: Path, ticket: int) -> list[str]:
@@ -360,11 +397,20 @@ def _rule_result_problems(repo_root: Path, ticket: int, applied: list[dict[str, 
     ]
 
 
-def _checks_need_gate(repo_root: Path, ticket: int, head: str | None, applied: list[dict[str, Any]]) -> bool:
-    """True when the checks evidence is missing, stale or not valid at head: only running the gate again fixes it."""
+def _checks_need_gate(
+    repo_root: Path, ticket: int, head: str | None, applied: list[dict[str, Any]], live: dict[str, Any]
+) -> bool:
+    """True when the checks evidence is missing, stale, not valid at head or ran under another brief.
+
+    Only running the gate again fixes these, so resume sends the ticket to the gate.
+    """
     if head is None:
         return True
-    return bool(checks_problems(repo_root, ticket, head) or _rule_result_problems(repo_root, ticket, applied))
+    return bool(
+        checks_problems(repo_root, ticket, head)
+        or _rule_result_problems(repo_root, ticket, applied)
+        or _checks_brief_problems(repo_root, ticket, live)
+    )
 
 
 def _ticket_evidence_problems(
@@ -511,8 +557,8 @@ def _evidence_head(repo_root: Path, ticket: int) -> str | None:
 def _worktree_facts(repo_root: Path, ticket: int, parent: int) -> dict[str, Any]:
     """exists, dirty, ahead and merged for the ticket worktree and branch.
 
-    merged: the ticket branch is in the spec branch and its checks evidence was written at the branch head,
-    so a fresh or reopened branch with an old checks file is not merged.
+    merged: the ticket branch is in the spec branch and gate evidence valid at the branch head exists, so a
+    fresh or reopened branch with an old checks file is not merged, and a direct run-checks is not gate evidence.
     """
     wt = bong_worktree._ticket_worktree(repo_root, ticket)
     t_br = bong_worktree._ticket_branch(ticket)
@@ -526,7 +572,7 @@ def _worktree_facts(repo_root: Path, ticket: int, parent: int) -> dict[str, Any]
         both
         and branch_head is not None
         and _is_ancestor(repo_root, t_br, s_br)
-        and _evidence_head(repo_root, ticket) == branch_head
+        and not checks_problems(repo_root, ticket, branch_head)
     )
     return {"exists": exists, "dirty": dirty, "ahead": ahead, "merged": merged}
 
@@ -620,11 +666,13 @@ def _ticket_facts(
         head = _head_or_none(repo_root, number)
         facts["review_blocked"] = _review_blocked_for(repo_root, number, head)
         if state == "in-review":
-            applied = _applying_must(parsed, bong_tracker._extract_touches_from_issue(issue))
-            facts["evidence_ok"] = head is not None and not _ticket_evidence_problems(
-                repo_root, number, head, parsed, applied
+            live = _issue_brief(issue)
+            applied = _applying_must(parsed, live["touches"])
+            facts["evidence_ok"] = head is not None and not (
+                _ticket_evidence_problems(repo_root, number, head, parsed, applied)
+                or _checks_brief_problems(repo_root, number, live)
             )
-            facts["checks_stale"] = _checks_need_gate(repo_root, number, head, applied)
+            facts["checks_stale"] = _checks_need_gate(repo_root, number, head, applied, live)
     if state == "ready-for-agent":
         facts["blockers_closed"] = _blockers_closed(issue, by_num, config, repo_root)
     return facts
@@ -672,6 +720,12 @@ def _start_refusal(state: str, touches: list[str]) -> str:
         return f"ticket state is {state}; start-ticket needs ready-for-agent, in-progress or in-review"
     if not touches:
         return "ticket has no Touches; add the paths it may change before starting it"
+    for entry in touches:
+        if matches_no_path(entry):
+            return (
+                f"Touches entry {entry!r} matches no path; "
+                "fix the issue's Touches so every entry names real paths or globs"
+            )
     return ""
 
 
@@ -718,6 +772,8 @@ def start_ticket(
     except (RuntimeError, ValueError, OSError) as exc:
         return {"status": "fail", "stage": "label", "error": _one_line(exc), **base}
 
+    handoff = worker_handoff_path(repo_root, ticket)
+    handoff.parent.mkdir(parents=True, exist_ok=True)
     return {
         "status": "ok",
         **base,
@@ -725,6 +781,7 @@ def start_ticket(
         "verification": verification,
         "acceptance_criteria": parse_acceptance_criteria(body),
         "body": body,
+        "handoff_path": str(handoff.resolve()),
         "rules": [{"id": rule["id"], "text": rule["text"]} for rule in applied],
     }
 
@@ -803,8 +860,8 @@ def gate_ticket(
 ) -> dict[str, Any]:
     """Verify Touches, require a commit, run the checks and the issue's Verification; pass sets in-review."""
     issue = bong_tracker.ticket_view(config, repo_root, str(ticket))
-    touches = bong_tracker._extract_touches_from_issue(issue)
-    verification = parse_verification(_issue_body(issue))
+    live = _issue_brief(issue)
+    touches, verification = live["touches"], live["verification"]
     wt = bong_worktree._ticket_worktree(repo_root, ticket)
     ctx = {"config": config, "repo_root": repo_root, "state_path": state_path, "ticket": ticket}
 
@@ -868,6 +925,7 @@ def gate_ticket(
         named_cmds=_rule_check_cmds(applied),
         exclude=list(END_ONLY_CHECKS),
         gate=True,
+        record_fields={"brief": live, "rules": [rule["id"] for rule in applied]},
     )
     if record["status"] != "pass":
         failed = _failed_results(record)
@@ -915,6 +973,7 @@ def land_ticket(
     except (RuntimeError, ValueError, OSError) as exc:
         reason = f"cannot read ticket #{ticket} for its Touches: {_one_line(exc)}"
         return {"status": "refused", "ticket": ticket, "problems": [reason]}
+    live = {"touches": touches, "verification": verification}
     record = _brief_record(state_path, repo_root, ticket)
     if record is not None and _brief_changed(record, touches, verification):
         return {"status": "refused", "ticket": ticket, "problems": [_brief_change_reason(parent, ticket)]}
@@ -925,7 +984,9 @@ def land_ticket(
     except bong_worktree.WorktreeError as err:
         return {"status": "refused", "ticket": ticket, "problems": [str(err)]}
     head = ticket_head_sha(repo_root, ticket)
-    problems = _ticket_evidence_problems(repo_root, ticket, head, parsed, _applying_must(parsed, touches))
+    problems = _checks_brief_problems(repo_root, ticket, live) + _ticket_evidence_problems(
+        repo_root, ticket, head, parsed, _applying_must(parsed, touches)
+    )
     if problems:
         return {"status": "refused", "ticket": ticket, "problems": problems}
     try:
@@ -950,7 +1011,7 @@ def _not_closable(
     if not _is_ancestor(repo_root, head, spec_head):
         return "merged after the spec checks ran; run close-wave again"
     try:
-        applied = _ticket_applying_must(config, repo_root, ticket, parsed)
+        applied = _close_bound_rules(repo_root, ticket, _ticket_applying_must(config, repo_root, ticket, parsed))
     except (RuntimeError, ValueError, OSError) as exc:
         return f"cannot read ticket #{ticket} for its Touches: {_one_line(exc)}"
     return "; ".join(_ticket_evidence_problems(repo_root, ticket, head, parsed, applied))
