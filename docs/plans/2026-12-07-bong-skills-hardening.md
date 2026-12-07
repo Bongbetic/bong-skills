@@ -208,7 +208,7 @@ Then T23: one real run of setup, plan and orchestrate on a throwaway repository.
 - [ ] T25 CLI coverage tests for untested commands
 - [x] T26 Rules template and format
 - [ ] T27 Flow: deliver and check project rules
-- [ ] T28 Principles template rewrite
+- [x] T28 Principles template rewrite
 - [ ] T13 Shared reference files
 - [ ] T24 Skill checker: drift, budget, must-keep rules
 - [ ] T14 Rewrite `setup-bong-skills`
