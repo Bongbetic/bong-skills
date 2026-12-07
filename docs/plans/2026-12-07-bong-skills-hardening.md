@@ -211,7 +211,7 @@ Then T23: one real run of setup, plan and orchestrate on a throwaway repository.
 - [x] T29 Herdr and worktree fixes found by the coverage tests (added during implementation): no pane split before the role is validated; brief directory created; `--timeout` and ticket ids validated; `stop` exits 1 on a failed close; `status` matches worktree paths by component
 - [x] T28 Principles template rewrite
 - [x] T13 Shared reference files
-- [ ] T24 Skill checker: drift, budget, must-keep rules
+- [x] T24 Skill checker: drift, budget, must-keep rules
 - [ ] T14 Rewrite `setup-bong-skills`
 - [ ] T15 Rewrite `bong-plan`
 - [ ] T16 Rewrite `bong-orchestrate`
