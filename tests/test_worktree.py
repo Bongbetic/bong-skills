@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import shlex
@@ -155,6 +156,13 @@ class _RepoTestCase(unittest.TestCase):
             return run_cli(bong_worktree, argv)
         finally:
             os.chdir(old_cwd)
+
+    def assert_json_error(self, result: CliResult) -> str:
+        """Exit 1, nothing on stdout, one line of JSON with an error key on stderr. Returns the error text."""
+        self.assertEqual(result.exit_code, 1, result.stdout)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(result.stderr.count("\n"), 1, result.stderr)
+        return json.loads(result.stderr)["error"]
 
 
 class TestMergeTicket(_RepoTestCase):
@@ -619,6 +627,175 @@ class TestCheckTimeout(unittest.TestCase):
             self.assertEqual(timeout({"check_timeout_s": value}), 1800, repr(value))
         self.assertEqual(timeout({}), 1800)
         self.assertEqual(bong_worktree._check_timeout_s({}), 1800)
+
+
+class TestWorktreeSubcommands(_RepoTestCase):
+    def test_prepare_spec_creates_the_branch_then_reports_it_existing(self) -> None:
+        result = self._cli(["prepare-spec", "77", "--base", "main"])
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        self.assertEqual(
+            json.loads(result.stdout),
+            {"parent_id": "77", "branch": "bong/spec-77", "base": "main", "status": "created"},
+        )
+        self.assertTrue(self._branch_exists("bong/spec-77"))
+        again = self._cli(["prepare-spec", "77"])
+        self.assertEqual(json.loads(again.stdout), {"parent_id": "77", "branch": "bong/spec-77", "status": "existing"})
+
+    def test_prepare_spec_with_an_unknown_base_is_a_json_error_and_creates_no_branch(self) -> None:
+        result = self._cli(["prepare-spec", "78", "--base", "no-such-branch"])
+        error = self.assert_json_error(result)
+        self.assertIn("git branch bong/spec-78 no-such-branch", error)
+        self.assertFalse(self._branch_exists("bong/spec-78"))
+
+    def test_create_ticket_adds_a_worktree_on_the_ticket_branch(self) -> None:
+        result = self._cli(["create-ticket", "42", "601"])
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        wt = self.repo.resolve() / ".bong" / "worktrees" / "ticket-601"
+        self.assertEqual(
+            json.loads(result.stdout),
+            {
+                "parent_id": "42",
+                "ticket_id": "601",
+                "branch": "bong/ticket-601",
+                "worktree_path": str(wt),
+                "status": "created",
+            },
+        )
+        self.assertTrue(wt.is_dir())
+        self.assertTrue(self._branch_exists("bong/ticket-601"))
+
+    def test_create_ticket_without_the_spec_branch_is_a_json_error(self) -> None:
+        result = self._cli(["create-ticket", "99", "601"])
+        self.assertEqual(
+            self.assert_json_error(result),
+            "Spec integration branch 'bong/spec-99' missing; run prepare-spec first.",
+        )
+        self.assertFalse(self._branch_exists("bong/ticket-601"))
+
+    def test_verify_touches_passes_inside_touches_and_names_the_violation_outside(self) -> None:
+        self._ticket("701")
+        ok = self._cli(["verify-touches", "42", "701", "--touches", "src/**"])
+        self.assertEqual(ok.exit_code, 0, ok.stderr)
+        self.assertEqual(
+            json.loads(ok.stdout),
+            {
+                "ticket_id": "701",
+                "touches": ["src/**"],
+                "changed_files": ["src/a.py"],
+                "violations": [],
+                "protected_violations": [],
+                "status": "ok",
+            },
+        )
+        bad = self._cli(["verify-touches", "42", "701", "--touches", "other/**"])
+        self.assertEqual(
+            self.assert_json_error(bad),
+            "Ticket #701 changed outside declared Touches (other/**): src/a.py",
+        )
+        self.assertEqual(json.loads(bad.stderr)["status"], "fail")
+        self.assertEqual(json.loads(bad.stderr)["violations"], ["src/a.py"])
+
+    def test_merge_ticket_merges_into_the_spec_worktree_and_reports_it(self) -> None:
+        self._ticket("101")
+        result = self._cli(["merge-ticket", "42", "101"])
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        self.assertEqual(
+            json.loads(result.stdout),
+            {
+                "parent_id": "42",
+                "ticket_id": "101",
+                "merged_branch": "bong/ticket-101",
+                "target_branch": "bong/spec-42",
+                "merge_cwd": str(self._spec_wt().resolve()),
+                "status": "merged",
+            },
+        )
+        self.assertEqual((self._spec_wt() / "src" / "a.py").read_text(encoding="utf-8"), "a = 1\n")
+
+    def test_merge_ticket_conflict_is_a_json_error_with_the_conflicting_files(self) -> None:
+        self._ticket("201", "shared.txt", "one\n")
+        self._ticket("202", "shared.txt", "two\n")
+        self.assertEqual(self._cli(["merge-ticket", "42", "201"]).exit_code, 0)
+        result = self._cli(["merge-ticket", "42", "202"])
+        error = self.assert_json_error(result)
+        self.assertEqual(
+            error.splitlines()[0],
+            "Merge conflict merging bong/ticket-202 into bong/spec-42. Conflicting files: shared.txt",
+        )
+        payload = json.loads(result.stderr)
+        self.assertEqual(payload["status"], "conflict")
+        self.assertEqual(payload["conflict_files"], ["shared.txt"])
+
+    def test_cleanup_removes_a_merged_ticket(self) -> None:
+        wt = self._ticket("403")
+        bong_worktree.merge_ticket("42", "403", self.repo)
+        result = self._cli(["cleanup", "403", "--parent", "42"])
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        self.assertEqual(
+            json.loads(result.stdout),
+            {"ticket_id": "403", "worktree_removed": True, "branch_deleted": True},
+        )
+        self.assertFalse(wt.exists())
+        self.assertFalse(self._branch_exists("bong/ticket-403"))
+
+    def test_cleanup_of_an_unmerged_ticket_is_refused_until_force(self) -> None:
+        wt = self._ticket("404", "wip.txt", "wip\n")
+        refused = self._cli(["cleanup", "404", "--parent", "42"])
+        self.assertTrue(
+            self.assert_json_error(refused).startswith(
+                "Could not delete branch bong/ticket-404: not merged into spec branch or HEAD (use --force)."
+            )
+        )
+        self.assertEqual(json.loads(refused.stderr)["status"], "not_merged")
+        self.assertTrue(wt.is_dir())
+        forced = self._cli(["cleanup", "404", "--parent", "42", "--force"])
+        self.assertEqual(forced.exit_code, 0, forced.stderr)
+        self.assertEqual(
+            json.loads(forced.stdout),
+            {"ticket_id": "404", "worktree_removed": True, "branch_deleted": True},
+        )
+        self.assertFalse(wt.exists())
+
+    def test_cleanup_spec_removes_a_clean_spec_worktree_and_keeps_its_branch(self) -> None:
+        self._ticket("101")
+        bong_worktree.merge_ticket("42", "101", self.repo)
+        self.assertTrue(self._spec_wt().is_dir())
+        result = self._cli(["cleanup-spec", "42"])
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), {"parent_id": "42", "spec_worktree_removed": True})
+        self.assertFalse(self._spec_wt().exists())
+        self.assertTrue(self._branch_exists("bong/spec-42"))
+
+    def test_cleanup_spec_without_force_keeps_a_dirty_worktree_and_force_removes_it(self) -> None:
+        self._git(self.repo, "worktree", "add", str(self._spec_wt()), "bong/spec-42")
+        (self._spec_wt() / "scratch.txt").write_text("wip\n", encoding="utf-8")
+        refused = self._cli(["cleanup-spec", "42"])
+        self.assertIn("contains modified or untracked files", self.assert_json_error(refused))
+        self.assertTrue(self._spec_wt().is_dir())
+        forced = self._cli(["cleanup-spec", "42", "--force"])
+        self.assertEqual(forced.exit_code, 0, forced.stderr)
+        self.assertEqual(json.loads(forced.stdout), {"parent_id": "42", "spec_worktree_removed": True})
+        self.assertFalse(self._spec_wt().exists())
+
+    def test_cleanup_spec_with_no_spec_worktree_reports_nothing_removed(self) -> None:
+        result = self._cli(["cleanup-spec", "42"])
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), {"parent_id": "42", "spec_worktree_removed": False})
+
+    def test_missing_git_binary_is_a_json_error(self) -> None:
+        missing = FileNotFoundError(errno.ENOENT, "No such file or directory", "git")
+        with mock.patch.object(bong_worktree, "run_cmd", side_effect=missing):
+            result = self._cli(["status"])
+        self.assertEqual(self.assert_json_error(result), "[Errno 2] No such file or directory: 'git'")
+
+    def test_run_checks_with_a_missing_config_file_is_a_json_error(self) -> None:
+        missing = self.repo / "missing-config.json"
+        result = self._cli(["--config", str(missing), "run-checks", "42", "--spec"])
+        self.assertEqual(
+            self.assert_json_error(result),
+            f"Config not found at {missing}. Run setup-bong-skills first to create .bong/config.json.",
+        )
+        self.assertFalse(self._spec_wt().exists())
 
 
 if __name__ == "__main__":

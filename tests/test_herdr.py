@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import subprocess
@@ -526,6 +527,230 @@ class TestSpawnAndAskNameTheMode(_HerdrRepo):
         result = self.run_main(self.config(mode="single"), "ask", "worker-1", "--prompt", "hi")
         self.assertEqual(result.exit_code, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout)["mode"], "single")
+
+
+class _HerdrCliRepo(_HerdrRepo):
+    """CLI tests. find_repo_root points at the temporary repo, so escalate never writes into the real one."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        root_patch = mock.patch.object(bong_herdr, "find_repo_root", return_value=self.root)
+        root_patch.start()
+        self.addCleanup(root_patch.stop)
+
+    def use_run_cmd(self, side_effect: object) -> None:
+        """Replace run_cmd for one test with a fake function, or with an exception to raise."""
+        patcher = mock.patch.object(bong_herdr, "run_cmd", side_effect=side_effect)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def answer_with(self, prefix: list[str], stdout: str) -> None:
+        """herdr answers commands that start with prefix with stdout; every other command gets the default fake."""
+        default = _herdr_fake(self.calls, self.herdr)
+
+        def fake_run(cmd, cwd=None, input_text=None, check=True):
+            if cmd[: len(prefix)] == prefix:
+                self.calls.append(list(cmd))
+                return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
+            return default(cmd, cwd=cwd, input_text=input_text, check=check)
+
+        self.use_run_cmd(fake_run)
+
+    def assert_json_error(self, result: CliResult) -> str:
+        """Exit 1, nothing on stdout, one line of JSON with an error key on stderr. Returns the error text."""
+        self.assertEqual(result.exit_code, 1, result.stdout)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(result.stderr.count("\n"), 1, result.stderr)
+        return json.loads(result.stderr)["error"]
+
+    def common(self, config: Path) -> list[str]:
+        return ["--config", str(config), "--state", str(self.root / ".bong" / "state.json")]
+
+    def seed_panes(self, panes: dict[str, str]) -> None:
+        """Write state.json with one tracked pane per agent: agent name -> pane id."""
+        pane = {"role": "worker", "kind": "codex", "model": "", "effort": "", "cwd": str(self.root)}
+        records = {name: {"pane_id": pane_id, **pane} for name, pane_id in panes.items()}
+        self.write_state({"panes": records, "tickets": {}})
+
+
+class TestHerdrSubcommands(_HerdrCliRepo):
+    def test_spawn_splits_a_pane_starts_the_configured_agent_and_records_it(self) -> None:
+        result = self.run_main(self.config(), "spawn", "worker", "--name", "worker-1", "--cwd", str(self.root))
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        cwd = str(self.root.resolve())
+        self.assertEqual(
+            json.loads(result.stdout),
+            {
+                "status": "spawned",
+                "mode": "herdr",
+                "agent": "worker-1",
+                "role": "worker",
+                "kind": "codex",
+                "pane_id": "w1:p9",
+                "direction": "right",
+                "cwd": cwd,
+            },
+        )
+        self.assertEqual(
+            self.calls,
+            [
+                ["herdr", "status"],
+                ["herdr", "pane", "layout", "--pane", "w1:p1"],
+                ["herdr", "pane", "split", "--current", "--direction", "right", "--cwd", cwd, "--no-focus"],
+                [
+                    "herdr", "agent", "start", "worker-1", "--kind", "codex", "--pane", "w1:p9",
+                    "--", "-m", "gpt-5.4", "-c", "model_reasoning_effort=medium",
+                ],
+            ],
+        )
+        self.assertEqual(self.state()["panes"]["worker-1"]["pane_id"], "w1:p9")
+
+    def test_spawn_reuses_a_live_tracked_pane_without_splitting(self) -> None:
+        self.seed_panes({"worker-1": "w1:p2"})
+        result = self.run_main(self.config(), "spawn", "worker", "--name", "worker-1")
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        out = json.loads(result.stdout)
+        self.assertEqual((out["status"], out["pane_id"], out["lifecycle"]), ("reused", "w1:p2", "idle"))
+        self.assertEqual(self.calls, [["herdr", "status"], ["herdr", "agent", "get", "worker-1"]])
+
+    def test_spawn_role_missing_from_config_is_a_json_error(self) -> None:
+        result = self.run_main(self.config(), "spawn", "researcher", "--name", "research-1")
+        self.assertEqual(self.assert_json_error(result), "Role 'researcher' is not defined in config.roles.")
+        self.assertEqual(self.calls, [["herdr", "status"]])
+
+    def test_non_json_pane_split_output_is_a_json_error_and_no_agent_starts(self) -> None:
+        self.answer_with(["herdr", "pane", "split"], "split done")
+        result = self.run_main(self.config(), "spawn", "worker", "--name", "worker-1")
+        self.assertEqual(self.assert_json_error(result), "Expecting value: line 1 column 1 (char 0)")
+        self.assertFalse(any(cmd[:3] == ["herdr", "agent", "start"] for cmd in self.calls))
+
+    def test_non_json_agent_get_output_is_a_json_error_and_no_prompt_is_sent(self) -> None:
+        self.answer_with(["herdr", "agent", "get"], "worker-1: idle")
+        result = self.run_main(self.config(), "ask", "worker-1", "--prompt", "hi")
+        self.assertEqual(self.assert_json_error(result), "Expecting value: line 1 column 1 (char 0)")
+        self.assertFalse(any(cmd[:3] == ["herdr", "agent", "prompt"] for cmd in self.calls))
+
+    def test_missing_herdr_binary_is_a_json_error(self) -> None:
+        self.use_run_cmd(FileNotFoundError(errno.ENOENT, "No such file or directory", "herdr"))
+        result = self.run_main(self.config(), "check")
+        self.assertEqual(self.assert_json_error(result), "[Errno 2] No such file or directory: 'herdr'")
+
+    def test_commands_that_need_the_config_fail_with_a_json_error_when_it_is_missing(self) -> None:
+        missing = self.root / "missing-config.json"
+        cases = {
+            "record-failure": ["record-failure", "21", "--reason", "boom"],
+            "ask": ["ask", "worker-1", "--prompt", "hi"],
+            "spawn": ["spawn", "worker", "--name", "worker-1"],
+            "escalate": ["escalate", "21", "--log-file", str(self.log_file)],
+        }
+        for name, argv in cases.items():
+            with self.subTest(command=name):
+                result = run_cli(bong_herdr, [*self.common(missing), *argv])
+                self.assertEqual(
+                    self.assert_json_error(result),
+                    f"Config not found at {missing}. Run setup-bong-skills first to create .bong/config.json.",
+                )
+        self.assertEqual(self.calls, [])
+
+    def test_check_without_a_config_file_still_checks_herdr(self) -> None:
+        result = run_cli(bong_herdr, [*self.common(self.root / "missing-config.json"), "check"])
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["pane_id"], "w1:p1")
+        self.assertEqual(self.calls, [["herdr", "status"]])
+
+    def test_stop_with_name_closes_only_that_pane_and_forgets_it(self) -> None:
+        self.seed_panes({"worker-1": "w1:p2", "worker-2": "w1:p3"})
+        result = self.run_main(self.config(), "stop", "--name", "worker-1")
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        self.assertEqual(
+            json.loads(result.stdout),
+            {"closed": [{"agent": "worker-1", "pane_id": "w1:p2"}], "failed": []},
+        )
+        self.assertEqual(self.calls, [["herdr", "pane", "close", "w1:p2"]])
+        self.assertEqual(sorted(self.state()["panes"]), ["worker-2"])
+
+    def test_stop_all_closes_every_tracked_pane(self) -> None:
+        self.seed_panes({"worker-1": "w1:p2", "worker-2": "w1:p3"})
+        result = self.run_main(self.config(), "stop", "--all")
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        self.assertEqual(
+            json.loads(result.stdout)["closed"],
+            [{"agent": "worker-1", "pane_id": "w1:p2"}, {"agent": "worker-2", "pane_id": "w1:p3"}],
+        )
+        self.assertEqual(self.calls, [["herdr", "pane", "close", "w1:p2"], ["herdr", "pane", "close", "w1:p3"]])
+        self.assertEqual(self.state()["panes"], {})
+
+    def test_stop_without_name_or_all_is_a_json_error_and_closes_nothing(self) -> None:
+        self.seed_panes({"worker-1": "w1:p2"})
+        result = self.run_main(self.config(), "stop")
+        self.assertEqual(self.assert_json_error(result), "Specify --name <agent> or --all.")
+        self.assertEqual(self.calls, [])
+        self.assertEqual(sorted(self.state()["panes"]), ["worker-1"])
+
+    def test_stop_reports_a_failed_close_and_keeps_the_record(self) -> None:
+        self.seed_panes({"worker-1": "w1:p2"})
+        self.herdr["close_fails"] = True
+        result = self.run_main(self.config(), "stop", "--name", "worker-1")
+        # Exit code not asserted: stop exits 0 after a failed close. Reported as a bug, not pinned here.
+        out = json.loads(result.stdout)
+        self.assertEqual(out["closed"], [])
+        self.assertEqual(out["failed"], [{"agent": "worker-1", "pane_id": "w1:p2", "error": "exit 1: close boom"}])
+        self.assertEqual(self.state()["panes"]["worker-1"]["pane_id"], "w1:p2")
+
+    def test_reset_failures_reports_history_and_is_repeatable(self) -> None:
+        cfg = self.config(mode="subagents")
+        self.record_failures(cfg, 1)
+        first = self.run_main(cfg, "reset-failures", "#21")
+        self.assertEqual(first.exit_code, 0, first.stderr)
+        self.assertEqual(json.loads(first.stdout), {"ticket_id": "21", "reset": True, "had_history": True})
+        self.assertEqual(self.state()["tickets"], {})
+        second = self.run_main(cfg, "reset-failures", "21")
+        self.assertEqual(second.exit_code, 0, second.stderr)
+        self.assertEqual(json.loads(second.stdout), {"ticket_id": "21", "reset": True, "had_history": False})
+        self.assertEqual(self.calls, [])
+
+    def test_escalate_in_subagents_mode_writes_the_brief_and_counts_one_consultation(self) -> None:
+        cfg = self.config(mode="subagents")
+        self.record_failures(cfg, 4)
+        result = self.run_main(cfg, "escalate", "21", "--log-file", str(self.log_file))
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        out = json.loads(result.stdout)
+        self.assertEqual(out["status"], "brief_ready")
+        self.assertEqual(out["brief_path"], str(self.root / ".bong" / "handoffs" / "ticket-21-advisor-brief.md"))
+        self.assertEqual(out["handoff_path"], str(self.root / ".bong" / "handoffs" / "ticket-21-advisor.md"))
+        brief = Path(out["brief_path"]).read_text(encoding="utf-8")
+        self.assertIn("--- FAILURE LOG ---\npytest assertion failed", brief)
+        self.assertEqual(self.state()["tickets"]["21"]["advisor_consultations"], 1)
+        self.assertEqual(self.calls, [])
+
+    def test_escalate_below_the_threshold_is_a_json_error_and_writes_nothing(self) -> None:
+        cfg = self.config(mode="subagents")
+        self.record_failures(cfg, 2)
+        result = self.run_main(cfg, "escalate", "21", "--log-file", str(self.log_file))
+        self.assertEqual(
+            self.assert_json_error(result),
+            "Ticket #21 has 2 failures; Advisor triggers only after >3 failures.",
+        )
+        self.assertFalse((self.root / ".bong" / "handoffs").exists())
+
+    def test_escalate_in_herdr_mode_spawns_the_advisor_and_passes_timeout_to_the_prompt(self) -> None:
+        cfg = self.config()
+        self.record_failures(cfg, 4)
+        result = self.run_main(cfg, "escalate", "21", "--log-file", str(self.log_file), "--timeout", "1000")
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        out = json.loads(result.stdout)
+        self.assertEqual(out["status"], "escalated")
+        self.assertEqual(out["response"]["terminal_output"], "advisor reply")
+        self.assertIn(
+            [
+                "herdr", "agent", "start", "advisor", "--kind", "claude", "--pane", "w1:p9",
+                "--", "--model", "claude-opus-4-6", "--effort", "max",
+            ],
+            self.calls,
+        )
+        prompt_cmds = [cmd for cmd in self.calls if cmd[:3] == ["herdr", "agent", "prompt"]]
+        self.assertEqual(prompt_cmds[0][-2:], ["--timeout", "1000"])
+        self.assertEqual(self.state()["tickets"]["21"]["advisor_consultations"], 1)
 
 
 if __name__ == "__main__":
