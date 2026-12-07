@@ -1688,6 +1688,7 @@ class CliFake(CloseFake):
     issues and views answer issue list and issue view as FakeTracker does. missing_cli is a program that is not
     installed, so every command for it raises what subprocess raises. raw_stdout replaces the output of every issue
     list and issue view. auth_fails makes `<cli> auth status` exit 1. label_error makes every label create exit 1.
+    api_fails makes every `<cli> api` call exit 1 with 403 Forbidden, as a refused blocker link does.
     """
 
     def __init__(
@@ -1699,6 +1700,7 @@ class CliFake(CloseFake):
         raw_stdout: str | None = None,
         auth_fails: bool = False,
         label_error: str | None = None,
+        api_fails: bool = False,
     ) -> None:
         super().__init__()
         self.issues = list(issues or [])
@@ -1707,6 +1709,7 @@ class CliFake(CloseFake):
         self.raw_stdout = raw_stdout
         self.auth_fails = auth_fails
         self.label_error = label_error
+        self.api_fails = api_fails
 
     def __call__(self, cmd, cwd=None, input_text=None, check=True):
         if cmd[0] == self.missing_cli:
@@ -1722,6 +1725,8 @@ class CliFake(CloseFake):
             return _done(cmd, "")
         if cmd[1] == "api":
             self.calls.append(list(cmd))
+            if self.api_fails:
+                return self._fail(cmd, check, "403 Forbidden")
             return _done(cmd, "")
         if self.label_error is not None and cmd[1:3] == ["label", "create"]:
             self.calls.append(list(cmd))
@@ -1956,9 +1961,10 @@ class TestTrackerCliPerPlatform(CliTestCase):
                         "parent_issue": 1,
                         "parent_created": False,
                         "tickets": [
-                            {"id": "T1", "issue_number": 101, "blocked_by": [], "status": "created"},
-                            {"id": "T2", "issue_number": 102, "blocked_by": [101], "status": "created"},
+                            {"id": "T1", "issue_number": 101, "blocked_by": [], "blocker_links": "none", "status": "created"},
+                            {"id": "T2", "issue_number": 102, "blocked_by": [101], "blocker_links": "linked", "status": "created"},
                         ],
+                        "warnings": [],
                     },
                 )
 
@@ -2074,6 +2080,28 @@ class TestTrackerCliErrors(CliTestCase):
         self.assertJsonError(result, "Provide at least one --add or --remove label.")
         self.assertEqual([cmd for cmd in fake.calls if cmd[0] != "git"], [])
 
+    def test_comment_and_comment_file_together_are_refused_before_any_command(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            body_file = Path(tmp) / "text.md"
+            body_file.write_text("From file\n", encoding="utf-8")
+            cases = (
+                (
+                    ["ticket-close", "7", "--verified", "--no-evidence", "prototype approved", "--comment", "A", "--comment-file", str(body_file)],
+                    "argument --comment-file: not allowed with argument --comment",
+                ),
+                (
+                    ["ticket-comment", "5", "--body", "A", "--body-file", str(body_file)],
+                    "argument --body-file: not allowed with argument --body",
+                ),
+            )
+            for argv, message in cases:
+                with self.subTest(command=argv[0]):
+                    fake = CliFake()
+                    result = self.cli(self.repo_for("github"), fake, argv)
+                    self.assertEqual(result.exit_code, 2, result.stderr)
+                    self.assertIn(message, result.stderr)
+                    self.assertEqual(fake.calls, [])
+
 
 class TestTrackerCliOutput(CliTestCase):
     def test_default_output_is_one_compact_line_and_pretty_indents_it(self) -> None:
@@ -2122,6 +2150,10 @@ class TestPlatformBuilders(unittest.TestCase):
         self.assertEqual(add_only, ["glab", "issue", "update", "5", "--label", "in-review"])
         self.assertEqual(remove_only, ["glab", "issue", "update", "5", "--unlabel", "blocked"])
 
+    def test_build_label_edit_cmd_rejects_unknown_platform(self) -> None:
+        with self.assertRaisesRegex(ValueError, "Unsupported platform: bitbucket"):
+            bong_tracker.build_label_edit_cmd("bitbucket", "bb", "Bongbetic/demo", "5", ["in-review"], ["blocked"])
+
     def test_build_create_issue_cmd_sends_the_body_on_stdin_except_on_gitlab(self) -> None:
         for platform in PLATFORMS:
             with self.subTest(platform=platform):
@@ -2153,6 +2185,161 @@ class TestPlatformBuilders(unittest.TestCase):
     def test_build_create_issue_cmd_rejects_unknown_platform(self) -> None:
         with self.assertRaisesRegex(ValueError, "Unsupported platform: bitbucket"):
             bong_tracker.build_create_issue_cmd("bitbucket", "bb", "", "t", [])
+
+
+class TestListTriageLabels(unittest.TestCase):
+    def test_open_issue_with_a_ticket_state_label_is_not_listed_for_triage(self) -> None:
+        issues = [
+            {"number": 1, "title": "Blocked", "state": "OPEN", "labels": [{"name": "ticket"}, {"name": "blocked"}]},
+            {"number": 2, "title": "Plain", "state": "OPEN", "labels": [{"name": "ticket"}]},
+            {"number": 3, "title": "Review", "state": "OPEN", "labels": [{"name": "ticket"}, {"name": "in-review"}]},
+        ]
+        triage = bong_tracker.list_triage_issues(issues)
+        self.assertEqual([t["number"] for t in triage], [2])
+        self.assertEqual(triage[0]["labels"], ["ticket"])
+
+
+class TestReadyWaveMaxWorkers(CliTestCase):
+    def test_zero_and_negative_max_workers_are_rejected_before_any_command(self) -> None:
+        issues = make_spec([make_issue(50, READY, "src/a/**")])
+        for value in ("0", "-1"):
+            with self.subTest(value=value):
+                fake = CliFake(issues=issues)
+                result = self.cli(self.repo_for("github"), fake, ["ready-wave", "--parent", "1", "--max-workers", value])
+                self.assertEqual(result.exit_code, 2, result.stderr)
+                self.assertIn(f"argument --max-workers: expected an integer >= 1, got {value!r}", result.stderr)
+                self.assertEqual(fake.calls, [])
+
+    def test_one_worker_gives_a_wave_of_one(self) -> None:
+        issues = make_spec([make_issue(50, READY, "src/a/**"), make_issue(51, READY, "src/b/**")])
+        fake = CliFake(issues=issues)
+        result = self.cli(self.repo_for("github"), fake, ["ready-wave", "--parent", "1", "--max-workers", "1"])
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        out = json.loads(result.stdout)
+        self.assertEqual(out["max_workers"], 1)
+        self.assertEqual([t["number"] for t in out["wave"]], [50])
+        self.assertEqual([t["number"] for t in out["deferred_capacity"]], [51])
+
+    def test_without_the_flag_the_config_max_parallel_workers_applies(self) -> None:
+        issues = make_spec(
+            [make_issue(50, READY, "src/a/**"), make_issue(51, READY, "src/b/**"), make_issue(52, READY, "src/c/**")]
+        )
+        fake = CliFake(issues=issues)
+        result = self.cli(self.repo_for("github"), fake, ["ready-wave", "--parent", "1"])
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        out = json.loads(result.stdout)
+        self.assertEqual(out["max_workers"], 2)
+        self.assertEqual([t["number"] for t in out["wave"]], [50, 51])
+        self.assertEqual([t["number"] for t in out["deferred_capacity"]], [52])
+
+
+class TestGitlabBlockerLinks(CliTestCase):
+    def _publish_linked_plan(self, repo: Path, fake: CliFake) -> CliResult:
+        with tempfile.TemporaryDirectory() as tmp:
+            plan = Path(tmp) / "plan.md"
+            plan.write_text(LINKED_PLAN, encoding="utf-8")
+            return self.cli(repo, fake, ["publish-plan", str(plan)])
+
+    def test_refused_blocker_link_is_a_warning_and_the_publish_still_succeeds(self) -> None:
+        fake = CliFake(api_fails=True)
+        result = self._publish_linked_plan(self.repo_for("gitlab"), fake)
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        out = json.loads(result.stdout)
+        self.assertEqual(
+            out["tickets"][1],
+            {
+                "id": "T2",
+                "issue_number": 102,
+                "blocked_by": [101],
+                "blocker_links": "failed: #101: exit 1: 403 Forbidden",
+                "status": "created",
+            },
+        )
+        self.assertEqual(out["warnings"], ["ticket T2 (#102): blocker link failed: #101: exit 1: 403 Forbidden"])
+        self.assertEqual(len(_tracker_calls(fake, ["issue", "create"])), 2)
+
+    def test_blocker_link_is_skipped_with_a_warning_when_remote_repo_is_not_set(self) -> None:
+        repo = self.repo_for("gitlab")
+        config = tracker_config("gitlab")
+        config["remote"]["url"] = PLATFORM_URLS["gitlab"]
+        config["remote"]["repo"] = ""
+        (repo / ".bong" / "config.json").write_text(json.dumps(config), encoding="utf-8")
+        fake = CliFake()
+        result = self._publish_linked_plan(repo, fake)
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        out = json.loads(result.stdout)
+        self.assertEqual(out["tickets"][1]["blocker_links"], "skipped: remote.repo is not set")
+        self.assertEqual(out["warnings"], ["ticket T2 (#102): blocker link skipped: remote.repo is not set"])
+        self.assertEqual(_tracker_calls(fake, ["api"]), [])
+
+
+class TestDryRunPlaceholders(CliTestCase):
+    def test_unmarked_plan_dry_run_shows_the_parent_command_first_and_placeholders(self) -> None:
+        plan_text = plan_with(ticket_block("T1"), ticket_block("T2", blocked_by="T1"))
+        repo = self.repo_for("github")
+        with tempfile.TemporaryDirectory() as tmp:
+            plan = Path(tmp) / "plan.md"
+            plan.write_text(plan_text, encoding="utf-8")
+            fake = CliFake()
+            result = self.cli(repo, fake, ["publish-plan", str(plan), "--dry-run"])
+            self.assertEqual(plan.read_text(encoding="utf-8"), plan_text)
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        out = json.loads(result.stdout)
+        self.assertEqual(list(out)[0], "parent_cmd")
+        self.assertEqual(
+            out["parent_cmd"],
+            ["gh", "issue", "create", "--title", "Lint Plan", "--body-file", "-", "-R", "Bongbetic/demo", "--label", "spec"],
+        )
+        self.assertEqual(out["parent_issue"], "<parent>")
+        self.assertEqual(
+            out["tickets"],
+            [
+                {
+                    "id": "T1",
+                    "cmd": ["gh", "issue", "create", "--title", "[T1] Title T1", "--body-file", "-", "-R", "Bongbetic/demo",
+                            "--label", "ticket", "--label", "ready-for-agent", "--parent", "<parent>"],
+                    "blocked_by": [],
+                    "status": "dry-run",
+                },
+                {
+                    "id": "T2",
+                    "cmd": ["gh", "issue", "create", "--title", "[T2] Title T2", "--body-file", "-", "-R", "Bongbetic/demo",
+                            "--label", "ticket", "--label", "ready-for-agent", "--parent", "<parent>", "--blocked-by", "<T1>"],
+                    "blocked_by": ["<T1>"],
+                    "status": "dry-run",
+                },
+            ],
+        )
+        self.assertEqual(fake.calls, [["git", "remote", "get-url", "origin"]])
+
+    def test_marked_plan_dry_run_keeps_the_real_parent_and_ticket_numbers(self) -> None:
+        plan_text = (
+            "# Lint Plan\n<!-- bong-parent: #1 -->\n\n## Tickets\n\n"
+            + ticket_block("T1").replace("### Ticket T1: Title T1\n", "### Ticket T1: Title T1\n<!-- bong-issue: #50 -->\n")
+            + ticket_block("T2", blocked_by="T1")
+        )
+        repo = self.repo_for("github")
+        with tempfile.TemporaryDirectory() as tmp:
+            plan = Path(tmp) / "plan.md"
+            plan.write_text(plan_text, encoding="utf-8")
+            fake = CliFake()
+            result = self.cli(repo, fake, ["publish-plan", str(plan), "--dry-run"])
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        out = json.loads(result.stdout)
+        self.assertNotIn("parent_cmd", out)
+        self.assertEqual(out["parent_issue"], 1)
+        self.assertEqual(out["tickets"][0], {"id": "T1", "issue_number": 50, "status": "existing"})
+        self.assertEqual(
+            out["tickets"][1],
+            {
+                "id": "T2",
+                "cmd": ["gh", "issue", "create", "--title", "[T2] Title T2", "--body-file", "-", "-R", "Bongbetic/demo",
+                        "--label", "ticket", "--label", "ready-for-agent", "--parent", "1", "--blocked-by", "50"],
+                "blocked_by": [50],
+                "status": "dry-run",
+            },
+        )
+        self.assertEqual(_writes(fake.calls), [])
 
 
 if __name__ == "__main__":

@@ -82,6 +82,9 @@ TICKET_STATE_LABELS: tuple[str, ...] = (
     "needs-grilling",
 )
 
+# An open issue carrying any of these is already in the workflow, so list-triage skips it.
+TRIAGE_SKIP_LABELS = WORKFLOW_STATE_LABELS | frozenset(TICKET_STATE_LABELS)
+
 GITHUB_ISSUE_LIMIT = 5000
 GITEA_PAGE_SIZE = 200
 GITLAB_PAGE_SIZE = 100
@@ -356,11 +359,14 @@ def build_create_issue_cmd(
     repo: str,
     title: str,
     labels: list[str],
-    parent_num: int | None = None,
-    blocked_by_nums: list[int] | None = None,
+    parent_num: int | str | None = None,
+    blocked_by_nums: list[int | str] | None = None,
     body_text: str | None = None,
 ) -> tuple[list[str], str | None]:
-    """Return (command, stdin_text) to create an issue on gh, gt, or glab."""
+    """Return (command, stdin_text) to create an issue on gh, gt, or glab.
+
+    parent_num and blocked_by_nums take a placeholder such as "<parent>" or "<T1>" in dry-run output.
+    """
     blockers = [str(n) for n in (blocked_by_nums or [])]
     if platform == "gitea":
         cmd = [cli, "issue", "create", "--no-input", "--title", title, "--body-file", "-", "--json", "number,url"]
@@ -395,12 +401,16 @@ def build_create_issue_cmd(
     raise ValueError(f"Unsupported platform: {platform}")
 
 
-def _link_gitlab_blockers(cli: str, repo: str, issue_num: int, blocker_nums: list[int], cwd: Path) -> None:
-    if not blocker_nums or not repo:
-        return
+def _link_gitlab_blockers(cli: str, repo: str, issue_num: int, blocker_nums: list[int], cwd: Path) -> str:
+    """Link each blocker to the issue with glab. Return "none", "linked", "skipped: ..." or "failed: ..."."""
+    if not blocker_nums:
+        return "none"
+    if not repo:
+        return "skipped: remote.repo is not set"
     encoded_repo = quote(repo, safe="")
+    failures: list[str] = []
     for b_num in blocker_nums:
-        run_cmd(
+        proc = run_cmd(
             [
                 cli,
                 "api",
@@ -417,6 +427,12 @@ def _link_gitlab_blockers(cli: str, repo: str, issue_num: int, blocker_nums: lis
             cwd=cwd,
             check=False,
         )
+        if proc.returncode != 0:
+            detail = " ".join((proc.stderr or proc.stdout or "").split()) or "no output"
+            failures.append(f"#{b_num}: exit {proc.returncode}: {detail}")
+    if failures:
+        return "failed: " + "; ".join(failures)
+    return "linked"
 
 
 def _insert_marker_after_heading(plan_path: Path, heading_re: re.Pattern[str], key: str, marker: str) -> None:
@@ -439,8 +455,8 @@ def _insert_marker_after_heading(plan_path: Path, heading_re: re.Pattern[str], k
 
 def format_ticket_issue_body(
     ticket: dict[str, Any],
-    parent_num: int,
-    blocker_nums: list[int],
+    parent_num: int | str,
+    blocker_nums: list[int | str],
 ) -> str:
     """Build canonical issue body preserving Parent, Blocked by, and Touches headers."""
     lines: list[str] = [f"Parent: #{parent_num}"]
@@ -652,6 +668,8 @@ def publish_plan(
     """Publish a structured plan markdown file as parent spec + child tickets.
 
     With lint (the default), lint_plan runs first and any error raises PlanLintError before a command runs.
+    With dry_run, no command runs: a parent without a marker is shown as "<parent>" with its creation command
+    first (parent_cmd), and a blocker without an issue number yet is shown as "<T1>".
     """
     if lint:
         result = lint_plan(plan_path)
@@ -666,8 +684,11 @@ def publish_plan(
         t["id"]: t["issue_number"] for t in ordered_tickets if t.get("issue_number") is not None
     }
 
-    parent_num = parsed["parent_issue"]
+    plan_ids = {t["id"] for t in ordered_tickets}
+
+    parent_num: int | str | None = parsed["parent_issue"]
     created_parent = False
+    parent_cmd: list[str] | None = None
     if parent_num is None:
         cmd, stdin_text = build_create_issue_cmd(
             platform=platform,
@@ -678,7 +699,8 @@ def publish_plan(
             body_text=parsed["spec_body"],
         )
         if dry_run:
-            parent_num = 0
+            parent_num = "<parent>"
+            parent_cmd = cmd
         else:
             proc = run_cmd(cmd, cwd=repo_root, input_text=stdin_text)
             parent_num = parse_created_issue_number(platform, proc.stdout)
@@ -688,18 +710,21 @@ def publish_plan(
             created_parent = True
 
     results: list[dict[str, Any]] = []
-    simulated_num = 1
+    warnings: list[str] = []
     for ticket in ordered_tickets:
         tid = ticket["id"]
         if ticket.get("issue_number") is not None:
             results.append({"id": tid, "issue_number": ticket["issue_number"], "status": "existing"})
             continue
 
-        blocker_nums: list[int] = []
+        blocker_nums: list[int | str] = []
         for dep in ticket.get("blocked_by", []):
             dep_clean = dep.lstrip("#")
             if dep in id_to_num:
                 blocker_nums.append(id_to_num[dep])
+            elif dry_run and dep in plan_ids:
+                # Dry run creates nothing, so a ticket of this plan without an issue number yet is a placeholder.
+                blocker_nums.append(f"<{dep}>")
             elif dep_clean.isdigit():
                 blocker_nums.append(int(dep_clean))
 
@@ -715,25 +740,36 @@ def publish_plan(
             body_text=body_text,
         )
         if dry_run:
-            fake_num = simulated_num
-            simulated_num += 1
-            id_to_num[tid] = fake_num
             results.append({"id": tid, "cmd": cmd, "blocked_by": blocker_nums, "status": "dry-run"})
             continue
 
         proc = run_cmd(cmd, cwd=repo_root, input_text=stdin_text)
         issue_num = parse_created_issue_number(platform, proc.stdout)
-        if platform == "gitlab" and blocker_nums:
-            _link_gitlab_blockers(cli, repo, issue_num, blocker_nums, repo_root)
+        if platform == "gitlab":
+            link_status = _link_gitlab_blockers(cli, repo, issue_num, blocker_nums, repo_root)
+        else:
+            link_status = "linked" if blocker_nums else "none"
         id_to_num[tid] = issue_num
         _insert_marker_after_heading(plan_path, TICKET_HEADING_RE, tid, f"<!-- bong-issue: #{issue_num} -->")
-        results.append({"id": tid, "issue_number": issue_num, "blocked_by": blocker_nums, "status": "created"})
+        results.append(
+            {
+                "id": tid,
+                "issue_number": issue_num,
+                "blocked_by": blocker_nums,
+                "blocker_links": link_status,
+                "status": "created",
+            }
+        )
+        if link_status not in ("linked", "none"):
+            warnings.append(f"ticket {tid} (#{issue_num}): blocker link {link_status}")
 
-    return {
-        "parent_issue": parent_num,
-        "parent_created": created_parent,
-        "tickets": results,
-    }
+    out: dict[str, Any] = {}
+    if parent_cmd is not None:
+        out["parent_cmd"] = parent_cmd
+    out.update(
+        {"parent_issue": parent_num, "parent_created": created_parent, "tickets": results, "warnings": warnings}
+    )
+    return out
 
 
 def _extract_labels(issue: dict[str, Any]) -> set[str]:
@@ -1011,7 +1047,7 @@ def list_triage_issues(all_issues: list[dict[str, Any]]) -> list[dict[str, Any]]
         if _issue_state(iss) == "closed":
             continue
         labels = _extract_labels(iss)
-        if "needs-triage" in labels or "needs-grilling" in labels or not (labels & WORKFLOW_STATE_LABELS):
+        if "needs-triage" in labels or "needs-grilling" in labels or not (labels & TRIAGE_SKIP_LABELS):
             out.append(
                 {
                     "number": _issue_num(iss),
@@ -1086,12 +1122,14 @@ def build_label_edit_cmd(
             cmd.extend(["--add-label", lbl])
         for lbl in remove_labels:
             cmd.extend(["--remove-label", lbl])
-    else:
+    elif platform == "gitlab":
         cmd = [cli, "issue", "update", tid]
         if add_labels:
             cmd.extend(["--label", ",".join(add_labels)])
         if remove_labels:
             cmd.extend(["--unlabel", ",".join(remove_labels)])
+    else:
+        raise ValueError(f"Unsupported platform: {platform}")
     if repo:
         cmd.extend(["-R", repo])
     return cmd
@@ -1423,6 +1461,17 @@ def finish_spec(
     }
 
 
+def _max_workers_arg(text: str) -> int:
+    """argparse type for --max-workers: an integer of at least 1."""
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"expected an integer >= 1, got {text!r}") from None
+    if value < 1:
+        raise argparse.ArgumentTypeError(f"expected an integer >= 1, got {text!r}")
+    return value
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="bong-skills issue tracker CLI (gh / gt / glab)")
     parser.add_argument("--config", default=DEFAULT_CONFIG_PATH, help="Path to .bong/config.json")
@@ -1442,7 +1491,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_wave = sub.add_parser("ready-wave", help="Compute next conflict-free parallel ticket wave for a parent spec")
     p_wave.add_argument("--parent", type=int, required=True, help="Parent spec issue number")
-    p_wave.add_argument("--max-workers", type=int, default=None, help="Override runtime.max_parallel_workers")
+    p_wave.add_argument("--max-workers", type=_max_workers_arg, default=None, help="Override runtime.max_parallel_workers")
     p_wave.add_argument("--full", action="store_true", help="Add each ticket's blocked_by and body")
 
     sub.add_parser("list-triage", help="List open issues needing triage or grilling")
@@ -1462,8 +1511,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_cmt = sub.add_parser("ticket-comment", help="Add a comment to an issue")
     p_cmt.add_argument("ticket_id", help="Issue number")
-    p_cmt.add_argument("--body", default=None, help="Comment body text")
-    p_cmt.add_argument("--body-file", default=None, help="File containing comment body")
+    body_source = p_cmt.add_mutually_exclusive_group()
+    body_source.add_argument("--body", default=None, help="Comment body text")
+    body_source.add_argument("--body-file", default=None, help="File containing comment body")
 
     p_cls = sub.add_parser(
         "ticket-close",
@@ -1471,8 +1521,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_cls.add_argument("ticket_id", help="Issue number")
     p_cls.add_argument("--verified", action="store_true", help="Confirm checks and bong-review passed")
-    p_cls.add_argument("--comment", default=None, help="Optional closing comment")
-    p_cls.add_argument("--comment-file", default=None, help="File containing closing comment")
+    comment_source = p_cls.add_mutually_exclusive_group()
+    comment_source.add_argument("--comment", default=None, help="Optional closing comment")
+    comment_source.add_argument("--comment-file", default=None, help="File containing closing comment")
     p_cls.add_argument(
         "--no-evidence",
         default=None,
@@ -1530,7 +1581,9 @@ def main(argv: list[str] | None = None) -> int:
             parent = int(validate_id(args.parent))
             verify_remote_lock(config, repo_root)
             runtime_cfg = config.get("runtime") or {}
-            max_workers = args.max_workers or int(runtime_cfg.get("max_parallel_workers", 3))
+            max_workers = (
+                args.max_workers if args.max_workers is not None else int(runtime_cfg.get("max_parallel_workers", 3))
+            )
             issues = list_issues(config, repo_root, state="all")
             out = compute_ready_wave(
                 issues,
