@@ -40,7 +40,7 @@ SCRIPT_MODULES = {
 STANDARD_LABEL_NAMES = frozenset(name for name, _, _ in bong_tracker.STANDARD_LABELS)
 
 BUDGETS = {
-    "bong-orchestrate": 5600,
+    "bong-orchestrate": 6000,
     "setup-bong-skills": 4400,
     "bong-plan": 4000,
     "bong-review": 3000,

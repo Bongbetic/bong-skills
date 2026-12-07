@@ -113,7 +113,7 @@ These cover the six approval gates of `README.md:97-104`.
 
 | Item | Now | Target |
 |---|---|---|
-| `bong-orchestrate/SKILL.md` | 8469 bytes | 5600 |
+| `bong-orchestrate/SKILL.md` | 8469 bytes | 6000 (raised from 5600 during implementation: the review fixes added the `ticket-changed`, `head_moved` and `--refresh` outcomes) |
 | `setup-bong-skills/SKILL.md` | 6016 | 4400 |
 | `bong-plan/SKILL.md` | 5120 | 4000 |
 | `bong-review/SKILL.md` | 3405 | 3000 |
@@ -222,7 +222,7 @@ Then T23: one real run of setup, plan and orchestrate on a throwaway repository.
 - [x] T24 Skill checker: drift, budget, must-keep rules
 - [x] T14 Rewrite `setup-bong-skills`
 - [x] T15 Rewrite `bong-plan`
-- [ ] T16 Rewrite `bong-orchestrate`
+- [x] T16 Rewrite `bong-orchestrate`
 - [x] T17 Rewrite `bong-review`
 - [x] T18 Rewrite `bong-triage`
 - [x] T19 Rewrite `bong-prototype`
@@ -641,7 +641,7 @@ Rules for every task: Python 3 standard library only; no Claude or Anthropic cre
 - A worker `timeout` counts as a failure and is recorded with its reason.
 - Checks all `none`: pass the ticket's Verification command with `--cmd`.
 - End: checks plus e2e on the spec branch, ask before `finish-spec`, leave the parent open with `awaiting-merge`.
-- Move Advisor and Herdr dispatch details to `references/advisor.md` and `references/herdr.md`.
+- Move Advisor and Herdr dispatch details to `references/escalation.md` and `references/herdr.md`.
 
 **Out of Scope**
 - Review rules (T17).
