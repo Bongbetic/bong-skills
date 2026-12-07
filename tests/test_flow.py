@@ -184,6 +184,28 @@ def _no_tracker_cli(cmd: list[str], cwd: Any = None, input_text: Any = None, che
     raise AssertionError(f"tests must not run a tracker or Herdr command: {cmd}")
 
 
+REAL_GIT = shutil.which("git")
+THIS_PYTHON = f"python {sys.version_info[0]}.{sys.version_info[1]}"
+
+
+def _put_on_path(test: unittest.TestCase, *tools: str, git: bool = True) -> None:
+    """Point PATH at a new directory that holds the named tools as empty executables, and git when git is true.
+
+    Only these stubs can run, so a test never reaches a real gh, gt, glab or herdr. PATH is restored at cleanup.
+    """
+    bin_dir = Path(tempfile.mkdtemp(prefix="bong-tools-"))
+    test.addCleanup(shutil.rmtree, bin_dir, ignore_errors=True)
+    if git:
+        os.symlink(REAL_GIT, bin_dir / "git")
+    for tool in tools:
+        stub = bin_dir / tool
+        stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        stub.chmod(0o755)
+    patcher = mock.patch.dict(os.environ, {"PATH": str(bin_dir)})
+    patcher.start()
+    test.addCleanup(patcher.stop)
+
+
 class FlowRepoTestCase(unittest.TestCase):
     """A temporary repository on main: worktrees ignored, subagents mode, one passing 'test' check,
     spec branch bong/spec-42. The tracker is faked and the working directory is the repository."""
@@ -293,6 +315,10 @@ class FlowRepoTestCase(unittest.TestCase):
 
 
 class TestPreflight(FlowRepoTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        _put_on_path(self, "gh")  # the tools row needs git and the tracker CLI; the tracker itself is faked
+
     def test_need_above_version_fails_and_names_the_upgrade(self) -> None:
         result = self._cli(["preflight", "--need", "3"])
         self.assertEqual(result.exit_code, 1)
@@ -309,7 +335,7 @@ class TestPreflight(FlowRepoTestCase):
         out = self._json(result)
         self.assertEqual(out["status"], "ok")
         self.assertEqual(
-            [c["name"] for c in out["checks"]], ["version", "config", "rules", "remote", "auth", "herdr"]
+            [c["name"] for c in out["checks"]], ["version", "tools", "config", "rules", "remote", "auth", "herdr"]
         )
         self.assertEqual(out["checks"][-1]["detail"], "not required in subagents mode")
 
@@ -352,6 +378,138 @@ class TestPreflight(FlowRepoTestCase):
         self.assertEqual(by_name["config"]["status"], "fail")
         for name in ("remote", "auth", "herdr"):
             self.assertEqual(by_name[name]["status"], "skipped", name)
+
+
+class TestPreflightTools(FlowRepoTestCase):
+    """preflight with the real tracker and Herdr checks, nothing faked. PATH holds git and the tools a test names."""
+
+    def setUp(self) -> None:
+        _put_on_path(self)
+        super().setUp()
+        self._git(self.repo, "remote", "add", "origin", "https://github.com/owner/repo.git")
+
+    def _patch_tracker(self) -> None:
+        """Nothing is faked: the real auth and Herdr checks run, and PATH decides which of their commands exist."""
+
+    def _set_config(self, section: str, key: str, value: Any) -> None:
+        path = self.repo / ".bong" / "config.json"
+        config = json.loads(path.read_text(encoding="utf-8"))
+        config[section][key] = value
+        path.write_text(json.dumps(config), encoding="utf-8")
+
+    def _rows(self, result: CliResult) -> dict[str, dict[str, Any]]:
+        return {c["name"]: c for c in self._json(result)["checks"]}
+
+    def test_missing_tracker_cli_fails_tools_and_skips_auth(self) -> None:
+        result = self._cli(["preflight", "--need", "2"])
+        self.assertEqual(result.exit_code, 1)
+        self.assertEqual(self._json(result)["status"], "fail")
+        rows = self._rows(result)
+        self.assertEqual(rows["tools"]["status"], "fail")
+        self.assertEqual(rows["tools"]["detail"], "missing: gh (GitHub CLI, https://cli.github.com)")
+        self.assertEqual(rows["auth"], {"name": "auth", "status": "skipped", "detail": "needs gh"})
+
+    def test_missing_tracker_cli_and_herdr_are_both_named(self) -> None:
+        self._set_config("runtime", "mode", "herdr")
+        result = self._cli(["preflight", "--need", "2"])
+        rows = self._rows(result)
+        self.assertEqual(
+            rows["tools"]["detail"],
+            "missing: gh (GitHub CLI, https://cli.github.com); herdr (https://herdr.dev)",
+        )
+        self.assertEqual(rows["auth"], {"name": "auth", "status": "skipped", "detail": "needs gh"})
+        self.assertEqual(rows["herdr"], {"name": "herdr", "status": "skipped", "detail": "needs herdr"})
+
+    def test_missing_git_fails_tools_and_skips_the_rows_that_need_it(self) -> None:
+        _put_on_path(self, "gh", git=False)
+        result = self._cli(["preflight", "--need", "2"])
+        self.assertEqual(result.exit_code, 1)
+        self.assertEqual(result.stderr, "", "a missing git is a failed check, not an error payload")
+        rows = self._rows(result)
+        self.assertEqual(
+            rows["tools"], {"name": "tools", "status": "fail", "detail": "missing: git (https://git-scm.com)"}
+        )
+        self.assertEqual(rows["remote"], {"name": "remote", "status": "skipped", "detail": "needs git"})
+        self.assertEqual(rows["auth"], {"name": "auth", "status": "skipped", "detail": "needs git"})
+        self.assertEqual(rows["herdr"], {"name": "herdr", "status": "ok", "detail": "not required in subagents mode"})
+
+    def test_python_older_than_3_10_fails_tools(self) -> None:
+        _put_on_path(self, "gh")
+        with mock.patch.object(bong_flow, "_running_python", return_value=(3, 9)):
+            rows = self._rows(self._cli(["preflight", "--need", "2"]))
+        self.assertEqual(
+            rows["tools"],
+            {
+                "name": "tools",
+                "status": "fail",
+                "detail": "missing: python (Python 3.10 or later, https://www.python.org, running 3.9)",
+            },
+        )
+
+    def test_herdr_mode_without_herdr_fails_tools_and_skips_herdr(self) -> None:
+        self._set_config("runtime", "mode", "herdr")
+        _put_on_path(self, "gh")
+        with mock.patch.dict(os.environ, {"HERDR_ENV": "1"}):
+            rows = self._rows(self._cli(["preflight", "--need", "2"]))
+        self.assertEqual(
+            rows["tools"], {"name": "tools", "status": "fail", "detail": "missing: herdr (https://herdr.dev)"}
+        )
+        self.assertEqual(rows["herdr"], {"name": "herdr", "status": "skipped", "detail": "needs herdr"})
+        self.assertEqual(rows["auth"], {"name": "auth", "status": "ok", "detail": "gh auth status ok"})
+
+    def test_subagents_mode_without_herdr_is_ok(self) -> None:
+        _put_on_path(self, "gh")
+        result = self._cli(["preflight", "--need", "2"])
+        self.assertEqual(result.exit_code, 0)
+        rows = self._rows(result)
+        self.assertEqual(rows["tools"], {"name": "tools", "status": "ok", "detail": f"{THIS_PYTHON}, git, gh"})
+        self.assertEqual(rows["herdr"], {"name": "herdr", "status": "ok", "detail": "not required in subagents mode"})
+
+    def test_context7_on_without_its_command_warns_and_stays_ok(self) -> None:
+        _put_on_path(self, "gh")
+        result = self._cli(["preflight", "--need", "2"])
+        out = self._json(result)
+        self.assertEqual(result.exit_code, 0)
+        self.assertEqual(out["status"], "ok")
+        self.assertIn(
+            "Context7 is on but npx is not installed (Node.js, https://nodejs.org); "
+            "agents will read installed sources instead",
+            out["warnings"],
+        )
+
+    def test_context7_off_gives_no_warning(self) -> None:
+        self._set_config("context7", "enabled", False)
+        _put_on_path(self, "gh")
+        out = self._json(self._cli(["preflight", "--need", "2"]))
+        self.assertFalse(any(w.startswith("Context7") for w in out["warnings"]), out["warnings"])
+
+    def test_context7_with_its_command_on_path_gives_no_warning(self) -> None:
+        _put_on_path(self, "gh", "npx")
+        out = self._json(self._cli(["preflight", "--need", "2"]))
+        self.assertFalse(any(w.startswith("Context7") for w in out["warnings"]), out["warnings"])
+
+    def test_unreadable_config_still_checks_python_and_git(self) -> None:
+        os.remove(self.repo / ".bong" / "config.json")
+        rows = self._rows(self._cli(["preflight", "--need", "2"]))
+        self.assertEqual(rows["tools"], {"name": "tools", "status": "ok", "detail": f"{THIS_PYTHON}, git"})
+        self.assertEqual(rows["config"]["status"], "fail")
+
+    def test_everything_present_keeps_every_row_as_before(self) -> None:
+        self._set_config("runtime", "mode", "herdr")
+        _put_on_path(self, "gh", "herdr")
+        with mock.patch.dict(os.environ, {"HERDR_ENV": "1"}):
+            result = self._cli(["preflight", "--need", "2"])
+        self.assertEqual(result.exit_code, 0)
+        out = self._json(result)
+        self.assertEqual(out["status"], "ok")
+        self.assertEqual(
+            [c["name"] for c in out["checks"]], ["version", "tools", "config", "rules", "remote", "auth", "herdr"]
+        )
+        rows = self._rows(result)
+        self.assertEqual(rows["tools"], {"name": "tools", "status": "ok", "detail": f"{THIS_PYTHON}, git, gh, herdr"})
+        self.assertEqual(rows["remote"]["detail"], "origin matches github.com/owner/repo")
+        self.assertEqual(rows["auth"], {"name": "auth", "status": "ok", "detail": "gh auth status ok"})
+        self.assertEqual(rows["herdr"], {"name": "herdr", "status": "ok", "detail": "Herdr session reachable"})
 
 
 ACTION_TABLE: list[tuple[str, dict[str, Any], str]] = [

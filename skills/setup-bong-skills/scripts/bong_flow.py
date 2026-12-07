@@ -10,6 +10,8 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import shlex
+import shutil
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -73,6 +75,19 @@ _RULE_HEAD_RE = re.compile(r"^(\S+)\s+\[([^\]]*)\]\s*(.*)$")
 _RULE_ID_RE = re.compile(r"R[0-9]+")
 _APPLIES_MARK = " | applies:"
 _CHECK_MARK = " | check:"
+PYTHON_MIN = (3, 10)
+CONTEXT7_DEFAULT_CMD = "npx ctx7@latest"  # the default in references/context7.md
+# Hint and home page for each external tool that preflight names when it is missing.
+TOOL_HINTS: dict[str, tuple[str, str]] = {
+    "python": ("Python 3.10 or later", "https://www.python.org"),
+    "git": ("", "https://git-scm.com"),
+    "gh": ("GitHub CLI", "https://cli.github.com"),
+    "gt": ("Gitea CLI, version 2 or later", "https://gitea.com/gitea/cli"),
+    "glab": ("GitLab CLI", "https://gitlab.com/gitlab-org/cli"),
+    "herdr": ("", "https://herdr.dev"),
+    "npx": ("Node.js", "https://nodejs.org"),
+    "node": ("Node.js", "https://nodejs.org"),
+}
 
 
 def _num(value: str) -> int:
@@ -521,7 +536,7 @@ def _path_warnings(repo_root: Path) -> list[str]:
     for rel in WARNED_PATHS:
         if not (repo_root / rel).exists():
             warnings.append(f"{rel} is missing")
-        elif not _is_committed(repo_root, rel):
+        elif _on_path("git") and not _is_committed(repo_root, rel):
             warnings.append(
                 f"{rel} is not committed; ticket worktrees are cut from committed history and will not have it"
             )
@@ -538,25 +553,118 @@ def _rules_check(repo_root: Path) -> dict[str, str]:
     return _check("rules", "ok", f"{len(parsed['rules'])} rules")
 
 
+def _running_python() -> tuple[int, int]:
+    """Major and minor version of the interpreter running the checks. Tests patch this, not sys.version_info."""
+    return sys.version_info[0], sys.version_info[1]
+
+
+def _on_path(tool: str) -> bool:
+    return shutil.which(tool) is not None
+
+
+def _tool_info(tool: str) -> str:
+    """Hint and home page of a tool from TOOL_HINTS, comma-separated; empty for a tool with no entry."""
+    hint, url = TOOL_HINTS.get(tool, ("", ""))
+    return ", ".join(part for part in (hint, url) if part)
+
+
+def _missing_item(tool: str, extra: str = "") -> str:
+    """One missing tool for the tools row, for example 'gh (GitHub CLI, https://cli.github.com)'."""
+    info = ", ".join(part for part in (_tool_info(tool), extra) if part)
+    return f"{tool} ({info})" if info else tool
+
+
+def _tools_check(config: dict[str, Any] | None) -> dict[str, str]:
+    """Python 3.10 or later and git; with a valid config also the tracker CLI, and Herdr in herdr mode."""
+    found: list[str] = []
+    missing: list[str] = []
+    major, minor = _running_python()
+    if (major, minor) < PYTHON_MIN:
+        missing.append(_missing_item("python", f"running {major}.{minor}"))
+    else:
+        found.append(f"python {major}.{minor}")
+    tools = ["git"]
+    if config is not None:
+        tools.append(bong_tracker.get_remote_spec(config)[1])
+        if bong_herdr.runtime_mode(config) == "herdr":
+            tools.append("herdr")
+    for tool in tools:
+        if _on_path(tool):
+            found.append(tool)
+        else:
+            missing.append(_missing_item(tool))
+    if missing:
+        return _check("tools", "fail", "missing: " + "; ".join(missing))
+    return _check("tools", "ok", ", ".join(found))
+
+
+def _needs_tools(name: str, tools: tuple[str, ...], probe: Callable[[], str]) -> dict[str, str]:
+    """Run a check that calls external commands, or skip it and name the first of them that is not on PATH."""
+    for tool in tools:
+        if not _on_path(tool):
+            return _check(name, "skipped", f"needs {tool}")
+    return _guarded(name, probe)
+
+
+def _tracker_cli(config: dict[str, Any]) -> str | None:
+    """Tracker CLI of the locked platform, named as the tracker script names it; None when the config cannot say."""
+    try:
+        return bong_tracker.get_remote_spec(config)[1]
+    except ValueError:
+        return None
+
+
+def _herdr_mode(config: dict[str, Any]) -> str | None:
+    """Runtime mode of the config; None when the config cannot say, so the Herdr check reports that itself."""
+    try:
+        return bong_herdr.runtime_mode(config)
+    except ValueError:
+        return None
+
+
+def _context7_warnings(config: dict[str, Any]) -> list[str]:
+    """Warn when Context7 is on but the first word of its command is not on PATH. A warning only: a fallback exists."""
+    context7 = config.get("context7")
+    if not isinstance(context7, dict) or context7.get("enabled") is not True:
+        return []
+    cmd = str(context7.get("cmd") or "").strip() or CONTEXT7_DEFAULT_CMD
+    try:
+        tool = shlex.split(cmd)[0]
+    except ValueError as exc:
+        return [f"context7.cmd is not a valid command line: {exc}"]
+    if _on_path(tool):
+        return []
+    info = _tool_info(tool)
+    suffix = f" ({info})" if info else ""
+    return [f"Context7 is on but {tool} is not installed{suffix}; agents will read installed sources instead"]
+
+
 def preflight(need: int, config_path: str, repo_root: Path) -> dict[str, Any]:
-    """Start-up checks for a skill: scripts version, config, rules, remote lock, tracker auth and Herdr."""
-    checks = [_version_check(need)]
+    """Start-up checks for a skill: scripts version, external tools (tools row), config, rules, remote lock,
+    tracker auth and Herdr. A check whose tool is not on PATH is skipped and names that tool."""
     config, config_check = _load_config_check(config_path, repo_root)
-    checks.append(config_check)
-    checks.append(_rules_check(repo_root))
+    valid_config = config if config_check["status"] == "ok" else None
+    checks = [_version_check(need), _tools_check(valid_config), config_check, _rules_check(repo_root)]
     if config is None:
         checks.extend(_check(name, "skipped", "needs a readable config") for name in ("remote", "auth", "herdr"))
     else:
-        checks.append(_guarded("remote", lambda: _remote_detail(config, repo_root)))
-        checks.append(_guarded("auth", lambda: _auth_detail(config, repo_root)))
-        checks.append(_guarded("herdr", lambda: _herdr_detail(config, repo_root)))
+        checks.append(_needs_tools("remote", ("git",), lambda: _remote_detail(config, repo_root)))
+        cli = _tracker_cli(config)
+        checks.append(
+            _needs_tools("auth", ("git",) if cli is None else ("git", cli), lambda: _auth_detail(config, repo_root))
+        )
+        herdr_tools = ("herdr",) if _herdr_mode(config) == "herdr" else ()
+        checks.append(_needs_tools("herdr", herdr_tools, lambda: _herdr_detail(config, repo_root)))
     failed = any(check["status"] == "fail" for check in checks)
+    warnings = _path_warnings(repo_root)
+    if valid_config is not None:
+        warnings += _context7_warnings(valid_config)
     return {
         "status": "fail" if failed else "ok",
         "version": BONG_VERSION,
         "need": need,
         "checks": checks,
-        "warnings": _path_warnings(repo_root),
+        "warnings": warnings,
     }
 
 
@@ -1196,7 +1304,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--state", default=DEFAULT_STATE_PATH, help="Path to .bong/state.json")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_pre = sub.add_parser("preflight", help="Check scripts version, config, remote, tracker auth and Herdr")
+    p_pre = sub.add_parser(
+        "preflight", help="Check scripts version, external tools, config, remote, tracker auth and Herdr"
+    )
     p_pre.add_argument("--need", type=int, required=True, help="Scripts version the calling skill needs")
 
     p_res = sub.add_parser("resume", help="One suggested action per open child ticket of a parent")
