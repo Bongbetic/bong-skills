@@ -258,6 +258,11 @@ def _ticket_applying_must(
     return _applying_must(parsed, bong_tracker._extract_touches_from_issue(issue))
 
 
+def _ticket_issue_touches(config: dict[str, Any], repo_root: Path, ticket: int) -> list[str]:
+    """Touches of a ticket's issue, read from the tracker every time."""
+    return bong_tracker._extract_touches_from_issue(bong_tracker.ticket_view(config, repo_root, str(ticket)))
+
+
 def _first_rules_error(parsed: dict[str, Any]) -> str:
     first = parsed["errors"][0]
     return f"{RULES_RELPATH} line {first['line']}: {first['message']}"
@@ -434,8 +439,22 @@ def _is_ancestor(repo_root: Path, ancestor: str, descendant: str) -> bool:
     return proc.returncode == 0
 
 
+def _evidence_head(repo_root: Path, ticket: int) -> str | None:
+    """head_sha in the ticket's checks evidence file; None when the file is missing or unreadable."""
+    try:
+        record = json.loads(checks_evidence_path(repo_root, ticket).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    head = record.get("head_sha") if isinstance(record, dict) else None
+    return head if isinstance(head, str) else None
+
+
 def _worktree_facts(repo_root: Path, ticket: int, parent: int) -> dict[str, Any]:
-    """exists, dirty, ahead and merged for the ticket worktree and branch."""
+    """exists, dirty, ahead and merged for the ticket worktree and branch.
+
+    merged: the ticket branch is in the spec branch and its checks evidence was written at the branch head,
+    so a fresh or reopened branch with an old checks file is not merged.
+    """
     wt = bong_worktree._ticket_worktree(repo_root, ticket)
     t_br = bong_worktree._ticket_branch(ticket)
     s_br = bong_worktree._spec_branch(parent)
@@ -443,7 +462,13 @@ def _worktree_facts(repo_root: Path, ticket: int, parent: int) -> dict[str, Any]
     dirty = exists and bool(run_cmd(["git", "status", "--porcelain"], cwd=wt, check=False).stdout.strip())
     both = bong_worktree._branch_exists(repo_root, t_br) and bong_worktree._branch_exists(repo_root, s_br)
     ahead = _rev_count(repo_root, s_br, t_br) if both else 0
-    merged = both and _is_ancestor(repo_root, t_br, s_br) and checks_evidence_path(repo_root, ticket).is_file()
+    branch_head = _head_or_none(repo_root, ticket) if both else None
+    merged = (
+        both
+        and branch_head is not None
+        and _is_ancestor(repo_root, t_br, s_br)
+        and _evidence_head(repo_root, ticket) == branch_head
+    )
     return {"exists": exists, "dirty": dirty, "ahead": ahead, "merged": merged}
 
 
@@ -663,6 +688,21 @@ def _dirty(wt: Path) -> bool:
     return bool(run_cmd(["git", "status", "--porcelain"], cwd=wt).stdout.strip())
 
 
+def _worktree_position(wt: Path) -> tuple[str, str]:
+    """HEAD commit of a worktree and the branch it is on ('' when HEAD is detached)."""
+    head = run_cmd(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
+    name = run_cmd(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=wt).stdout.strip()
+    return head, "" if name == "HEAD" else name
+
+
+def _worktree_not_on_ticket_reason(wt: Path, t_br: str, wt_head: str, wt_branch: str, branch_head: str) -> str:
+    where = f"branch {wt_branch}" if wt_branch else "a detached HEAD"
+    return (
+        f"ticket worktree {wt} is at {wt_head[:12]} on {where}, not at the head of {t_br} "
+        f"({branch_head[:12]}); check out {t_br} there, then rerun gate-ticket"
+    )
+
+
 def gate_ticket(
     config: dict[str, Any],
     repo_root: Path,
@@ -680,6 +720,15 @@ def gate_ticket(
 
     if not wt.is_dir():
         reason = f"ticket worktree {wt} does not exist; run start-ticket first"
+        return _gate_fail(**ctx, stage="worktree", reason=reason)
+    t_br = bong_worktree._ticket_branch(ticket)
+    branch_head = _head_or_none(repo_root, ticket)
+    if branch_head is None:
+        reason = f"ticket branch {t_br} does not exist; the worktree {wt} cannot be checked against it"
+        return _gate_fail(**ctx, stage="worktree", reason=reason)
+    wt_head, wt_branch = _worktree_position(wt)
+    if wt_head != branch_head:
+        reason = _worktree_not_on_ticket_reason(wt, t_br, wt_head, wt_branch, branch_head)
         return _gate_fail(**ctx, stage="worktree", reason=reason)
     if not touches:
         return _gate_fail(
@@ -718,6 +767,7 @@ def gate_ticket(
         extra_cmds=[verification] if verification else None,
         named_cmds=_rule_check_cmds(applied),
         exclude=list(END_ONLY_CHECKS),
+        gate=True,
     )
     if record["status"] != "pass":
         failed = _failed_results(record)
@@ -728,6 +778,10 @@ def gate_ticket(
             failed=failed,
             failed_rules=_failed_rule_ids(failed),
         )
+
+    if _dirty(wt):
+        reason = f"a check changed files in the worktree {wt}; commit or discard them, then rerun gate-ticket"
+        return _gate_fail(**ctx, stage="uncommitted", reason=reason)
 
     bong_tracker.ticket_state(config, repo_root, str(ticket), "in-review")
     return {
@@ -743,36 +797,65 @@ def gate_ticket(
 def land_ticket(
     config: dict[str, Any], repo_root: Path, parent: int, ticket: int, config_path: str
 ) -> dict[str, Any]:
-    """Merge the ticket into the spec worktree when its evidence and rules are valid at head. Never closes."""
+    """Merge the ticket into the spec worktree when its Touches, evidence and rules are valid at head.
+
+    The merge takes the head the evidence was checked against, so a commit made after that is refused.
+    Never closes.
+    """
     parsed = load_rules(repo_root)
     try:
-        applied = _ticket_applying_must(config, repo_root, ticket, parsed)
+        touches = _ticket_issue_touches(config, repo_root, ticket)
     except (RuntimeError, ValueError, OSError) as exc:
         reason = f"cannot read ticket #{ticket} for its Touches: {_one_line(exc)}"
         return {"status": "refused", "ticket": ticket, "problems": [reason]}
-    problems = _ticket_evidence_problems(repo_root, ticket, ticket_head_sha(repo_root, ticket), parsed, applied)
+    if not touches:
+        return {"status": "refused", "ticket": ticket, "problems": ["the issue has no Touches"]}
+    try:
+        bong_worktree.verify_touches(str(parent), str(ticket), touches, repo_root)
+    except bong_worktree.WorktreeError as err:
+        return {"status": "refused", "ticket": ticket, "problems": [str(err)]}
+    head = ticket_head_sha(repo_root, ticket)
+    problems = _ticket_evidence_problems(repo_root, ticket, head, parsed, _applying_must(parsed, touches))
     if problems:
         return {"status": "refused", "ticket": ticket, "problems": problems}
     try:
-        return bong_worktree.merge_ticket(str(parent), str(ticket), repo_root, config_path=config_path)
+        return bong_worktree.merge_ticket(
+            str(parent), str(ticket), repo_root, config_path=config_path, expected_head=head
+        )
     except bong_worktree.WorktreeError as err:
         return {"status": err.status, "ticket": ticket, "error": str(err), **err.fields}
 
 
-def _not_closable(config: dict[str, Any], repo_root: Path, parent: int, ticket: int, parsed: dict[str, Any]) -> str:
-    """Why a ticket must not be closed by close-wave; '' when it may be."""
+def _not_closable(
+    config: dict[str, Any], repo_root: Path, parent: int, ticket: int, parsed: dict[str, Any], spec_head: str
+) -> str:
+    """Why close-wave must not close a ticket; '' when it may. spec_head is the commit the spec checks ran on."""
     t_br = bong_worktree._ticket_branch(ticket)
     s_br = bong_worktree._spec_branch(parent)
     if not bong_worktree._branch_exists(repo_root, t_br):
         return f"branch {t_br} does not exist; nothing to verify"
     if not _is_ancestor(repo_root, t_br, s_br):
         return f"branch {t_br} is not merged into {s_br}"
+    head = ticket_head_sha(repo_root, ticket)
+    if not _is_ancestor(repo_root, head, spec_head):
+        return "merged after the spec checks ran; run close-wave again"
     try:
         applied = _ticket_applying_must(config, repo_root, ticket, parsed)
     except (RuntimeError, ValueError, OSError) as exc:
         return f"cannot read ticket #{ticket} for its Touches: {_one_line(exc)}"
-    head = ticket_head_sha(repo_root, ticket)
     return "; ".join(_ticket_evidence_problems(repo_root, ticket, head, parsed, applied))
+
+
+def _spec_dirty(spec_wt: Path, after_checks: bool) -> dict[str, Any]:
+    """The close-wave refusal for a spec worktree with uncommitted changes, before or after the spec checks."""
+    if after_checks:
+        reason = (
+            f"a spec check changed files in the spec worktree {spec_wt}; commit or discard them there, "
+            "and run the check in its verify mode (not one that writes files), then rerun close-wave"
+        )
+    else:
+        reason = f"spec worktree {spec_wt} has uncommitted changes; commit or discard them there, then rerun close-wave"
+    return {"status": "fail", "stage": "spec-dirty", "worktree": str(spec_wt), "reason": reason}
 
 
 def _cleanup_closed(repo_root: Path, parent: int, ticket: int, state_path: str) -> str:
@@ -808,17 +891,22 @@ def close_wave(
         exclude=list(END_ONLY_CHECKS),
         extra_cmds=extra_cmds,
     )
+    spec_wt = bong_worktree._spec_worktree(repo_root, parent)
+    if spec["dirty"]:
+        return _spec_dirty(spec_wt, after_checks=False)
     if spec["status"] != "pass":
         failed = _failed_results(spec)
         reason = _checks_reason(spec, failed, CLOSE_NO_RUN_REASON)
         return {"status": "fail", "stage": "spec-checks", "failed": failed, "reason": reason}
+    if _dirty(spec_wt):
+        return _spec_dirty(spec_wt, after_checks=True)
 
     closed: list[int] = []
     skipped: list[dict[str, Any]] = []
     close_errors: list[dict[str, Any]] = []
     comment_tail = f"spec checks pass at {spec['head_sha'][:12]}."
     for ticket in tickets:
-        reason = _not_closable(config, repo_root, parent, ticket, parsed)
+        reason = _not_closable(config, repo_root, parent, ticket, parsed, spec["head_sha"])
         if reason:
             skipped.append({"ticket": ticket, "reason": reason})
             continue

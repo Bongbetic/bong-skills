@@ -220,6 +220,33 @@ class TestMergeTicket(_RepoTestCase):
         )
         self.assertNotEqual(no_merge_in_progress.returncode, 0)
 
+    def test_expected_head_merges_that_commit(self) -> None:
+        wt = self._ticket("102")
+        checked = self._git(wt, "rev-parse", "HEAD").strip()
+        result = bong_worktree.merge_ticket("42", "102", self.repo, expected_head=checked)
+        self.assertEqual(result["status"], "merged")
+        self.assertEqual((self._spec_wt() / "src" / "a.py").read_text(encoding="utf-8"), "a = 1\n")
+
+    def test_branch_that_moved_after_the_check_is_head_moved_and_nothing_merges(self) -> None:
+        wt = self._ticket("103")
+        checked = self._git(wt, "rev-parse", "HEAD").strip()
+        self._commit(wt, "src/b.py", "b = 2\n", "late commit")
+        moved = self._git(wt, "rev-parse", "HEAD").strip()
+        with self.assertRaises(RuntimeError) as ctx:
+            bong_worktree.merge_ticket("42", "103", self.repo, expected_head=checked)
+        self.assertEqual(ctx.exception.status, "head_moved")
+        self.assertEqual(ctx.exception.fields, {"expected_head": checked, "branch_head": moved})
+        self.assertIn("moved", str(ctx.exception))
+        spec_files = self._git(self.repo, "ls-tree", "-r", "--name-only", "bong/spec-42").splitlines()
+        self.assertNotIn("src/a.py", spec_files)
+
+    def test_expected_head_that_is_not_a_full_sha_is_refused_before_any_merge(self) -> None:
+        self._ticket("104")
+        with self.assertRaises(ValueError) as ctx:
+            bong_worktree.merge_ticket("42", "104", self.repo, expected_head="--abort")
+        self.assertIn("invalid expected_head", str(ctx.exception))
+        self.assertFalse(self._spec_wt().exists())
+
     def test_refused_merge_without_conflict_is_merge_failed(self) -> None:
         self._ticket("301", "shared.txt", "ticket\n")
         self._git(self.repo, "worktree", "add", str(self._spec_wt()), "bong/spec-42")
@@ -389,6 +416,7 @@ class TestRunChecks(_RepoTestCase):
             "status": "pass",
             "results": [{"name": "test", "cmd": cmd, "exit": 0, "tail": []}],
             "dirty": False,
+            "gate": False,
         }
         self.assertEqual(self._evidence("ticket-101-checks.json"), expected)
         printed = self._printed(result)
@@ -513,6 +541,13 @@ class TestRunChecks(_RepoTestCase):
         self.assertEqual(evidence["dirty"], False)
         self.assertEqual(evidence["head_sha"], pre_head)
         self.assertNotEqual(self._git(wt, "rev-parse", "HEAD").strip(), pre_head)
+
+    def test_gate_flag_is_recorded_in_the_evidence(self) -> None:
+        self._ticket("101")
+        self._write_config({"test": _py("import sys; sys.exit(0)")})
+        result = bong_worktree.run_checks("42", "101", self.repo, gate=True)
+        self.assertIs(result["gate"], True)
+        self.assertIs(self._evidence("ticket-101-checks.json")["gate"], True)
 
     def test_dirty_flag_is_false_when_check_creates_files_in_worktree(self) -> None:
         wt = self._ticket("101")

@@ -353,7 +353,7 @@ class TestStateLockProbe(_StateTempDir):
 HEAD = "0123456789abcdef0123456789abcdef01234567"
 OLD_HEAD = "fedcba9876543210fedcba9876543210fedcba98"
 CHECKS_PASS = json.dumps(
-    {"ticket": "7", "head_sha": HEAD, "status": "pass", "results": [], "dirty": False},
+    {"ticket": "7", "head_sha": HEAD, "status": "pass", "results": [], "dirty": False, "gate": True},
     indent=2,
 )
 REVIEW_PASS = f"Verdict: PASS\nHead: {HEAD}\nRules: none\n"
@@ -419,6 +419,21 @@ class TestParseReviewEvidence(unittest.TestCase):
         parsed = bong_common.parse_review_evidence(f"\n\nVerdict: PASS\n\nHead: {HEAD}\n\nRules: none\n")
         self.assertEqual(parsed["verdict"], "PASS")
         self.assertEqual(parsed["problems"], [])
+
+    def test_rule_listed_twice_is_a_problem_and_fail_wins(self) -> None:
+        parsed = bong_common.parse_review_evidence(f"Verdict: PASS\nHead: {HEAD}\nRules: R1 fail, R1 ok\n")
+        self.assertEqual(parsed["rules"], {"R1": "fail"})
+        self.assertEqual(parsed["problems"], ["rule id R1 listed twice on the Rules line"])
+
+    def test_fail_listed_second_also_wins(self) -> None:
+        parsed = bong_common.parse_review_evidence(f"Verdict: PASS\nHead: {HEAD}\nRules: R1 ok, R1 fail\n")
+        self.assertEqual(parsed["rules"], {"R1": "fail"})
+        self.assertEqual(parsed["problems"], ["rule id R1 listed twice on the Rules line"])
+
+    def test_same_outcome_listed_twice_is_still_a_problem(self) -> None:
+        parsed = bong_common.parse_review_evidence(f"Verdict: PASS\nHead: {HEAD}\nRules: R2 ok, R2 ok\n")
+        self.assertEqual(parsed["rules"], {"R2": "ok"})
+        self.assertEqual(parsed["problems"], ["rule id R2 listed twice on the Rules line"])
 
     def test_missing_rules_line_is_a_problem(self) -> None:
         parsed = bong_common.parse_review_evidence(f"Verdict: PASS\nHead: {HEAD}\n")
@@ -492,7 +507,7 @@ class TestEvidenceProblems(unittest.TestCase):
         )
 
     def test_checks_status_fail(self) -> None:
-        self.write_checks(json.dumps({"head_sha": HEAD, "status": "fail"}))
+        self.write_checks(json.dumps({"head_sha": HEAD, "status": "fail", "gate": True}))
         self.write_review(REVIEW_PASS)
         self.assertEqual(
             self.problems(),
@@ -500,7 +515,7 @@ class TestEvidenceProblems(unittest.TestCase):
         )
 
     def test_stale_checks_names_both_short_shas(self) -> None:
-        self.write_checks(json.dumps({"head_sha": OLD_HEAD, "status": "pass"}))
+        self.write_checks(json.dumps({"head_sha": OLD_HEAD, "status": "pass", "gate": True}))
         self.write_review(REVIEW_PASS)
         problems = self.problems()
         self.assertEqual(len(problems), 1)
@@ -526,6 +541,46 @@ class TestEvidenceProblems(unittest.TestCase):
         problems = self.problems()
         self.assertEqual(len(problems), 1)
         self.assertIn("review file .bong/handoffs/ticket-7-review.md is stale", problems[0])
+
+    def test_checks_not_written_by_gate_ticket_is_refused(self) -> None:
+        record = {"ticket": "7", "head_sha": HEAD, "status": "pass", "results": [], "dirty": False, "gate": False}
+        self.write_checks(json.dumps(record))
+        self.write_review(REVIEW_PASS)
+        self.assertEqual(
+            self.problems(),
+            ["checks file .bong/handoffs/ticket-7-checks.json was not written by gate-ticket; rerun gate-ticket"],
+        )
+
+    def test_checks_without_a_gate_key_is_refused(self) -> None:
+        self.write_checks(json.dumps({"head_sha": HEAD, "status": "pass", "results": [], "dirty": False}))
+        self.write_review(REVIEW_PASS)
+        self.assertEqual(
+            self.problems(),
+            ["checks file .bong/handoffs/ticket-7-checks.json was not written by gate-ticket; rerun gate-ticket"],
+        )
+
+    def test_checks_that_ran_on_uncommitted_changes_are_refused(self) -> None:
+        record = {"ticket": "7", "head_sha": HEAD, "status": "pass", "results": [], "dirty": True, "gate": True}
+        self.write_checks(json.dumps(record))
+        self.write_review(REVIEW_PASS)
+        self.assertEqual(
+            self.problems(),
+            [
+                "checks file .bong/handoffs/ticket-7-checks.json ran on uncommitted changes; "
+                "commit, then rerun gate-ticket"
+            ],
+        )
+
+    def test_rule_listed_twice_with_a_fail_is_refused_as_both(self) -> None:
+        self.write_checks(CHECKS_PASS)
+        self.write_review(f"Verdict: PASS\nHead: {HEAD}\nRules: R1 fail, R1 ok\n")
+        self.assertEqual(
+            self.problems(required=("R1",)),
+            [
+                "review file .bong/handoffs/ticket-7-review.md: rule id R1 listed twice on the Rules line",
+                "review file .bong/handoffs/ticket-7-review.md marks rule R1 as fail",
+            ],
+        )
 
     def test_review_head_prefix_of_seven_is_accepted(self) -> None:
         self.write_checks(CHECKS_PASS)

@@ -35,6 +35,7 @@ GIT_IDENTITY_ENV = {
 PARENT = 42
 PASS_CMD = shlex.join([sys.executable, "-c", "pass"])
 FAIL_CMD = shlex.join([sys.executable, "-c", "import sys; sys.exit(3)"])
+WRITE_FILE_CMD = shlex.join([sys.executable, "-c", "open('made.txt', 'w').write('x')"])
 TRACKER_CALLS = (
     "ticket_view",
     "list_issues",
@@ -165,6 +166,10 @@ class FakeTracker:
         return {"status": "ok", **self.verify_remote_lock(config, repo_root)}
 
 
+def _not_gate_problem(ticket: int) -> str:
+    return f"checks file .bong/handoffs/ticket-{ticket}-checks.json was not written by gate-ticket; rerun gate-ticket"
+
+
 def _no_tracker_cli(cmd: list[str], cwd: Any = None, input_text: Any = None, check: bool = True) -> None:
     raise AssertionError(f"tests must not run a tracker or Herdr command: {cmd}")
 
@@ -213,6 +218,9 @@ class FlowRepoTestCase(unittest.TestCase):
         return self._git(cwd, "rev-parse", "HEAD").strip()
 
     def _ticket(self, ticket: int, rel: str = "src/a.py", text: str = "a = 1\n") -> Path:
+        """A ticket worktree with one commit. An unknown ticket gets an issue whose Touches is rel."""
+        if ticket not in self.tracker.issues:
+            self.tracker.add(make_issue(ticket, ["ticket", "in-progress"], issue_body(touches=rel)))
         wt = Path(bong_worktree.create_ticket_worktree("42", str(ticket), self.repo)["worktree_path"])
         self._commit(wt, rel, text, f"ticket {ticket}")
         return wt
@@ -220,7 +228,7 @@ class FlowRepoTestCase(unittest.TestCase):
     def _ready(self, ticket: int, rel: str = "src/a.py", text: str = "a = 1\n") -> Path:
         """A committed ticket with a passing checks evidence file at its head."""
         wt = self._ticket(ticket, rel, text)
-        bong_worktree.run_checks(42, ticket, self.repo, config_path=".bong/config.json")
+        bong_worktree.run_checks(42, ticket, self.repo, config_path=".bong/config.json", gate=True)
         return wt
 
     def _write_review(self, ticket: int, verdict: str, head: str, rules: str = "Rules: none") -> None:
@@ -445,6 +453,18 @@ class TestResume(FlowRepoTestCase):
         row = {r["number"]: r for r in self._json(self._cli(["resume", "--parent", "42"]))["tickets"]}[115]
         self.assertEqual((row["worktree"]["ahead"], row["action"]), (2, "gate"))
 
+    def test_reopened_ticket_with_an_old_checks_file_is_dispatched_not_closed(self) -> None:
+        self.tracker.add(make_issue(120, ["ticket", "ready-for-agent"], issue_body()))
+        self._land_ready(120)
+        self.assertEqual(self._cli(["land-ticket", "42", "120"]).exit_code, 0)
+        row = {r["number"]: r for r in self._json(self._cli(["resume", "--parent", "42"]))["tickets"]}[120]
+        self.assertEqual((row["worktree"]["merged"], row["action"]), (True, "close"))
+
+        self.assertTrue(bong_worktree.cleanup_ticket("120", self.repo, parent_id="42")["branch_deleted"])
+        bong_worktree.create_ticket_worktree("42", "120", self.repo)
+        row = {r["number"]: r for r in self._json(self._cli(["resume", "--parent", "42"]))["tickets"]}[120]
+        self.assertEqual((row["worktree"]["merged"], row["action"]), (False, "dispatch"))
+
     def test_unknown_blocker_counts_as_open(self) -> None:
         self.tracker.add(make_issue(108, ["ticket", "ready-for-agent"], issue_body(), blocked_by=(999,)))
         out = self._json(self._cli(["resume", "--parent", "42"]))
@@ -620,6 +640,46 @@ class TestGateTicket(FlowRepoTestCase):
         self.assertEqual(self.tracker.state_calls, [])
         self.assertEqual(out["failure"]["consecutive_failures"], 1)
 
+    def test_check_that_rewrites_files_fails_the_gate_uncommitted(self) -> None:
+        self._gate_issue(307, verification=WRITE_FILE_CMD)
+        self._ticket(307, "src/a.py")
+        result = self._cli(["gate-ticket", "42", "307"])
+        self.assertEqual(result.exit_code, 1)
+        out = self._json(result)
+        self.assertEqual((out["status"], out["stage"]), ("fail", "uncommitted"))
+        self.assertIn("a check changed files in the worktree", out["reason"])
+        self.assertEqual(self.tracker.state_calls, [])
+        self.assertEqual((self._checks_record(307)["gate"], self._checks_record(307)["dirty"]), (True, False))
+
+    def test_detached_ticket_worktree_fails_the_gate_at_the_worktree_stage(self) -> None:
+        self._gate_issue(308)
+        wt = self._ticket(308, "src/a.py")
+        self._git(wt, "checkout", "--detach")
+        self._commit(wt, "src/b.py", "b = 2\n", "detached commit")
+        result = self._cli(["gate-ticket", "42", "308"])
+        self.assertEqual(result.exit_code, 1)
+        out = self._json(result)
+        self.assertEqual((out["status"], out["stage"]), ("fail", "worktree"))
+        branch_head = self._git(self.repo, "rev-parse", "bong/ticket-308").strip()
+        self.assertIn("a detached HEAD", out["reason"])
+        self.assertIn(self._head(wt)[:12], out["reason"])
+        self.assertIn("bong/ticket-308", out["reason"])
+        self.assertIn(branch_head[:12], out["reason"])
+        self.assertEqual(self.tracker.state_calls, [])
+
+    def test_worktree_on_another_branch_fails_the_gate_at_the_worktree_stage(self) -> None:
+        self._gate_issue(309)
+        wt = self._ticket(309, "src/a.py")
+        self._git(wt, "checkout", "-b", "side")
+        self._commit(wt, "src/b.py", "b = 2\n", "side commit")
+        result = self._cli(["gate-ticket", "42", "309"])
+        self.assertEqual(result.exit_code, 1)
+        out = self._json(result)
+        self.assertEqual((out["status"], out["stage"]), ("fail", "worktree"))
+        self.assertIn("branch side", out["reason"])
+        self.assertIn("bong/ticket-309", out["reason"])
+        self.assertEqual(self.tracker.state_calls, [])
+
 
 class TestLandTicket(FlowRepoTestCase):
     def test_refuses_without_review_file_and_merges_nothing(self) -> None:
@@ -640,10 +700,11 @@ class TestLandTicket(FlowRepoTestCase):
         self.assertNotIn("src/a.py", self._spec_files())
 
     def test_refuses_pass_review_for_an_old_head(self) -> None:
+        self.tracker.add(make_issue(403, ["ticket", "in-progress"], issue_body(touches="src/**")))
         wt = self._ticket(403, "src/a.py")
         old_head = self._head(wt)
         self._commit(wt, "src/b.py", "b = 2\n", "second commit")
-        bong_worktree.run_checks(42, 403, self.repo, config_path=".bong/config.json")
+        bong_worktree.run_checks(42, 403, self.repo, config_path=".bong/config.json", gate=True)
         self._write_review(403, "PASS", old_head)
         result = self._cli(["land-ticket", "42", "403"])
         self.assertEqual(result.exit_code, 1)
@@ -671,6 +732,80 @@ class TestLandTicket(FlowRepoTestCase):
         self.assertEqual(out["status"], "conflict")
         self.assertEqual(out["conflict_files"], ["shared.txt"])
         self.assertEqual(self.tracker.closed, [])
+
+    def test_gate_review_and_land_merge_the_ticket(self) -> None:
+        self.tracker.add(make_issue(466, ["ticket", "in-progress"], issue_body(touches="src/**")))
+        wt = self._ticket(466, "src/a.py")
+        self.assertEqual(self._cli(["gate-ticket", "42", "466"]).exit_code, 0)
+        self._write_review(466, "PASS", self._head(wt))
+        result = self._cli(["land-ticket", "42", "466"])
+        self.assertEqual(result.exit_code, 0, result.stdout)
+        self.assertEqual(self._json(result)["status"], "merged")
+        self.assertIn("src/a.py", self._spec_files())
+
+    def test_land_refuses_checks_written_by_run_checks_directly(self) -> None:
+        wt = self._ticket(461, "src/a.py")
+        self.assertEqual(run_cli(bong_worktree, ["run-checks", "42", "461"]).exit_code, 0)
+        self._write_review(461, "PASS", self._head(wt))
+        out = self._json(self._cli(["land-ticket", "42", "461"]))
+        self.assertEqual(out["status"], "refused")
+        self.assertEqual(out["problems"], [_not_gate_problem(461)])
+        self.assertNotIn("src/a.py", self._spec_files())
+
+    def test_land_refuses_only_lint_written_directly(self) -> None:
+        self._write_checks({"lint": PASS_CMD, "test": PASS_CMD})
+        wt = self._ticket(462, "src/a.py")
+        self.assertEqual(run_cli(bong_worktree, ["run-checks", "42", "462", "--only", "lint"]).exit_code, 0)
+        self._write_review(462, "PASS", self._head(wt))
+        out = self._json(self._cli(["land-ticket", "42", "462"]))
+        self.assertEqual(out["status"], "refused")
+        self.assertEqual(out["problems"], [_not_gate_problem(462)])
+        self.assertNotIn("src/a.py", self._spec_files())
+
+    def test_land_refuses_checks_that_ran_on_uncommitted_changes(self) -> None:
+        wt = self._ticket(463, "src/a.py")
+        (wt / "src" / "a.py").write_text("a = 2\n", encoding="utf-8")
+        bong_worktree.run_checks(42, 463, self.repo, config_path=".bong/config.json", gate=True)
+        self._write_review(463, "PASS", self._head(wt))
+        out = self._json(self._cli(["land-ticket", "42", "463"]))
+        self.assertEqual(out["status"], "refused")
+        self.assertEqual(
+            out["problems"],
+            [
+                "checks file .bong/handoffs/ticket-463-checks.json ran on uncommitted changes; "
+                "commit, then rerun gate-ticket"
+            ],
+        )
+        self.assertNotIn("src/a.py", self._spec_files())
+
+    def test_land_refuses_the_reproduced_out_of_touches_and_protected_commits(self) -> None:
+        self.tracker.add(make_issue(465, ["ticket", "in-progress"], issue_body(touches="src/**")))
+        wt = self._ticket(465, "src/a.py")
+        self._commit(wt, "AGENTS.md", "# agents\n", "edit agents")
+        self._commit(wt, "other/out.txt", "out\n", "stray file")
+        bong_worktree.run_checks(42, 465, self.repo, config_path=".bong/config.json", gate=True)
+        self._write_review(465, "PASS", self._head(wt))
+        out = self._json(self._cli(["land-ticket", "42", "465"]))
+        self.assertEqual(out["status"], "refused")
+        self.assertEqual(len(out["problems"]), 1, out["problems"])
+        self.assertIn("outside declared Touches (src/**): AGENTS.md, other/out.txt", out["problems"][0])
+        self.assertIn("protected files not named literally in Touches: AGENTS.md", out["problems"][0])
+        self.assertNotIn("src/a.py", self._spec_files())
+
+    def test_branch_that_moves_between_the_check_and_the_merge_is_not_merged(self) -> None:
+        wt = self._land_ready(467)
+        real_merge = bong_worktree.merge_ticket
+
+        def commit_then_merge(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            self._commit(wt, "src/a.py", "a = 2\n", "late commit")
+            return real_merge(*args, **kwargs)
+
+        with mock.patch.object(bong_worktree, "merge_ticket", side_effect=commit_then_merge):
+            result = self._cli(["land-ticket", "42", "467"])
+        self.assertEqual(result.exit_code, 1)
+        out = self._json(result)
+        self.assertEqual(out["status"], "head_moved")
+        self.assertNotIn("src/a.py", self._spec_files())
 
 
 class TestCloseWave(FlowRepoTestCase):
@@ -764,6 +899,52 @@ class TestCloseWave(FlowRepoTestCase):
             [{"ticket": 509, "reason": "branch bong/ticket-509 does not exist; nothing to verify"}],
         )
         self.assertEqual(self.tracker.closed, [])
+
+    def test_uncommitted_spec_worktree_before_the_checks_is_spec_dirty(self) -> None:
+        self._land_ready(510)
+        self.assertEqual(self._cli(["land-ticket", "42", "510"]).exit_code, 0)
+        spec_wt = (self.repo / ".bong" / "worktrees" / "spec-42").resolve()
+        (spec_wt / "scratch.txt").write_text("wip\n", encoding="utf-8")
+        result = self._cli(["close-wave", "42", "510"])
+        self.assertEqual(result.exit_code, 1)
+        out = self._json(result)
+        self.assertEqual((out["status"], out["stage"]), ("fail", "spec-dirty"))
+        self.assertIn(str(spec_wt), out["reason"])
+        self.assertIn("commit or discard", out["reason"])
+        self.assertEqual(self.tracker.closed, [])
+
+    def test_check_that_rewrites_the_spec_worktree_is_spec_dirty(self) -> None:
+        self._land_ready(511)
+        self.assertEqual(self._cli(["land-ticket", "42", "511"]).exit_code, 0)
+        self._write_checks({"test": WRITE_FILE_CMD})
+        result = self._cli(["close-wave", "42", "511"])
+        self.assertEqual(result.exit_code, 1)
+        out = self._json(result)
+        self.assertEqual((out["status"], out["stage"]), ("fail", "spec-dirty"))
+        self.assertIn(str((self.repo / ".bong" / "worktrees" / "spec-42").resolve()), out["reason"])
+        self.assertIn("verify mode", out["reason"])
+        self.assertEqual(self.tracker.closed, [])
+
+    def test_ticket_merged_after_the_spec_checks_ran_is_skipped(self) -> None:
+        self._land_ready(512)
+        self.assertEqual(self._cli(["land-ticket", "42", "512"]).exit_code, 0)
+        self._land_ready(513, "src/c.py", "c = 3\n")
+        real_run_checks = bong_worktree.run_checks
+
+        def run_checks_then_land_513(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            record = real_run_checks(*args, **kwargs)
+            bong_worktree.merge_ticket("42", "513", self.repo)
+            return record
+
+        with mock.patch.object(bong_worktree, "run_checks", side_effect=run_checks_then_land_513):
+            result = self._cli(["close-wave", "42", "512", "513"])
+        out = self._json(result)
+        self.assertEqual(out["closed"], [512])
+        self.assertEqual(
+            out["skipped"],
+            [{"ticket": 513, "reason": "merged after the spec checks ran; run close-wave again"}],
+        )
+        self.assertEqual(self.tracker.closed, [512])
 
 
 class TestEndOnlyChecks(FlowRepoTestCase):
@@ -1276,6 +1457,15 @@ class TestRuleEvidence(FlowRepoTestCase):
         out = self._json(self._cli(["close-wave", "42", "441"]))
         self.assertEqual((out["status"], out["stage"]), ("fail", "rules"))
         self.assertFalse((self.repo / ".bong" / "worktrees" / "spec-42").exists())
+
+    def test_duplicate_rule_listed_fail_first_is_refused_through_land(self) -> None:
+        wt = self._gated_ticket(422)
+        self._write_review(422, "PASS", self._head(wt), "Rules: R3 fail, R3 ok")
+        out = self._json(self._cli(["land-ticket", "42", "422"]))
+        self.assertEqual(out["status"], "refused")
+        self.assertIn("rule id R3 listed twice on the Rules line", " ".join(out["problems"]))
+        self.assertIn("marks rule R3 as fail", " ".join(out["problems"]))
+        self.assertNotIn("src/a.py", self._spec_files())
 
     def test_resume_offers_review_until_the_rule_is_listed(self) -> None:
         wt = self._gated_ticket(431)

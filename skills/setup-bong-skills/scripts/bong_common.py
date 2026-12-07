@@ -457,7 +457,12 @@ def _parse_rules_line(line: str, problems: list[str]) -> dict[str, str] | None:
         if match is None:
             problems.append("the 'Rules:' line is malformed; expected 'Rules: none' or 'Rules: R1 ok, R4 fail'")
             return None
-        rules[match.group(1)] = match.group(2)
+        rule_id, outcome = match.group(1), match.group(2)
+        if rule_id in rules:
+            problems.append(f"rule id {rule_id} listed twice on the Rules line")
+            if rules[rule_id] == "fail":
+                outcome = "fail"
+        rules[rule_id] = outcome
     return rules
 
 
@@ -521,6 +526,10 @@ def _checks_problems(path: Path, head_sha: str) -> list[str]:
         problems.append(
             f"checks file {name} is stale: head {_short_sha(checks_head)} is not {_short_sha(head_sha)}"
         )
+    if record.get("gate") is not True:
+        problems.append(f"checks file {name} was not written by gate-ticket; rerun gate-ticket")
+    if record.get("dirty") is True:
+        problems.append(f"checks file {name} ran on uncommitted changes; commit, then rerun gate-ticket")
     return problems
 
 

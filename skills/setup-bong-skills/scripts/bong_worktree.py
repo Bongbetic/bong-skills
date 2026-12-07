@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import shlex
 import subprocess
 import sys
@@ -34,6 +35,7 @@ PROTECTED_FILES = ("docs/rules.md", "docs/principles.md", "AGENTS.md", ".bong/co
 # A check that runs longer than this is a failed check (exit 124) unless runtime.check_timeout_s says otherwise.
 DEFAULT_CHECK_TIMEOUT_S = 1800
 CHECK_TAIL_LINES = 20
+_FULL_SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 
 
 class WorktreeError(RuntimeError):
@@ -263,15 +265,35 @@ def _merge_failure(
     )
 
 
+def _check_expected_head(repo_root: Path, t_br: str, expected_head: str) -> None:
+    """Raise head_moved when the ticket branch no longer points at the commit the caller checked."""
+    branch_head = run_cmd(["git", "rev-parse", t_br], cwd=repo_root).stdout.strip()
+    if branch_head != expected_head:
+        raise WorktreeError(
+            f"Ticket branch {t_br} moved from {expected_head[:12]} to {branch_head[:12]} after its "
+            "evidence was checked; rerun gate-ticket",
+            status="head_moved",
+            expected_head=expected_head,
+            branch_head=branch_head,
+        )
+
+
 def merge_ticket(
     parent_id: str,
     ticket_id: str,
     repo_root: Path,
     config_path: str = DEFAULT_CONFIG_PATH,
+    expected_head: str | None = None,
 ) -> dict[str, Any]:
-    """Merge clean ticket branch into bong/spec-<parent_id>, always inside the spec worktree."""
+    """Merge clean ticket branch into bong/spec-<parent_id>, always inside the spec worktree.
+
+    expected_head, a full commit sha, is the head the caller checked. The merge takes that commit, and
+    a branch that has moved away from it is refused with status head_moved.
+    """
     pid = validate_id(parent_id)
     tid = validate_id(ticket_id)
+    if expected_head is not None and not _FULL_SHA.fullmatch(expected_head):
+        raise ValueError(f"invalid expected_head {expected_head!r}: expected a full commit sha")
     spec_br = _spec_branch(pid)
     t_br = _ticket_branch(tid)
     wt_path = _ticket_worktree(repo_root, tid)
@@ -284,10 +306,13 @@ def merge_ticket(
             raise RuntimeError(
                 f"Ticket worktree {wt_path} has uncommitted changes; commit or discard before merge."
             )
+    if expected_head is not None:
+        _check_expected_head(repo_root, t_br, expected_head)
 
     spec_wt = _ensure_spec_worktree(repo_root, pid, config_path)
+    merge_target = expected_head or t_br
     merge_proc = run_cmd(
-        ["git", "merge", "--no-ff", "--no-edit", t_br, "-m", f"Merge ticket #{tid} into {spec_br}"],
+        ["git", "merge", "--no-ff", "--no-edit", merge_target, "-m", f"Merge ticket #{tid} into {spec_br}"],
         cwd=spec_wt,
         check=False,
     )
@@ -495,7 +520,9 @@ def _existing_ticket_worktree(repo_root: Path, ticket_id: str) -> Path:
     return wt_path
 
 
-def _checks_record(label: str, head_sha: str, results: list[dict[str, Any]], dirty: bool) -> dict[str, Any]:
+def _checks_record(
+    label: str, head_sha: str, results: list[dict[str, Any]], dirty: bool, gate: bool = False
+) -> dict[str, Any]:
     """The evidence object: pass only when something ran and every exit code is 0."""
     passed = bool(results) and all(result["exit"] == 0 for result in results)
     record: dict[str, Any] = {
@@ -504,6 +531,7 @@ def _checks_record(label: str, head_sha: str, results: list[dict[str, Any]], dir
         "status": "pass" if passed else "fail",
         "results": results,
         "dirty": dirty,
+        "gate": gate,
     }
     if not results:
         record["reason"] = "no verification ran"
@@ -520,13 +548,15 @@ def run_checks(
     spec: bool = False,
     named_cmds: list[tuple[str, str]] | None = None,
     exclude: list[str] | None = None,
+    gate: bool = False,
 ) -> dict[str, Any]:
     """Run the configured checks, then named_cmds, then extra_cmds, in a ticket or spec worktree.
 
     exclude names configured checks to skip; named_cmds and extra_cmds always run. Ticket mode runs in
     .bong/worktrees/ticket-<ticket_id>. spec=True (ticket_id None) runs in
     .bong/worktrees/spec-<parent_id>, created when missing. The evidence object is written under
-    <repo_root>/.bong/handoffs and returned with its path in "evidence_path".
+    <repo_root>/.bong/handoffs and returned with its path in "evidence_path". gate=True marks the record
+    as written by gate-ticket; only bong_flow.gate_ticket passes it.
     """
     pid = validate_id(parent_id)
     if spec and ticket_id is not None:
@@ -551,7 +581,7 @@ def run_checks(
     dirty = bool(run_cmd(["git", "status", "--porcelain"], cwd=cwd).stdout.strip())
     timeout = _check_timeout_s(config)
     results = [_run_one(name, cmd, cwd, timeout) for name, cmd in selected]
-    record = _checks_record(label, head_sha, results, dirty)
+    record = _checks_record(label, head_sha, results, dirty, gate)
     evidence_path = repo_root / ".bong" / "handoffs" / f"{stem}-checks.json"
     save_json_atomic(evidence_path, record)
     return {**record, "evidence_path": str(evidence_path)}
