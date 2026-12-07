@@ -56,9 +56,10 @@ def config_text(test_cmd: str) -> str:
     return json.dumps(config, indent=2) + "\n"
 
 
-def issue_body(touches: str = "src/**", verification: str | None = None) -> str:
-    """A child issue body shaped like format_ticket_issue_body output."""
-    lines = ["Parent: #42", "Blocked by: none", f"Touches: {touches}", ""]
+def issue_body(touches: str = "src/**", verification: str | None = None, parent: int | None = 42) -> str:
+    """A child issue body shaped like format_ticket_issue_body output; parent None leaves the Parent line out."""
+    lines = [] if parent is None else [f"Parent: #{parent}"]
+    lines += ["Blocked by: none", f"Touches: {touches}", ""]
     if verification is not None:
         lines.append(f"- Verification: {verification}")
     lines += ["", "**Acceptance Criteria**", "- [ ] Login validates input", "- [ ] Errors carry a cause"]
@@ -111,6 +112,7 @@ class FakeTracker:
         self.closed: list[int] = []
         self.close_comments: dict[int, str] = {}
         self.fail_close: set[int] = set()
+        self.close_parents: list[Any] = []
         self.state_error: Exception | None = None
 
     def add(self, *issues: dict[str, Any]) -> None:
@@ -145,9 +147,16 @@ class FakeTracker:
         return {"ticket": self._id(ticket_id), "commented": True}
 
     def ticket_close(
-        self, config: dict[str, Any], repo_root: Path, ticket_id: str, verified: bool, comment_text: str = ""
+        self,
+        config: dict[str, Any],
+        repo_root: Path,
+        ticket_id: str,
+        verified: bool,
+        comment_text: str = "",
+        parent: Any = None,
     ) -> dict[str, Any]:
         number = self._id(ticket_id)
+        self.close_parents.append(parent)
         if number in self.fail_close:
             raise RuntimeError(f"close of #{number} refused by the tracker")
         self.closed.append(number)
@@ -358,6 +367,9 @@ ACTION_TABLE: list[tuple[str, dict[str, Any], str]] = [
     ("in-review", {"checks_stale": True}, "gate"),
     ("in-review", {"checks_stale": True, "review_blocked": True}, "gate"),
     ("in-review", {"evidence_ok": True, "checks_stale": True}, "land"),
+    ("in-review", {"landed": True, "landed_evidence_ok": True}, "close"),
+    ("in-review", {"landed": True, "landed_evidence_ok": False}, "human"),
+    ("in-progress", {"landed": True, "landed_evidence_ok": False, "worktree_exists": True}, "human"),
     ("in-progress", {"worktree_exists": False}, "release"),
     ("in-progress", {"worktree_exists": True, "ahead": 2}, "gate"),
     ("in-progress", {"worktree_exists": True, "ahead": 2, "review_blocked": True}, "dispatch"),
@@ -377,6 +389,8 @@ def _facts(state: str, overrides: dict[str, Any]) -> dict[str, Any]:
         "evidence_ok": False,
         "review_blocked": False,
         "checks_stale": False,
+        "landed": False,
+        "landed_evidence_ok": False,
         "worktree_exists": False,
         "dirty": False,
         "ahead": 0,
@@ -1926,6 +1940,121 @@ class TestRuleBindingAtClose(FlowRepoTestCase):
         self.assertEqual(result.exit_code, 1)
         self.assertEqual(out["closed"], [])
         self.assertIn("marks rule R3 as fail", out["skipped"][0]["reason"])
+
+
+class TestNamedParent(FlowRepoTestCase):
+    """An issue that names a parent is started, gated, landed and closed only under that parent."""
+
+    REASON = "ticket #7 belongs to spec #1, not #2"
+
+    def _issue(self, parent: int | None = 1) -> None:
+        self.tracker.add(
+            make_issue(7, ["ticket", "ready-for-agent"], issue_body(touches="src/**", parent=parent), parent=parent)
+        )
+        bong_worktree.prepare_spec("2", "main", ".bong/config.json", self.repo)
+
+    def test_start_refuses_a_ticket_that_names_another_parent(self) -> None:
+        self._issue()
+        result = self._cli(["start-ticket", "2", "7"])
+        self.assertEqual(result.exit_code, 1)
+        out = self._json(result)
+        self.assertEqual((out["status"], out["reason"]), ("fail", self.REASON))
+        self.assertFalse((self.repo / ".bong" / "worktrees" / "ticket-7").exists())
+        self.assertEqual(self.tracker.state_calls, [])
+
+    def test_gate_refuses_with_stage_wrong_parent_and_records_no_failure(self) -> None:
+        self._issue()
+        self.assertEqual(self._cli(["start-ticket", "1", "7"]).exit_code, 0)
+        self._ticket(7, "src/a.py")
+        out = self._json(self._cli(["gate-ticket", "2", "7"]))
+        self.assertEqual((out["status"], out["stage"], out["reason"]), ("fail", "wrong-parent", self.REASON))
+        self.assertNotIn("failure", out)
+        self.assertNotIn("7", self._state_file().get("tickets", {}))
+        self.assertEqual(self.tracker.state_calls, [(7, "in-progress")])
+
+    def test_land_and_close_wave_refuse_a_ticket_that_names_another_parent(self) -> None:
+        self._issue()
+        self.assertEqual(self._cli(["start-ticket", "1", "7"]).exit_code, 0)
+        wt = self._ticket(7, "src/a.py")
+        self.assertEqual(self._cli(["gate-ticket", "1", "7"]).exit_code, 0)
+        self._write_review(7, "PASS", self._head(wt))
+        out = self._json(self._cli(["land-ticket", "2", "7"]))
+        self.assertEqual((out["status"], out["problems"]), ("refused", [self.REASON]))
+        self.assertNotIn("src/a.py", self._git(self.repo, "ls-tree", "-r", "--name-only", "bong/spec-1").splitlines())
+        result = self._cli(["close-wave", "2", "7"])
+        self.assertEqual(result.exit_code, 1)
+        out = self._json(result)
+        self.assertEqual((out["closed"], out["skipped"]), ([], [{"ticket": 7, "reason": self.REASON}]))
+        self.assertEqual(self.tracker.closed, [])
+
+    def test_close_wave_passes_its_parent_to_ticket_close(self) -> None:
+        self._land_ready(641)
+        self.assertEqual(self._cli(["land-ticket", "42", "641"]).exit_code, 0)
+        self.assertEqual(self._cli(["close-wave", "42", "641"]).exit_code, 0)
+        self.assertEqual(self.tracker.close_parents, [42])
+
+    def test_a_ticket_that_names_no_parent_starts_under_any_parent(self) -> None:
+        self.tracker.add(
+            make_issue(8, ["ticket", "ready-for-agent"], issue_body(touches="src/**", parent=None), parent=None)
+        )
+        out = self._json(self._cli(["start-ticket", "2", "8"]))
+        self.assertEqual(out["status"], "ok")
+
+
+class TestLandedBranch(FlowRepoTestCase):
+    """A ticket that land-ticket merged into its spec branch is landed: resume closes it or asks; gate never reruns."""
+
+    NOTE = (
+        "landed, but its evidence files are missing or invalid; ask the user, "
+        "then close with ticket-close --verified --no-evidence"
+    )
+
+    def _landed(self, ticket: int) -> Path:
+        self.tracker.add(make_issue(ticket, ["ticket", "in-progress"], issue_body(touches="src/**")))
+        wt = self._ticket(ticket, "src/a.py")
+        self.assertEqual(self._cli(["gate-ticket", "42", str(ticket)]).exit_code, 0)
+        self._write_review(ticket, "PASS", self._head(wt))
+        self.assertEqual(self._cli(["land-ticket", "42", str(ticket)]).exit_code, 0)
+        return wt
+
+    def _row(self, number: int) -> dict[str, Any]:
+        return {r["number"]: r for r in self._json(self._cli(["resume", "--parent", "42"]))["tickets"]}[number]
+
+    def _assert_human_and_gate_stage_landed(self, ticket: int) -> None:
+        row = self._row(ticket)
+        self.assertEqual((row["action"], row.get("note")), ("human", self.NOTE))
+        out = self._json(self._cli(["gate-ticket", "42", str(ticket)]))
+        self.assertEqual((out["status"], out["stage"]), ("fail", "landed"))
+        self.assertEqual(
+            out["reason"], f"ticket #{ticket} is already merged into bong/spec-42; close it with close-wave"
+        )
+        self.assertNotIn(str(ticket), self._state_file().get("tickets", {}))
+
+    def test_landed_ticket_with_valid_evidence_is_closed_by_resume_without_a_note(self) -> None:
+        self._landed(631)
+        row = self._row(631)
+        self.assertEqual(row["action"], "close")
+        self.assertNotIn("note", row)
+
+    def test_landed_ticket_whose_checks_were_overwritten_is_human_not_gate(self) -> None:
+        self._landed(632)
+        bong_worktree.run_checks(42, 632, self.repo, config_path=".bong/config.json")
+        self._assert_human_and_gate_stage_landed(632)
+
+    def test_landed_ticket_whose_checks_were_deleted_is_human_not_gate(self) -> None:
+        self._landed(633)
+        bong_common.checks_evidence_path(self.repo, 633).unlink()
+        self._assert_human_and_gate_stage_landed(633)
+
+    def test_ticket_with_no_work_yet_stays_dispatched_and_gate_says_no_commits(self) -> None:
+        self.tracker.add(make_issue(634, ["ticket", "ready-for-agent"], issue_body(touches="src/**")))
+        self.assertEqual(self._cli(["start-ticket", "42", "634"]).exit_code, 0)
+        self._landed(635)
+        row = self._row(634)
+        self.assertEqual((row["action"], "note" in row), ("dispatch", False))
+        out = self._json(self._cli(["gate-ticket", "42", "634"]))
+        self.assertEqual((out["status"], out["stage"]), ("fail", "no-commits"))
+        self.assertEqual(self._state_file()["tickets"]["634"]["consecutive_failures"], 1)
 
 
 class TestCli(unittest.TestCase):

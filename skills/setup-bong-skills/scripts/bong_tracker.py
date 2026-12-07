@@ -871,7 +871,7 @@ def _extract_parent_from_issue(issue: dict[str, Any]) -> int | None:
         return int(parent_obj["number"])
     if isinstance(parent_obj, int):
         return parent_obj
-    body = str(issue.get("body") or issue.get("description") or "")
+    body = "\n".join(_masked_lines(str(issue.get("body") or issue.get("description") or "").splitlines()))
     m = re.search(r"^Parent:\s*#?(\d+)\b", body, re.MULTILINE | re.IGNORECASE)
     return int(m.group(1)) if m else None
 
@@ -1305,12 +1305,27 @@ def _rule_evidence_problems(config: dict[str, Any], repo_root: Path, tid: str, h
     return bong_flow._ticket_evidence_problems(repo_root, int(tid), head, parsed, applied)
 
 
-def _in_spec_branch(repo_root: Path, head: str) -> bool:
-    """True when a local bong/spec-* branch contains the commit, so land-ticket has merged the ticket there."""
-    return bool(run_cmd(["git", "branch", "--list", "bong/spec-*", "--contains", head], cwd=repo_root).stdout.strip())
+def _in_spec_branch(repo_root: Path, head: str, branch: str | None = None) -> bool:
+    """True when the commit is in branch (bong/spec-<N>) or, without one, in any local bong/spec-* branch."""
+    pattern = branch or "bong/spec-*"
+    return bool(run_cmd(["git", "branch", "--list", pattern, "--contains", head], cwd=repo_root).stdout.strip())
 
 
-def _check_ticket_evidence(config: dict[str, Any], repo_root: Path, tid: str) -> str:
+def _landing_spec_branch(config: dict[str, Any], repo_root: Path, tid: str, parent: str | int | None) -> str | None:
+    """The bong/spec-<P> a ticket must be landed in to close: P from the caller, else from its issue; None if neither.
+
+    The issue is read only when the caller gave no parent.
+    """
+    if parent is not None:
+        return f"bong/spec-{validate_id(parent)}"
+    try:
+        named = _extract_parent_from_issue(ticket_view(config, repo_root, tid))
+    except (RuntimeError, ValueError, OSError) as exc:
+        raise EvidenceError(tid, [f"cannot read ticket #{tid} for its parent: {exc}"]) from exc
+    return None if named is None else f"bong/spec-{named}"
+
+
+def _check_ticket_evidence(config: dict[str, Any], repo_root: Path, tid: str, parent: str | int | None = None) -> str:
     """Return the head of bong/ticket-<tid> when its evidence, rule results and landing pass; raise EvidenceError."""
     branch = f"bong/ticket-{tid}"
     if not _ref_exists(repo_root, f"refs/heads/{branch}"):
@@ -1322,8 +1337,11 @@ def _check_ticket_evidence(config: dict[str, Any], repo_root: Path, tid: str) ->
     problems = _rule_evidence_problems(config, repo_root, tid, head)
     if problems:
         raise EvidenceError(tid, problems)
-    if not _in_spec_branch(repo_root, head):
+    spec = _landing_spec_branch(config, repo_root, tid, parent)
+    if spec is None and not _in_spec_branch(repo_root, head):
         raise EvidenceError(tid, ["ticket branch is not merged into its spec branch; run land-ticket"])
+    if spec is not None and not _in_spec_branch(repo_root, head, spec):
+        raise EvidenceError(tid, [f"ticket branch bong/ticket-{tid} is not merged into {spec}; run land-ticket"])
     return head
 
 
@@ -1334,8 +1352,11 @@ def ticket_close(
     verified: bool,
     comment_text: str = "",
     no_evidence: str | None = None,
+    parent: str | int | None = None,
 ) -> dict[str, Any]:
     """Close an issue ONLY when --verified is asserted and its evidence passes, or no_evidence gives a reason.
+
+    parent is the spec whose branch must contain the ticket head; without it, the parent the issue names.
 
     The close command runs first and the closing comment after it, so a failed close leaves no comment. A failed
     comment after a successful close is reported in the result ("comment": "failed") and not raised: the ticket
@@ -1353,7 +1374,10 @@ def ticket_close(
     platform, cli, repo, _ = get_remote_spec(config)
 
     if reason is None:
-        evidence: dict[str, Any] = {"evidence": "checked", "head_sha": _check_ticket_evidence(config, repo_root, tid)}
+        evidence: dict[str, Any] = {
+            "evidence": "checked",
+            "head_sha": _check_ticket_evidence(config, repo_root, tid, parent),
+        }
     else:
         evidence = {"evidence": "skipped"}
 
@@ -1638,6 +1662,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_cls.add_argument("ticket_id", help="Issue number")
     p_cls.add_argument("--verified", action="store_true", help="Confirm checks and bong-review passed")
+    p_cls.add_argument(
+        "--parent",
+        default=None,
+        metavar="N",
+        help="Parent spec issue number whose bong/spec-<N> branch must hold the ticket (default: the issue's parent)",
+    )
     comment_source = p_cls.add_mutually_exclusive_group()
     comment_source.add_argument("--comment", default=None, help="Optional closing comment")
     comment_source.add_argument("--comment-file", default=None, help="File containing closing comment")
@@ -1734,7 +1764,13 @@ def main(argv: list[str] | None = None) -> int:
             tid = validate_id(args.ticket_id)
             text = _read_text_arg(args.comment, args.comment_file)
             out = ticket_close(
-                config, repo_root, tid, args.verified, comment_text=text, no_evidence=args.no_evidence
+                config,
+                repo_root,
+                tid,
+                args.verified,
+                comment_text=text,
+                no_evidence=args.no_evidence,
+                parent=args.parent,
             )
         elif args.command == "finish-spec":
             result = finish_spec(

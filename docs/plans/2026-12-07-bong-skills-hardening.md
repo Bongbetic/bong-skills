@@ -118,7 +118,7 @@ These cover the six approval gates of `README.md:97-104`.
 | `bong-plan/SKILL.md` | 5120 | 4000 |
 | `bong-review/SKILL.md` | 3405 | 3000 |
 | `bong-prototype/SKILL.md` | 2982 | 2800 |
-| `bong-triage/SKILL.md` | 2740 | 2600 |
+| `bong-triage/SKILL.md` | 2740 | 2800 (raised from 2600 during implementation: the rule for a ready issue with no parent spec) |
 | `templates/AGENTS.md` (loaded every session) | 3708 | 2200 |
 | `templates/principles.md` (read by workers and review) | 4382 | 4000, with ids and five new topics |
 | `templates/rules.md` | 1387 | 1800, with the `## Rules` section |
@@ -218,6 +218,7 @@ Then T23: one real run of setup, plan and orchestrate on a throwaway repository.
 - [x] T34 Evidence integrity fixes from the script review (added during implementation): only gate-written, clean checks evidence counts; `land-ticket` rechecks Touches and merges the checked commit; `close-wave` refuses a dirty spec worktree and closes only tickets the checks covered; duplicate rule ids on the `Rules:` line are refused
 - [x] T35 Robustness fixes from the script review (added during implementation): repository root found from inside a worktree; `resume` gates a ticket whose checks are stale; a ticket worktree must be a registered worktree; wider protected-file list; an empty Touches entry matches nothing; issue Touches and Verification recorded at `start-ticket`
 - [x] T36 Fixes from the final review (added during implementation): the gate records the Touches, Verification and rule ids it ran under, and `land-ticket` refuses checks that ran under other values; a rule binds tickets gated after it was added; `ticket-close --verified` refuses an unlanded ticket; `start-ticket` returns an absolute `handoff_path` and refuses a Touches entry that matches nothing; a Herdr error during `escalate` counts as an unanswered consultation
+- [x] T37 Fixes from the delta review (added during implementation): a ticket is refused under a spec its issue does not name, and `ticket-close --verified` checks the merge into the ticket's own spec branch; `gate-ticket` reports stage `landed` and `resume` gives `human` for a landed ticket with lost evidence; only a failed Advisor start or prompt counts as unanswered; `bong-triage` closes a ready issue with no parent spec after a direct change
 - [x] T28 Principles template rewrite
 - [x] T13 Shared reference files
 - [x] T24 Skill checker: drift, budget, must-keep rules

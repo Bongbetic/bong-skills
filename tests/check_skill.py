@@ -45,7 +45,7 @@ BUDGETS = {
     "bong-plan": 4000,
     "bong-review": 3000,
     "bong-prototype": 2800,
-    "bong-triage": 2600,
+    "bong-triage": 2800,
 }
 DESCRIPTION_LIMIT = 200
 DESCRIPTIONS_TOTAL_LIMIT = 1200

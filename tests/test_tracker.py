@@ -1521,7 +1521,8 @@ class TestTicketCloseEvidence(unittest.TestCase):
     def _repo(self, *, branch: bool = True, landed: bool = True) -> Path:
         """Temporary repository on main; with branch, bong/ticket-7 holds one commit on top of main.
 
-        With landed (the default), bong/spec-42 contains the ticket head, as land-ticket leaves it.
+        With landed (the default), bong/spec-1 contains the ticket head, as land-ticket leaves it. spec 1 is the
+        parent make_issue gives a ticket by default.
         """
         repo = make_repo()
         self.addCleanup(shutil.rmtree, repo, ignore_errors=True)
@@ -1532,7 +1533,7 @@ class TestTicketCloseEvidence(unittest.TestCase):
             _git(repo, "commit", "-q", "-m", "ticket 7")
             _git(repo, "checkout", "-q", "main")
             if landed:
-                _git(repo, "branch", "bong/spec-42", "bong/ticket-7")
+                _git(repo, "branch", "bong/spec-1", "bong/ticket-7")
         return repo
 
     def _write_evidence(self, repo: Path, checks: str | None, review: str | None) -> None:
@@ -1549,6 +1550,7 @@ class TestTicketCloseEvidence(unittest.TestCase):
         return head
 
     def _close(self, fake: CloseFake, repo: Path, verified: bool = True, **kwargs) -> dict:
+        kwargs.setdefault("parent", 1)
         with mock.patch.object(bong_tracker, "run_cmd", new=fake):
             return bong_tracker.ticket_close(tracker_config("github"), repo, "7", verified, **kwargs)
 
@@ -1860,8 +1862,9 @@ class TestTicketCloseEvidence(unittest.TestCase):
         repo = self._repo(landed=False)
         self._write_passing(repo)
         fake = CloseFake()
+        fake.views[7] = {"number": 7, "title": "Ticket 7", "state": "OPEN", "labels": [], "body": "Touches: src/a.py\n"}
         with self.assertRaises(bong_tracker.EvidenceError) as ctx:
-            self._close(fake, repo)
+            self._close(fake, repo, parent=None)
         self.assertEqual(ctx.exception.problems, ["ticket branch is not merged into its spec branch; run land-ticket"])
         self.assertEqual(_writes(fake.calls), [])
 
@@ -1904,6 +1907,80 @@ class TestTicketCloseEvidence(unittest.TestCase):
             ctx.exception.problems, ["review file .bong/handoffs/ticket-7-review.md marks rule R3 as fail"]
         )
         self.assertEqual(_writes(fake.calls), [])
+
+
+    def _close_by_issue(self, fake: CloseFake, repo: Path) -> dict:
+        """ticket_close with no parent given: the ticket's issue has to name it."""
+        with mock.patch.object(bong_tracker, "run_cmd", new=fake):
+            return bong_tracker.ticket_close(tracker_config("github"), repo, "7", True)
+
+    def test_head_only_in_the_spec_branch_the_issue_names_is_required(self) -> None:
+        repo = self._repo(landed=False)
+        self._write_passing(repo)
+        _git(repo, "branch", "bong/spec-2", "bong/ticket-7")
+        fake = CloseFake()
+        fake.views[7] = make_issue(7, READY, "src/a.py", parent=1)
+        with self.assertRaises(bong_tracker.EvidenceError) as ctx:
+            self._close_by_issue(fake, repo)
+        self.assertEqual(
+            ctx.exception.problems,
+            ["ticket branch bong/ticket-7 is not merged into bong/spec-1; run land-ticket"],
+        )
+        self.assertEqual(_writes(fake.calls), [])
+
+    def test_issue_naming_another_parent_is_checked_against_that_spec_branch(self) -> None:
+        repo = self._repo()
+        self._write_passing(repo)
+        fake = CloseFake()
+        fake.views[7] = make_issue(7, READY, "src/a.py", parent=2)
+        with self.assertRaises(bong_tracker.EvidenceError) as ctx:
+            self._close_by_issue(fake, repo)
+        self.assertEqual(
+            ctx.exception.problems,
+            ["ticket branch bong/ticket-7 is not merged into bong/spec-2; run land-ticket"],
+        )
+        self.assertEqual(_writes(fake.calls), [])
+        _git(repo, "branch", "bong/spec-2", "bong/ticket-7")
+        self.assertEqual(self._close_by_issue(fake, repo)["evidence"], "checked")
+        self.assertEqual(_writes(fake.calls), [CLOSE_CMD])
+
+    def test_issue_naming_no_parent_keeps_the_any_spec_branch_test(self) -> None:
+        repo = self._repo(landed=False)
+        self._write_passing(repo)
+        _git(repo, "branch", "bong/spec-2", "bong/ticket-7")
+        fake = CloseFake()
+        fake.views[7] = {
+            "number": 7,
+            "title": "Ticket 7",
+            "state": "OPEN",
+            "labels": [{"name": name} for name in READY],
+            "body": "Touches: src/a.py\n",
+        }
+        self.assertEqual(self._close_by_issue(fake, repo)["evidence"], "checked")
+        self.assertEqual(_writes(fake.calls), [CLOSE_CMD])
+
+    def test_cli_parent_flag_checks_that_spec_branch(self) -> None:
+        repo = self._repo(landed=False)
+        self._write_passing(repo)
+        _git(repo, "branch", "bong/spec-2", "bong/ticket-7")
+        fake = CloseFake()
+        result = self._close_cli(repo, fake, ["7", "--verified", "--parent", "1"])
+        self.assertEqual(result.exit_code, 1, result.stderr)
+        self.assertEqual(
+            result.stdout,
+            '{"status":"refused","ticket":"7","problems":'
+            '["ticket branch bong/ticket-7 is not merged into bong/spec-1; run land-ticket"]}\n',
+        )
+        self.assertEqual(_writes(fake.calls), [])
+
+
+class TestIssueParent(unittest.TestCase):
+    def test_parent_line_inside_a_code_fence_is_not_read(self) -> None:
+        self.assertEqual(bong_tracker._extract_parent_from_issue({"body": "```\nParent: #1\n```\nParent: #2\n"}), 2)
+        self.assertIsNone(bong_tracker._extract_parent_from_issue({"body": "```\nParent: #1\n```\n"}))
+
+    def test_parent_field_of_the_issue_is_read_before_the_body(self) -> None:
+        self.assertEqual(bong_tracker._extract_parent_from_issue({"parent": {"number": 3}, "body": "Parent: #1"}), 3)
 
 
 PLATFORMS = ("github", "gitea", "gitlab")
@@ -2253,7 +2330,7 @@ class TestTrackerCliPerPlatform(CliTestCase):
     def test_ticket_close_with_passing_evidence_through_the_cli(self) -> None:
         repo, head = self._repo_with_passing_evidence()
         fake = CliFake()
-        result = self.cli(repo, fake, ["ticket-close", "7", "--verified", "--comment", "Done"])
+        result = self.cli(repo, fake, ["ticket-close", "7", "--verified", "--parent", "42", "--comment", "Done"])
         self.assertEqual(result.exit_code, 0, result.stderr)
         self.assertEqual(
             json.loads(result.stdout),
@@ -2271,7 +2348,9 @@ class TestTrackerCliPerPlatform(CliTestCase):
             comment = Path(tmp) / "close.md"
             comment.write_text("Closed by CI\n", encoding="utf-8")
             fake = CliFake()
-            result = self.cli(repo, fake, ["ticket-close", "7", "--verified", "--comment-file", str(comment)])
+            result = self.cli(
+                repo, fake, ["ticket-close", "7", "--verified", "--parent", "42", "--comment-file", str(comment)]
+            )
         self.assertEqual(result.exit_code, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout)["comment"], "posted")
         self.assertEqual(fake.comments, ["Closed by CI\n"])

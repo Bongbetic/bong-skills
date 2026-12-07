@@ -67,8 +67,10 @@ def _command_problems(text: str) -> list[tuple[str, str]]:
     return problems
 
 
-def _has_literal(scripts: str, name: str) -> bool:
-    return re.search(rf"[\"']{re.escape(name)}[\"']", scripts) is not None
+def _read_by_script(name: str, scripts: str) -> bool:
+    """True when a script reads the key as config.get("name") or config["name"]; a bare quoted word is not enough."""
+    quoted = rf"[\"']{re.escape(name)}[\"']"
+    return re.search(rf"\.get\(\s*{quoted}|\[\s*{quoted}\s*\]", scripts) is not None
 
 
 class TestRepoSkillPackaging(unittest.TestCase):
@@ -114,6 +116,14 @@ class TestSkillChecker(unittest.TestCase):
 
 
 class TestDocumentDrift(unittest.TestCase):
+    def test_references_and_skills_contain_script_calls(self) -> None:
+        # A broken call finder would make the drift tests pass on empty input; these counts catch that.
+        reference_calls = sum(len(check_skill.find_calls(_read(path))) for path in REFERENCE_FILES)
+        self.assertGreaterEqual(reference_calls, 5)
+        for path in SKILL_FILES:
+            with self.subTest(skill=path.parent.name):
+                self.assertTrue(check_skill.find_calls(_read(path)), "no script call found")
+
     def test_documents_name_only_existing_subcommands_and_flags(self) -> None:
         self.assertTrue(check_skill.find_calls(_read(REPO_ROOT / "README.md")), "README names no script call")
         for path in DOC_FILES:
@@ -157,7 +167,7 @@ class TestConfigTemplateKeys(unittest.TestCase):
                     continue
                 head = path.split(".")[0]
                 name = head if head in ITERATED_MAPS else path.rsplit(".", 1)[-1]
-                self.assertTrue(_has_literal(scripts, name), f"no script reads config key {path}")
+                self.assertTrue(_read_by_script(name, scripts), f"no script reads config key {path}")
 
     def test_removed_config_keys_are_not_in_the_template(self) -> None:
         names = {path.rsplit(".", 1)[-1] for path in _config_paths(json.loads(_read(CONFIG_TEMPLATE)))}

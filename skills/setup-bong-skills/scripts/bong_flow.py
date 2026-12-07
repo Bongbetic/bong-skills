@@ -60,6 +60,10 @@ RULE_TEXT_LIMIT = 160
 RULE_LEVELS = ("must", "should")
 # Configured checks that run only at the end of a spec (run-checks --spec with no --exclude), not at a gate or wave.
 END_ONLY_CHECKS = ("e2e",)
+LANDED_NOTE = (
+    "landed, but its evidence files are missing or invalid; ask the user, "
+    "then close with ticket-close --verified --no-evidence"
+)
 GATE_NO_RUN_REASON = "no verification ran: every configured check is none and the ticket has no Verification command"
 CLOSE_NO_RUN_REASON = "no verification ran: every configured check is none; pass a command with --cmd"
 _VERIFICATION_RE = re.compile(r"^[ \t]*(?:-[ \t]*)?Verification:[ \t]*(.*?)[ \t]*$", re.IGNORECASE | re.MULTILINE)
@@ -273,6 +277,28 @@ def _ticket_issue_brief(config: dict[str, Any], repo_root: Path, ticket: int) ->
     """Touches and Verification command of a ticket's issue, read from the tracker every time."""
     brief = _issue_brief(bong_tracker.ticket_view(config, repo_root, str(ticket)))
     return brief["touches"], brief["verification"]
+
+
+def _wrong_parent_reason(issue: dict[str, Any], parent: int) -> str:
+    """Why an issue that names another parent is refused under parent; '' when it names none, or parent."""
+    named = bong_tracker._extract_parent_from_issue(issue)
+    if named is None or named == parent:
+        return ""
+    return f"ticket #{bong_tracker._issue_num(issue)} belongs to spec #{named}, not #{parent}"
+
+
+def _landed_in_spec(repo_root: Path, ticket: int, parent: int) -> bool:
+    """True when land-ticket merged the ticket's head into bong/spec-<parent>.
+
+    land-ticket merges with --no-ff, so a landed head is the second parent of a merge commit on the spec branch.
+    A ticket with no work yet has no such merge, even when the spec branch has moved past its start point.
+    """
+    head = _head_or_none(repo_root, ticket)
+    if head is None:
+        return False
+    spec = bong_worktree._spec_branch(parent)
+    log = run_cmd(["git", "log", "--merges", "--format=%P", spec], cwd=repo_root, check=False)
+    return any(head in line.split()[1:] for line in log.stdout.splitlines())
 
 
 def _checks_record_or_none(repo_root: Path, ticket: int) -> dict[str, Any] | None:
@@ -618,6 +644,8 @@ def next_action(facts: dict[str, Any]) -> str:
     state = facts["state"]
     if state in HUMAN_STATES:
         return "human"
+    if facts.get("landed", False):
+        return "close" if facts.get("landed_evidence_ok", False) else "human"
     if facts["merged"]:
         return "close"
     if state == "in-review":
@@ -657,6 +685,8 @@ def _ticket_facts(
         "evidence_ok": False,
         "review_blocked": False,
         "checks_stale": False,
+        "landed": False,
+        "landed_evidence_ok": False,
         "worktree_exists": worktree["exists"],
         "dirty": worktree["dirty"],
         "ahead": worktree["ahead"],
@@ -675,6 +705,15 @@ def _ticket_facts(
             facts["checks_stale"] = _checks_need_gate(repo_root, number, head, applied, live)
     if state == "ready-for-agent":
         facts["blockers_closed"] = _blockers_closed(issue, by_num, config, repo_root)
+    facts["landed"] = _landed_in_spec(repo_root, number, parent)
+    if facts["landed"]:
+        head = _head_or_none(repo_root, number)
+        applied = _close_bound_rules(
+            repo_root, number, _applying_must(parsed, bong_tracker._extract_touches_from_issue(issue))
+        )
+        facts["landed_evidence_ok"] = head is not None and not _ticket_evidence_problems(
+            repo_root, number, head, parsed, applied
+        )
     return facts
 
 
@@ -699,16 +738,17 @@ def resume(config: dict[str, Any], repo_root: Path, parent: int, state_path: str
     for issue in sorted(children, key=bong_tracker._issue_num):
         facts = _ticket_facts(config, repo_root, parent, issue, by_num, parsed)
         number = bong_tracker._issue_num(issue)
-        rows.append(
-            {
-                "number": number,
-                "title": issue.get("title", ""),
-                "state": facts["state"],
-                "worktree": facts["worktree"],
-                "failures": _failure_count(state_data, number),
-                "action": next_action(facts),
-            }
-        )
+        row = {
+            "number": number,
+            "title": issue.get("title", ""),
+            "state": facts["state"],
+            "worktree": facts["worktree"],
+            "failures": _failure_count(state_data, number),
+            "action": next_action(facts),
+        }
+        if facts["landed"] and not facts["landed_evidence_ok"]:
+            row["note"] = LANDED_NOTE
+        rows.append(row)
     summary: dict[str, int] = {}
     for row in rows:
         summary[row["action"]] = summary.get(row["action"], 0) + 1
@@ -743,6 +783,9 @@ def start_ticket(
     The record is what gate-ticket and land-ticket compare the live issue with. refresh replaces it.
     """
     issue = bong_tracker.ticket_view(config, repo_root, str(ticket))
+    wrong = _wrong_parent_reason(issue, parent)
+    if wrong:
+        return {"status": "fail", "ticket": ticket, "parent": parent, "reason": wrong}
     touches = bong_tracker._extract_touches_from_issue(issue)
     refusal = _start_refusal(_workflow_state(bong_tracker._extract_labels(issue)), touches)
     if refusal:
@@ -860,6 +903,9 @@ def gate_ticket(
 ) -> dict[str, Any]:
     """Verify Touches, require a commit, run the checks and the issue's Verification; pass sets in-review."""
     issue = bong_tracker.ticket_view(config, repo_root, str(ticket))
+    wrong = _wrong_parent_reason(issue, parent)
+    if wrong:
+        return {"status": "fail", "ticket": ticket, "stage": "wrong-parent", "reason": wrong}
     live = _issue_brief(issue)
     touches, verification = live["touches"], live["verification"]
     wt = bong_worktree._ticket_worktree(repo_root, ticket)
@@ -913,6 +959,9 @@ def gate_ticket(
         )
 
     if _rev_count(repo_root, bong_worktree._spec_branch(parent), bong_worktree._ticket_branch(ticket)) == 0:
+        if _landed_in_spec(repo_root, ticket, parent):
+            reason = f"ticket #{ticket} is already merged into bong/spec-{parent}; close it with close-wave"
+            return {"status": "fail", "ticket": ticket, "stage": "landed", "reason": reason}
         reason = "ticket branch has no commits; nothing to review"
         return _gate_fail(**ctx, stage="no-commits", reason=reason)
 
@@ -969,11 +1018,15 @@ def land_ticket(
     """
     parsed = load_rules(repo_root)
     try:
-        touches, verification = _ticket_issue_brief(config, repo_root, ticket)
+        issue = bong_tracker.ticket_view(config, repo_root, str(ticket))
     except (RuntimeError, ValueError, OSError) as exc:
         reason = f"cannot read ticket #{ticket} for its Touches: {_one_line(exc)}"
         return {"status": "refused", "ticket": ticket, "problems": [reason]}
-    live = {"touches": touches, "verification": verification}
+    wrong = _wrong_parent_reason(issue, parent)
+    if wrong:
+        return {"status": "refused", "ticket": ticket, "problems": [wrong]}
+    live = _issue_brief(issue)
+    touches, verification = live["touches"], live["verification"]
     record = _brief_record(state_path, repo_root, ticket)
     if record is not None and _brief_changed(record, touches, verification):
         return {"status": "refused", "ticket": ticket, "problems": [_brief_change_reason(parent, ticket)]}
@@ -1005,15 +1058,21 @@ def _not_closable(
     s_br = bong_worktree._spec_branch(parent)
     if not bong_worktree._branch_exists(repo_root, t_br):
         return f"branch {t_br} does not exist; nothing to verify"
+    try:
+        issue = bong_tracker.ticket_view(config, repo_root, str(ticket))
+    except (RuntimeError, ValueError, OSError) as exc:
+        return f"cannot read ticket #{ticket} for its Touches: {_one_line(exc)}"
+    wrong = _wrong_parent_reason(issue, parent)
+    if wrong:
+        return wrong
     if not _is_ancestor(repo_root, t_br, s_br):
         return f"branch {t_br} is not merged into {s_br}"
     head = ticket_head_sha(repo_root, ticket)
     if not _is_ancestor(repo_root, head, spec_head):
         return "merged after the spec checks ran; run close-wave again"
-    try:
-        applied = _close_bound_rules(repo_root, ticket, _ticket_applying_must(config, repo_root, ticket, parsed))
-    except (RuntimeError, ValueError, OSError) as exc:
-        return f"cannot read ticket #{ticket} for its Touches: {_one_line(exc)}"
+    applied = _close_bound_rules(
+        repo_root, ticket, _applying_must(parsed, bong_tracker._extract_touches_from_issue(issue))
+    )
     return "; ".join(_ticket_evidence_problems(repo_root, ticket, head, parsed, applied))
 
 
@@ -1084,7 +1143,7 @@ def close_wave(
             continue
         comment = f"Closed by close-wave: ticket head {ticket_head_sha(repo_root, ticket)[:12]}, {comment_tail}"
         try:
-            bong_tracker.ticket_close(config, repo_root, str(ticket), True, comment_text=comment)
+            bong_tracker.ticket_close(config, repo_root, str(ticket), True, comment_text=comment, parent=parent)
         except (RuntimeError, ValueError, OSError) as exc:
             close_errors.append({"ticket": ticket, "error": f"close failed: {_one_line(exc)}"})
             continue
