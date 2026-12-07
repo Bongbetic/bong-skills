@@ -70,6 +70,7 @@ All notable changes to bong-skills are listed here. The format follows [Keep a C
 - An open issue with a workflow state label is no longer listed for triage unless it still carries `needs-triage` or `needs-grilling`.
 - A failed blocker link is reported in the `warnings` list of `publish-plan` output instead of being dropped.
 - `ticket-close` posts no comment when the close command fails.
+- `ticket-close` refuses a parent spec issue; only merging the pull request closes it.
 - Scripts run from inside a ticket worktree use the main checkout.
 - A Touches entry that is empty after normalising (`/`, `./`) matches no file instead of every file.
 - A plain directory at a ticket worktree path is refused; the path must be a registered worktree on the ticket branch.

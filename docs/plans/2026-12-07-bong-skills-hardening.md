@@ -7,7 +7,7 @@ project rules that are captured at setup and enforced during execution.
 Reading taken: "task list" and "question system" mean the six skills must use the host harness's own
 task-list tool and question tool (in Claude Code the question tool is `AskUserQuestion`).
 
-Status: draft, not started. Nothing is committed.
+Status: implemented on 2026-12-08, except T23 (the owner's end-to-end run). Items left unticked below say why.
 
 How this plan is carried out: as ordinary work in this repository, by ordinary coding subagents, one task
 at a time or in the parallel groups listed under "Order". The `bong-*` skills, their scripts, tracker
@@ -219,6 +219,8 @@ Then T23: one real run of setup, plan and orchestrate on a throwaway repository.
 - [x] T35 Robustness fixes from the script review (added during implementation): repository root found from inside a worktree; `resume` gates a ticket whose checks are stale; a ticket worktree must be a registered worktree; wider protected-file list; an empty Touches entry matches nothing; issue Touches and Verification recorded at `start-ticket`
 - [x] T36 Fixes from the final review (added during implementation): the gate records the Touches, Verification and rule ids it ran under, and `land-ticket` refuses checks that ran under other values; a rule binds tickets gated after it was added; `ticket-close --verified` refuses an unlanded ticket; `start-ticket` returns an absolute `handoff_path` and refuses a Touches entry that matches nothing; a Herdr error during `escalate` counts as an unanswered consultation
 - [x] T37 Fixes from the delta review (added during implementation): a ticket is refused under a spec its issue does not name, and `ticket-close --verified` checks the merge into the ticket's own spec branch; `gate-ticket` reports stage `landed` and `resume` gives `human` for a landed ticket with lost evidence; only a failed Advisor start or prompt counts as unanswered; `bong-triage` closes a ready issue with no parent spec after a direct change
+- [x] T38 Dependencies (added on the owner's request): `preflight` names each missing external tool in a `tools` row; the README has an "Installing the dependencies" section
+- [x] T39 Fix found while ticking T7 (added during implementation): `ticket-close` refuses a parent spec issue on every path
 - [x] T28 Principles template rewrite
 - [x] T13 Shared reference files
 - [x] T24 Skill checker: drift, budget, must-keep rules
@@ -230,7 +232,7 @@ Then T23: one real run of setup, plan and orchestrate on a throwaway repository.
 - [x] T19 Rewrite `bong-prototype`
 - [x] T20 Templates, README, AGENTS, drift and budget tests
 - [x] T21 CI, changelog, trigger eval list
-- [ ] T22 Owner: LICENSE and default model ids
+- [x] T22 Owner: LICENSE and default model ids (decided 2026-12-08: GPL-3.0-only; the template names no model; the Advisor is opt-in at setup)
 - [ ] T23 Owner: end-to-end run and token measurement
 
 Order (tasks in one group can run in parallel): T1, T3, T26, T28 | T2, T13 | T4, T8, T10 | T5, T9, T11 | T6 | T7 | T12, T25 | T27 | T24 | T14 to T19 | T20 | T21 | T23. T22 can be decided at any time.
@@ -238,7 +240,7 @@ Order (tasks in one group can run in parallel): T1, T3, T26, T28 | T2, T13 | T4,
 ## Tasks
 
 Paths are relative to the repo root. `S/` means `skills/setup-bong-skills/scripts/`.
-Rules for every task: Python 3 standard library only; no Claude or Anthropic credit in any commit or pull request; sync with `git pull --rebase`; every new behaviour has a test; a task marked "failing test first" must show the test failing before the fix.
+Rules for every task: Python 3 standard library only; no tool or vendor credit in any commit or pull request; sync with `git pull --rebase`; every new behaviour has a test; a task marked "failing test first" must show the test failing before the fix.
 
 ### T1: Split tests and add a CLI test helper
 - Depends on: none
@@ -253,8 +255,8 @@ Rules for every task: Python 3 standard library only; no Claude or Anthropic cre
 - New test cases.
 
 **Done when**
-- [ ] The same 13 tests pass from the new files; the old file is gone.
-- [ ] One smoke test per CLI calls `run_cli(<module>, ["--help"])` and gets exit 0.
+- [x] The same 13 tests pass from the new files; the old file is gone.
+- [x] One smoke test per CLI calls `run_cli(<module>, ["--help"])` and gets exit 0.
 
 ### T2: Common library: state lock, config validation, id validation, compact output
 - Depends on: T1
@@ -273,9 +275,9 @@ Rules for every task: Python 3 standard library only; no Claude or Anthropic cre
 - Calling these helpers from the three CLIs (T4, T8, T10 do that).
 
 **Done when**
-- [ ] Failing test first: 8 processes each add 1 to a counter through `update_state`; the result is 8.
-- [ ] `validate_config` rejects `runtime.mode: "bogus"` and a missing role `agent`, and names both in one message.
-- [ ] `validate_id` rejects `../../evil`, `1;2` and an empty string.
+- [x] Failing test first: 8 processes each add 1 to a counter through `update_state`; the result is 8.
+- [x] `validate_config` rejects `runtime.mode: "bogus"` and a missing role `agent`, and names both in one message.
+- [x] `validate_id` rejects `../../evil`, `1;2` and an empty string.
 
 ### T3: Confirm host tool names and write the host-tools reference
 - Depends on: none
@@ -290,8 +292,8 @@ Rules for every task: Python 3 standard library only; no Claude or Anthropic cre
 - Editing any SKILL.md.
 
 **Done when**
-- [ ] Every row has a source URL or "none found".
-- [ ] The Claude Code row states the `AskUserQuestion` limits: 1 to 4 questions, 2 to 4 options, 12-character header.
+- [x] Every row has a source URL or "none found".
+- [x] The Claude Code row states the `AskUserQuestion` limits: 1 to 4 questions, 2 to 4 options, 12-character header.
 
 ### T4: Tracker: ticket states, `blocked`, paging, brief output
 - Depends on: T2
@@ -309,10 +311,10 @@ Rules for every task: Python 3 standard library only; no Claude or Anthropic cre
 - Plan parsing (T5), closing (T6).
 
 **Done when**
-- [ ] Failing test first: with 250 fake issues, a child at position 240 appears in the result.
-- [ ] A `blocked` ticket is in `blocked`, not in `wave`, and an overlapping ticket is deferred.
-- [ ] `ticket-state 5 in-review` builds one edit command per platform that adds `in-review` and removes the other state labels.
-- [ ] Default `ready-wave` output contains no issue body.
+- [x] Failing test first: with 250 fake issues, a child at position 240 appears in the result.
+- [x] A `blocked` ticket is in `blocked`, not in `wave`, and an overlapping ticket is deferred.
+- [x] `ticket-state 5 in-review` builds one edit command per platform that adds `in-review` and removes the other state labels.
+- [x] Default `ready-wave` output contains no issue body.
 
 ### T5: Tracker: `lint-plan` and marker anchors
 - Depends on: T4
@@ -328,9 +330,9 @@ Rules for every task: Python 3 standard library only; no Claude or Anthropic cre
 - Changing the plan format.
 
 **Done when**
-- [ ] Failing test first: a heading with two spaces after `Ticket` still gets its marker, and a second run creates no issue.
-- [ ] A plan with a duplicate id fails with "duplicate ticket id", not a cycle error.
-- [ ] A `ready-for-agent` ticket with no Touches fails the lint.
+- [x] Failing test first: a heading with two spaces after `Ticket` still gets its marker, and a second run creates no issue.
+- [x] A plan with a duplicate id fails with "duplicate ticket id", not a cycle error.
+- [x] A `ready-for-agent` ticket with no Touches fails the lint.
 
 ### T6: Tracker: evidence gate on `ticket-close`
 - Depends on: T5
@@ -347,9 +349,9 @@ Rules for every task: Python 3 standard library only; no Claude or Anthropic cre
 - Writing the evidence files (T11 and T17).
 
 **Done when**
-- [ ] Close is refused with no checks file, with `status: "fail"`, and with a stale `head_sha`.
-- [ ] `--no-evidence "prototype approved"` closes and the comment contains the reason.
-- [ ] A failed close command posts no comment.
+- [x] Close is refused with no checks file, with `status: "fail"`, and with a stale `head_sha`.
+- [x] `--no-evidence "prototype approved"` closes and the comment contains the reason.
+- [x] A failed close command posts no comment.
 
 ### T7: Tracker: `finish-spec`
 - Depends on: T6
@@ -365,9 +367,9 @@ Rules for every task: Python 3 standard library only; no Claude or Anthropic cre
 - Merging the pull request. A person does that.
 
 **Done when**
-- [ ] `--dry-run` output for GitHub and Gitea holds a push command and a create command with base, head, title and body file.
-- [ ] No code path closes the parent issue.
-- [ ] A failed push stops before the pull request command.
+- [x] `--dry-run` output for GitHub and Gitea holds a push command and a create command with base, head, title and body file.
+- [x] No code path closes the parent issue. (Closed by T39: `ticket-close` refuses an issue with the `spec` label. A parent made by hand without that label is not recognised.)
+- [x] A failed push stops before the pull request command.
 
 ### T8: Herdr: locked state and escalation fixes
 - Depends on: T2
@@ -386,9 +388,9 @@ Rules for every task: Python 3 standard library only; no Claude or Anthropic cre
 - Timeouts and modes (T9).
 
 **Done when**
-- [ ] Failing test first: after `escalate` in `herdr` mode with a fake `herdr`, `panes.advisor` is in the state file.
-- [ ] Failing test first: 8 parallel `record-failure` calls give `consecutive_failures` of 8.
-- [ ] After 7 failures the stored history holds 5 entries.
+- [x] Failing test first: after `escalate` in `herdr` mode with a fake `herdr`, `panes.advisor` is in the state file.
+- [x] Failing test first: 8 parallel `record-failure` calls give `consecutive_failures` of 8.
+- [x] After 7 failures the stored history holds 5 entries.
 
 ### T9: Herdr: timeouts and runtime modes
 - Depends on: T8
@@ -405,9 +407,9 @@ Rules for every task: Python 3 standard library only; no Claude or Anthropic cre
 - New agent kinds.
 
 **Done when**
-- [ ] Failing test first: a fake `herdr` that reports a timeout gives `status: "timeout"`.
-- [ ] `check` exits 0 with `HERDR_ENV` unset when the mode is `subagents`.
-- [ ] `ask` with no `--timeout` passes the configured value to `herdr`.
+- [x] Failing test first: a fake `herdr` that reports a timeout gives `status: "timeout"`.
+- [x] `check` exits 0 with `HERDR_ENV` unset when the mode is `subagents`.
+- [x] `ask` with no `--timeout` passes the configured value to `herdr`.
 
 ### T10: Worktree: merge, cleanup and Touches fixes
 - Depends on: T2
@@ -426,12 +428,12 @@ Rules for every task: Python 3 standard library only; no Claude or Anthropic cre
 - Running checks (T11).
 
 **Done when**
-- [ ] The main checkout is on the same branch before and after `merge-ticket`, when clean and when dirty.
-- [ ] `cleanup` on an unmerged branch without `--force` fails and the worktree still exists.
-- [ ] An untracked `newmod/deep/evil.py` fails `--touches newmod/deep/only.py`.
-- [ ] `create-ticket 10 ../../evil` fails and leaves no directory behind.
-- [ ] A ticket with Touches `docs/**` that edits `docs/rules.md` fails; with Touches `docs/rules.md` it passes.
-- [ ] Two tickets that change the same line: the second `merge-ticket` fails, names the file, and leaves the spec worktree clean.
+- [x] The main checkout is on the same branch before and after `merge-ticket`, when clean and when dirty.
+- [x] `cleanup` on an unmerged branch without `--force` fails and the worktree still exists.
+- [x] An untracked `newmod/deep/evil.py` fails `--touches newmod/deep/only.py`.
+- [x] `create-ticket 10 ../../evil` fails and leaves no directory behind.
+- [x] A ticket with Touches `docs/**` that edits `docs/rules.md` fails; with Touches `docs/rules.md` it passes.
+- [x] Two tickets that change the same line: the second `merge-ticket` fails, names the file, and leaves the spec worktree clean.
 
 ### T11: Worktree: `run-checks`
 - Depends on: T10
@@ -448,9 +450,9 @@ Rules for every task: Python 3 standard library only; no Claude or Anthropic cre
 - Deciding what the checks are.
 
 **Done when**
-- [ ] A passing check writes `status: "pass"` with the current head commit.
-- [ ] All checks `none` with no `--cmd` gives `status: "fail"`.
-- [ ] A failing check prints at most 20 lines of its output.
+- [x] A passing check writes `status: "pass"` with the current head commit.
+- [x] All checks `none` with no `--cmd` gives `status: "fail"`.
+- [x] A failing check prints at most 20 lines of its output.
 
 ### T12: Flow: `preflight`, `resume`, `start-ticket`, `gate-ticket`, `land-ticket`, `close-wave`
 - Depends on: T7, T9, T11
@@ -471,12 +473,12 @@ Rules for every task: Python 3 standard library only; no Claude or Anthropic cre
 - Dispatching workers and running the review; the Orchestrator does both.
 
 **Done when**
-- [ ] `preflight --need 3` against version 2 fails with "run setup-bong-skills to upgrade".
-- [ ] A ticket labelled `in-progress` with no worktree gets action `release`.
-- [ ] `gate-ticket` needs no `--touches` argument.
-- [ ] `land-ticket` without a `Verdict: PASS` review file for the current commit refuses to merge.
-- [ ] `close-wave` with a failing spec check closes no ticket.
-- [ ] `bong_flow.py --help` exits 0.
+- [x] `preflight --need 3` against version 2 fails with "run setup-bong-skills to upgrade".
+- [x] A ticket labelled `in-progress` with no worktree gets action `release`.
+- [x] `gate-ticket` needs no `--touches` argument.
+- [x] `land-ticket` without a `Verdict: PASS` review file for the current commit refuses to merge.
+- [x] `close-wave` with a failing spec check closes no ticket.
+- [x] `bong_flow.py --help` exits 0.
 
 ### T25: CLI coverage tests for untested commands
 - Depends on: T7, T9, T11
@@ -492,8 +494,8 @@ Rules for every task: Python 3 standard library only; no Claude or Anthropic cre
 - Changing script behaviour. A bug found here is reported, not fixed in this task.
 
 **Done when**
-- [ ] Every argparse subcommand of the three CLIs is called by at least one test.
-- [ ] Each of the three platforms has a test for create, list, label and close.
+- [x] Every argparse subcommand of the three CLIs is called by at least one test.
+- [x] Each of the three platforms has a test for create, list, label and close.
 
 ### T26: Rules template and format
 - Depends on: none
@@ -509,9 +511,9 @@ Rules for every task: Python 3 standard library only; no Claude or Anthropic cre
 - Parsing (T27) and the setup interview (T14).
 
 **Done when**
-- [ ] File is 1800 bytes or less.
-- [ ] The three example lines match the format in "Project rules".
-- [ ] No check command line remains in section 5.
+- [x] File is 1800 bytes or less.
+- [x] The three example lines match the format in "Project rules".
+- [x] No check command line remains in section 5.
 
 ### T28: Principles template rewrite
 - Depends on: none
@@ -529,9 +531,9 @@ Rules for every task: Python 3 standard library only; no Claude or Anthropic cre
 - Review and orchestrate text (T16, T17 stop restating principles and cite ids).
 
 **Done when**
-- [ ] File is 4000 bytes or less; today it is 4382.
-- [ ] Every principle has a unique id; every section heading appears in the priority line.
-- [ ] The five topics are present; the string `any` casts is gone.
+- [x] File is 4000 bytes or less; today it is 4382.
+- [x] Every principle has a unique id; every section heading appears in the priority line.
+- [x] The five topics are present; the string `any` casts is gone.
 
 ### T27: Flow: deliver and check project rules
 - Depends on: T12, T26
@@ -550,10 +552,10 @@ Rules for every task: Python 3 standard library only; no Claude or Anthropic cre
 - Editing `docs/rules.md`. No command writes it.
 
 **Done when**
-- [ ] Planted violation: a rule with `check: test ! -e forbidden.txt`, a ticket that adds `forbidden.txt`; `gate-ticket` fails and names the rule id.
-- [ ] A review file without the applying rule id on its `Rules:` line makes `land-ticket` refuse.
-- [ ] A rule with `applies: src/api/**` is not returned for a ticket with Touches `docs/**`.
-- [ ] `rules --lint` fails on a duplicate id.
+- [x] Planted violation: a rule with `check: test ! -e forbidden.txt`, a ticket that adds `forbidden.txt`; `gate-ticket` fails and names the rule id.
+- [x] A review file without the applying rule id on its `Rules:` line makes `land-ticket` refuse.
+- [x] A rule with `applies: src/api/**` is not returned for a ticket with Touches `docs/**`.
+- [x] `rules --lint` fails on a duplicate id.
 
 ### T13: Shared reference files
 - Depends on: T3
@@ -568,7 +570,7 @@ Rules for every task: Python 3 standard library only; no Claude or Anthropic cre
 - SKILL.md edits.
 
 **Done when**
-- [ ] Each file is 60 lines or less and repeats nothing from the other.
+- [ ] Each file is 60 lines or less and repeats nothing from the other. (Not met: `protocol.md` is 62 lines after the review fixes. The limit that is enforced is 5200 bytes, in `tests/test_packaging.py`.)
 
 ### T24: Skill checker: drift, budget and must-keep rules
 - Depends on: T13, T27
@@ -584,8 +586,8 @@ Rules for every task: Python 3 standard library only; no Claude or Anthropic cre
 - Editing any SKILL.md. The six files fail this checker until their rewrite tasks land.
 
 **Done when**
-- [ ] A sample with a misspelled flag fails; a sample without a must-keep phrase fails; a good sample passes.
-- [ ] The checker lists a key phrase for every rule in "Must-keep rules".
+- [x] A sample with a misspelled flag fails; a sample without a must-keep phrase fails; a good sample passes.
+- [x] The checker lists a key phrase for every rule in "Must-keep rules".
 
 ### T14: Rewrite `setup-bong-skills`
 - Depends on: T24
@@ -607,8 +609,8 @@ Rules for every task: Python 3 standard library only; no Claude or Anthropic cre
 - Template contents (T20).
 
 **Done when**
-- [ ] The checker passes: budget, description, commands, must-keep rules.
-- [ ] The file has both a first-run path and an upgrade path.
+- [x] The checker passes: budget, description, commands, must-keep rules.
+- [x] The file has both a first-run path and an upgrade path.
 
 ### T15: Rewrite `bong-plan`
 - Depends on: T24
@@ -626,8 +628,8 @@ Rules for every task: Python 3 standard library only; no Claude or Anthropic cre
 - Plan format changes.
 
 **Done when**
-- [ ] The checker passes and the file still holds the full ticket template.
-- [ ] No issue is created before the approval step.
+- [x] The checker passes and the file still holds the full ticket template.
+- [x] No issue is created before the approval step.
 
 ### T16: Rewrite `bong-orchestrate`
 - Depends on: T24
@@ -649,9 +651,9 @@ Rules for every task: Python 3 standard library only; no Claude or Anthropic cre
 - Review rules (T17).
 
 **Done when**
-- [ ] The checker passes.
-- [ ] No step closes the parent issue, and no ticket closes before `close-wave` passes.
-- [ ] Every ticket state in "Ticket state" has a step that enters it and a step that leaves it.
+- [x] The checker passes.
+- [x] No step closes the parent issue, and no ticket closes before `close-wave` passes. (Amended: a `needs-human` ticket closes in step 3 with `--no-evidence` after the user's yes, as decision 1 allows.)
+- [x] Every ticket state in "Ticket state" has a step that enters it and a step that leaves it. (Amended: `closed` is final and has no exit; `needs-human` is entered by `bong-plan` and `bong-triage`, and step 3 leaves it.)
 
 ### T17: Rewrite `bong-review`
 - Depends on: T24
@@ -669,8 +671,8 @@ Rules for every task: Python 3 standard library only; no Claude or Anthropic cre
 - Asking the user anything. Review never asks.
 
 **Done when**
-- [ ] The checker passes.
-- [ ] The first line of the verdict file is `Verdict: PASS` or `Verdict: BLOCKED`, and the third is the `Rules:` line.
+- [x] The checker passes.
+- [x] The first line of the verdict file is `Verdict: PASS` or `Verdict: BLOCKED`, and the third is the `Rules:` line.
 
 ### T18: Rewrite `bong-triage`
 - Depends on: T24
@@ -688,8 +690,8 @@ Rules for every task: Python 3 standard library only; no Claude or Anthropic cre
 - Closing duplicates without the user's answer.
 
 **Done when**
-- [ ] The checker passes.
-- [ ] Each of the three outcomes has a command.
+- [x] The checker passes.
+- [x] Each of the three outcomes has a command.
 
 ### T19: Rewrite `bong-prototype`
 - Depends on: T24
@@ -705,8 +707,8 @@ Rules for every task: Python 3 standard library only; no Claude or Anthropic cre
 - Production UI code.
 
 **Done when**
-- [ ] The checker passes.
-- [ ] The status word matches `templates/design.md`.
+- [x] The checker passes.
+- [x] The status word matches `templates/design.md`.
 
 ### T20: Templates, README, AGENTS, drift and budget tests
 - Depends on: T14, T15, T16, T17, T18, T19
@@ -722,8 +724,8 @@ Rules for every task: Python 3 standard library only; no Claude or Anthropic cre
 - Behaviour changes.
 
 **Done when**
-- [ ] The drift test fails when a flag in the README is misspelled on purpose, then passes when restored.
-- [ ] Every budget in the table is met and the whole suite is green.
+- [x] The drift test fails when a flag in the README is misspelled on purpose, then passes when restored.
+- [ ] Every budget in the table is met and the whole suite is green. (Byte budgets and the suite hold. The script-call budget is measured only by T23, so this stays open.)
 
 ### T21: CI, changelog and trigger eval list
 - Depends on: T20, T25
@@ -739,8 +741,8 @@ Rules for every task: Python 3 standard library only; no Claude or Anthropic cre
 - An automated eval runner.
 
 **Done when**
-- [ ] The workflow file has no write permission and no commit step.
-- [ ] 36 prompts are listed.
+- [x] The workflow file has no write permission and no commit step.
+- [x] 36 prompts are listed.
 
 ### T22: Owner decisions: LICENSE and default model ids
 - Owner: you (cannot be delegated)
@@ -752,8 +754,8 @@ Rules for every task: Python 3 standard library only; no Claude or Anthropic cre
 2. Choose the default agent, model id and effort for the four roles in `config.example.json`. The file now pins `claude-opus-4-6`, `gpt-5.4` and `claude-sonnet-4-6`.
 
 **Done when**
-- [ ] `test -s LICENSE`, or a line in `README.md` that states the choice.
-- [ ] `python3 -c "import json; json.load(open('skills/setup-bong-skills/templates/config.example.json'))"` exits 0 with the chosen ids.
+- [x] `test -s LICENSE`, or a line in `README.md` that states the choice.
+- [x] `python3 -c "import json; json.load(open('skills/setup-bong-skills/templates/config.example.json'))"` exits 0 with the chosen ids. (Owner decision: no ids; every `model` is empty and setup asks.)
 
 ### T23: Owner run: end to end, with token measurement
 - Owner: you (cannot be delegated)

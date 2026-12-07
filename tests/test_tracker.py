@@ -1830,7 +1830,7 @@ class TestTicketCloseEvidence(unittest.TestCase):
         )
         self.assertEqual(_writes(fake.calls), [])
 
-    def test_no_must_rule_closes_with_no_issue_read(self) -> None:
+    def test_no_must_rule_closes_reading_the_issue_once_for_the_parent_marker(self) -> None:
         cases = (
             ("no rules file", None),
             ("only should rules", ["- R2 [should] Prefer small functions"]),
@@ -1845,17 +1845,17 @@ class TestTicketCloseEvidence(unittest.TestCase):
                 with mock.patch.object(bong_tracker, "ticket_view", wraps=bong_tracker.ticket_view) as spy:
                     result = self._close(fake, repo)
                 self.assertEqual(result["evidence"], "checked")
-                spy.assert_not_called()
+                spy.assert_called_once()
                 self.assertEqual(_writes(fake.calls), [CLOSE_CMD])
 
-    def test_no_evidence_closes_with_a_must_rule_and_reads_no_issue(self) -> None:
+    def test_no_evidence_closes_with_a_must_rule_reading_the_issue_once_for_the_parent_marker(self) -> None:
         repo = self._repo(branch=False)
         self._write_rules(repo, "- R1 [must] Use the shared logger")
         fake = CloseFake()
         with mock.patch.object(bong_tracker, "ticket_view", wraps=bong_tracker.ticket_view) as spy:
             result = self._close(fake, repo, no_evidence="prototype approved")
         self.assertEqual(result["evidence"], "skipped")
-        spy.assert_not_called()
+        spy.assert_called_once()
         self.assertIn(CLOSE_CMD, _writes(fake.calls))
 
     def test_unlanded_ticket_with_valid_evidence_is_refused(self) -> None:
@@ -1984,6 +1984,67 @@ class TestTicketCloseEvidence(unittest.TestCase):
             '["ticket branch bong/ticket-7 is not merged into bong/spec-1; run land-ticket"]}\n',
         )
         self.assertEqual(_writes(fake.calls), [])
+
+    PARENT_REFUSAL = "issue #1 is a parent spec; a person closes it by merging the pull request"
+    PARENT_ISSUE = {"number": 1, "title": "Auth spec", "state": "OPEN", "labels": [{"name": "spec"}], "body": ""}
+
+    def _close_number(self, fake: CloseFake, repo: Path, number: str, verified: bool = True, **kwargs) -> dict:
+        with mock.patch.object(bong_tracker, "run_cmd", new=fake):
+            return bong_tracker.ticket_close(tracker_config("github"), repo, number, verified, **kwargs)
+
+    def test_no_evidence_on_a_parent_spec_is_refused_and_runs_no_close_command(self) -> None:
+        repo = self._repo()
+        fake = CloseFake()
+        fake.views[1] = dict(self.PARENT_ISSUE)
+        with self.assertRaises(bong_tracker.EvidenceError) as ctx:
+            self._close_number(fake, repo, "1", no_evidence="prototype approved")
+        self.assertEqual(ctx.exception.problems, [self.PARENT_REFUSAL])
+        self.assertEqual(_writes(fake.calls), [])
+
+    def test_verified_close_of_a_parent_spec_is_refused_before_its_evidence_is_read(self) -> None:
+        repo = self._repo()
+        fake = CloseFake()
+        fake.views[1] = dict(self.PARENT_ISSUE)
+        with self.assertRaises(bong_tracker.EvidenceError) as ctx:
+            self._close_number(fake, repo, "1")
+        self.assertEqual(ctx.exception.problems, [self.PARENT_REFUSAL])
+        self.assertEqual(_writes(fake.calls), [])
+
+    def test_close_wave_style_close_of_a_parent_spec_is_refused_with_the_reason(self) -> None:
+        repo = self._repo()
+        fake = CloseFake()
+        fake.views[1] = dict(self.PARENT_ISSUE)
+        with self.assertRaises(bong_tracker.EvidenceError) as ctx:
+            self._close_number(fake, repo, "1", parent=1)
+        self.assertEqual(ctx.exception.problems, [self.PARENT_REFUSAL])
+        self.assertEqual(_writes(fake.calls), [])
+
+    def test_cli_refuses_a_parent_spec_on_both_paths(self) -> None:
+        repo = self._repo()
+        fake = CloseFake()
+        fake.views[1] = dict(self.PARENT_ISSUE)
+        for argv in (["1", "--verified"], ["1", "--verified", "--no-evidence", "prototype approved"]):
+            with self.subTest(argv=argv):
+                result = self._close_cli(repo, fake, argv)
+                self.assertEqual(result.exit_code, 1, result.stderr)
+                self.assertEqual(
+                    result.stdout,
+                    '{"status":"refused","ticket":"1","problems":["' + self.PARENT_REFUSAL + '"]}\n',
+                )
+        self.assertEqual(_writes(fake.calls), [])
+
+    def test_a_child_ticket_still_closes_on_both_paths(self) -> None:
+        repo = self._repo()
+        self._write_passing(repo)
+        fake = CloseFake()
+        fake.views[7] = make_issue(7, READY, "src/a.py", parent=1)
+        self.assertEqual(self._close(fake, repo)["evidence"], "checked")
+        self.assertEqual(_writes(fake.calls), [CLOSE_CMD])
+        repo = self._repo()
+        fake = CloseFake()
+        fake.views[7] = make_issue(7, READY, "src/a.py", parent=1)
+        self.assertEqual(self._close(fake, repo, no_evidence="prototype approved")["evidence"], "skipped")
+        self.assertIn(CLOSE_CMD, _writes(fake.calls))
 
 
 class TestIssueParent(unittest.TestCase):

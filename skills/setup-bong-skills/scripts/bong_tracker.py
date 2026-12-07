@@ -48,6 +48,9 @@ STANDARD_LABELS: list[tuple[str, str, str]] = [
     ("awaiting-merge", "c5def5", "Spec branch pushed; pull request waits for a person to merge"),
 ]
 STANDARD_LABEL_NAMES = frozenset(name for name, _, _ in STANDARD_LABELS)
+# The label publish_plan puts on every parent spec issue. The pack never puts it on a child ticket.
+PARENT_SPEC_LABEL = "spec"
+PARENT_SPEC_REFUSAL = "issue #{number} is a parent spec; a person closes it by merging the pull request"
 
 # Ticket heading as parse_plan_markdown and the marker code read it; group 1 is the ticket id.
 TICKET_HEADING_RE = re.compile(r"^###\s+Ticket\s+([A-Za-z0-9._-]+):\s+(.+?)\s*$")
@@ -777,7 +780,7 @@ def publish_plan(
             cli=cli,
             repo=repo,
             title=parsed["title"],
-            labels=["spec"],
+            labels=[PARENT_SPEC_LABEL],
             body_text=parsed["spec_body"],
         )
         if dry_run:
@@ -1311,22 +1314,42 @@ def _in_spec_branch(repo_root: Path, head: str, branch: str | None = None) -> bo
     return bool(run_cmd(["git", "branch", "--list", pattern, "--contains", head], cwd=repo_root).stdout.strip())
 
 
-def _landing_spec_branch(config: dict[str, Any], repo_root: Path, tid: str, parent: str | int | None) -> str | None:
+def _is_parent_spec(issue: dict[str, Any]) -> bool:
+    return PARENT_SPEC_LABEL in _extract_labels(issue)
+
+
+def _issue_or_error(config: dict[str, Any], repo_root: Path, tid: str) -> tuple[dict[str, Any] | None, str]:
+    """The issue a close acts on, or None with the reason it could not be read."""
+    try:
+        return ticket_view(config, repo_root, tid), ""
+    except (RuntimeError, ValueError, OSError) as exc:
+        return None, str(exc)
+
+
+def _landing_spec_branch(
+    tid: str, parent: str | int | None, issue: dict[str, Any] | None, read_error: str
+) -> str | None:
     """The bong/spec-<P> a ticket must be landed in to close: P from the caller, else from its issue; None if neither.
 
     Only close_wave passes a parent, after bong_flow._not_closable has checked that the issue names it. The CLI
-    never does, so it reads the parent from the issue. The issue is read only when the caller gave no parent.
+    never does, so it reads the parent from the issue, which an unreadable issue refuses.
     """
     if parent is not None:
         return f"bong/spec-{validate_id(parent)}"
-    try:
-        named = _extract_parent_from_issue(ticket_view(config, repo_root, tid))
-    except (RuntimeError, ValueError, OSError) as exc:
-        raise EvidenceError(tid, [f"cannot read ticket #{tid} for its parent: {exc}"]) from exc
+    if issue is None:
+        raise EvidenceError(tid, [f"cannot read ticket #{tid} for its parent: {read_error}"])
+    named = _extract_parent_from_issue(issue)
     return None if named is None else f"bong/spec-{named}"
 
 
-def _check_ticket_evidence(config: dict[str, Any], repo_root: Path, tid: str, parent: str | int | None = None) -> str:
+def _check_ticket_evidence(
+    config: dict[str, Any],
+    repo_root: Path,
+    tid: str,
+    parent: str | int | None,
+    issue: dict[str, Any] | None,
+    read_error: str,
+) -> str:
     """Return the head of bong/ticket-<tid> when its evidence, rule results and landing pass; raise EvidenceError."""
     branch = f"bong/ticket-{tid}"
     if not _ref_exists(repo_root, f"refs/heads/{branch}"):
@@ -1338,7 +1361,7 @@ def _check_ticket_evidence(config: dict[str, Any], repo_root: Path, tid: str, pa
     problems = _rule_evidence_problems(config, repo_root, tid, head)
     if problems:
         raise EvidenceError(tid, problems)
-    spec = _landing_spec_branch(config, repo_root, tid, parent)
+    spec = _landing_spec_branch(tid, parent, issue, read_error)
     if spec is None and not _in_spec_branch(repo_root, head):
         raise EvidenceError(tid, ["ticket branch is not merged into its spec branch; run land-ticket"])
     if spec is not None and not _in_spec_branch(repo_root, head, spec):
@@ -1374,11 +1397,14 @@ def ticket_close(
             raise ValueError(f"--no-evidence needs a non-empty reason; got {no_evidence!r}.")
     verify_remote_lock(config, repo_root)
     platform, cli, repo, _ = get_remote_spec(config)
+    issue, read_error = _issue_or_error(config, repo_root, tid)
+    if issue is not None and _is_parent_spec(issue):
+        raise EvidenceError(tid, [PARENT_SPEC_REFUSAL.format(number=tid)])
 
     if reason is None:
         evidence: dict[str, Any] = {
             "evidence": "checked",
-            "head_sha": _check_ticket_evidence(config, repo_root, tid, parent),
+            "head_sha": _check_ticket_evidence(config, repo_root, tid, parent, issue, read_error),
         }
     else:
         evidence = {"evidence": "skipped"}
