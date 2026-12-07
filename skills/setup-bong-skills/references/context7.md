@@ -13,6 +13,7 @@ npx ctx7@latest docs "/<org>/<project>" "<specific question>"
 ```
 
 - If you do not know the `/<org>/<project>` ID, run `library` first, then `docs` with that ID.
+- The command prefix is `context7.cmd` in `.bong/config.json` (default `npx ctx7@latest`). Use it in place of `npx ctx7@latest` in both lines above.
 
 ## Limits
 

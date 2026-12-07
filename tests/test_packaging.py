@@ -24,13 +24,10 @@ SKILL_FILES = sorted(SKILLS_DIR.glob("*/SKILL.md"))
 REFERENCE_FILES = sorted(SKILLS_DIR.glob("*/references/*.md"))
 DOC_FILES = [REPO_ROOT / "README.md", *sorted(p for p in TEMPLATES_DIR.iterdir() if p.is_file()), *REFERENCE_FILES]
 
-# Config keys that no script reads by name. Each entry says who reads it, or why it is listed.
+# Config keys that no script reads by name. Each entry says which agent reads it and where that is documented.
 AGENT_READ_KEYS = {
     "context7.enabled",  # agents check it before each Context7 lookup (references/context7.md, interview.md)
-}
-UNREAD_KEYS = {
-    # Nothing reads it yet: references/context7.md hard-codes `npx ctx7@latest`. Listed so the gap stays visible.
-    "context7.cmd",
+    "context7.cmd",  # agents prefix each Context7 lookup with it (references/context7.md, Commands)
 }
 ITERATED_MAPS = {"checks"}  # bong_worktree.py runs every entry of the checks map, so its names are not literals
 REMOVED_KEYS = ("spawn", "readonly")
@@ -156,7 +153,7 @@ class TestConfigTemplateKeys(unittest.TestCase):
         scripts = "\n".join(_read(p) for p in sorted(SCRIPT_DIR.glob("*.py")))
         for path in _config_paths(config):
             with self.subTest(key=path):
-                if path in AGENT_READ_KEYS or path in UNREAD_KEYS:
+                if path in AGENT_READ_KEYS:
                     continue
                 head = path.split(".")[0]
                 name = head if head in ITERATED_MAPS else path.rsplit(".", 1)[-1]

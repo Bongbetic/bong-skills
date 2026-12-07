@@ -9,6 +9,7 @@ All notable changes to bong-skills are listed here. The format follows [Keep a C
 - `bong_flow.py`, a composite script with `preflight`, `resume`, `start-ticket`, `gate-ticket`, `land-ticket`, `close-wave`, `release-ticket` and `rules`.
 - Project rules: `docs/rules.md` gets a `## Rules` section with one rule per line, `- R1 [must|should] text | applies: glob | check: command`.
 - `start-ticket` returns the issue body and the text of each `must` rule that applies to the ticket, for the worker brief.
+- `start-ticket` returns `handoff_path`: the absolute path of the worker's summary file, `ticket-<id>-worker.md`, in the main checkout.
 - `start-ticket` records the ticket's Touches and Verification; `start-ticket --refresh` replaces them with the issue's current values.
 - `gate-ticket` runs the `check` command of each applying `must` rule and records the result in the checks file.
 - `land-ticket` refuses a review whose `Rules:` line does not name every applying `must` rule.
@@ -28,7 +29,7 @@ All notable changes to bong-skills are listed here. The format follows [Keep a C
 ### Changed
 
 - All six skills are rewritten: shorter text, a `Use when` description, a `bong_flow.py preflight --need 2` first step, and the rules each one must keep.
-- `ticket-close --verified` enforces project rules and refuses unless the ticket's checks and review evidence pass for its head commit. A ticket with no code branch needs `--no-evidence "<reason>"`, and the reason goes into the closing comment.
+- `ticket-close --verified` enforces the project rules in force at the ticket's gate and refuses unless the ticket's checks and review evidence pass for its head commit. A ticket with no code branch needs `--no-evidence "<reason>"`, and the reason goes into the closing comment.
 - Only checks evidence written by `gate-ticket` on a clean worktree counts; a checks file from a direct `run-checks` does not.
 - `land-ticket` rechecks Touches and merges exactly the reviewed commit; when the ticket branch has moved since the review, it refuses with `head_moved`.
 - Protected paths now include `CLAUDE.md`, `.bong/scripts/` and `.bong/refs/`, besides the rules, principles, `AGENTS.md` and `.bong/config.json`.
@@ -48,6 +49,10 @@ All notable changes to bong-skills are listed here. The format follows [Keep a C
 - Config: the unused `roles.*.spawn` and `roles.researcher.readonly` keys are gone from the template, and the code ignores them if they are still present.
 - Check commands run without a shell: each command is split into arguments and run directly, so shell syntax such as pipes, `&&` and redirects needs `sh -c '...'`.
 - The Advisor is off unless `roles.advisor.enabled` is `true`; a config with no such key has it off.
+- `start-ticket` refuses a Touches entry that matches no path, such as `/` or `./`.
+- `gate-ticket` records the Touches, Verification and applying `must` rule ids it ran under; `land-ticket` refuses checks that ran under other values, so after `start-ticket --refresh` the ticket passes `gate-ticket` and review again.
+- A rule binds the tickets gated after it was added: `land-ticket` needs evidence for every applying `must` rule; closing a landed ticket needs it only for the rules in force at its gate.
+- `ticket-close --verified` refuses a ticket whose branch is not merged into its spec branch; `land-ticket` comes first. `--no-evidence` is unaffected.
 
 ### Fixed
 
@@ -65,6 +70,7 @@ All notable changes to bong-skills are listed here. The format follows [Keep a C
 - A fenced `### Ticket` example in a plan is not published.
 - A rerun of `finish-spec` posts no second comment.
 - `ask` reports `blocked` when the agent stops at a dialog after the prompt.
+- A Herdr error during `bong_herdr.py escalate` returns status `error` (exit 1) and counts as an unanswered Advisor consultation.
 
 ### Upgrade notes
 
@@ -73,3 +79,4 @@ All notable changes to bong-skills are listed here. The format follows [Keep a C
 - Check commands in `.bong/config.json` under `checks` that use shell syntax must be wrapped in `sh -c '...'`.
 - The Advisor needs `roles.advisor.enabled` set to `true`; configs without the key now have it off.
 - `docs/rules.md` has no rules until it has a `## Rules` section; run `bong_flow.py rules --lint` to check it.
+- Tickets gated with the previous scripts have no recorded Touches and Verification; run `gate-ticket` on them again before `land-ticket`.

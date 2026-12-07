@@ -107,7 +107,7 @@ Setup copies five scripts into `.bong/scripts/`. Commands print compact JSON; pu
 
 1. `bong_flow.py preflight --need 2`, then `bong_flow.py resume --parent N` for one suggested action per child.
 2. `bong_tracker.py ready-wave --parent N`: the next wave of unblocked tickets with disjoint Touches.
-3. `bong_flow.py start-ticket N T`: creates the spec branch and the ticket worktree, sets `in-progress`, returns the worker brief.
+3. `bong_flow.py start-ticket N T`: creates the spec branch and the ticket worktree, sets `in-progress`, returns the worker brief and the handoff path.
 4. A worker implements the ticket in its worktree and commits.
 5. `bong_flow.py gate-ticket N T`: checks Touches, a clean commit, the checks and the rules; sets `in-review`.
 6. `bong-review` runs in a fresh context and writes the review file.
@@ -122,7 +122,7 @@ A ticket closes only when both files pass for the current head of `bong/ticket-T
 - `.bong/handoffs/ticket-T-checks.json`, written by `gate-ticket` on a clean worktree. A direct `run-checks` file does not count.
 - `.bong/handoffs/ticket-T-review.md`, whose first line is `Verdict: PASS`.
 
-A new commit makes both stale. Prototype and needs-human tickets close with `--no-evidence "<reason>"` instead.
+A new commit makes both stale. Prototype and needs-human tickets close with `--no-evidence "<reason>"` instead. `ticket-close --verified` refuses a ticket whose branch `land-ticket` has not merged into its spec branch. A rule binds the tickets gated after it was added: `land-ticket` needs evidence for every applying `must` rule, and closing a landed ticket needs it only for the rules in force at its gate.
 
 ## Labels
 
