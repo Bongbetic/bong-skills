@@ -31,7 +31,9 @@ from bong_common import (
 )
 
 # Files only the user changes. A ticket may change one only when Touches names its exact path.
-PROTECTED_FILES = ("docs/rules.md", "docs/principles.md", "AGENTS.md", ".bong/config.json")
+PROTECTED_FILES = ("docs/rules.md", "docs/principles.md", "AGENTS.md", "CLAUDE.md", ".bong/config.json")
+# Directories that hold the gate and its rules; a changed path under one is protected like a protected file.
+PROTECTED_PREFIXES = (".bong/scripts/", ".bong/refs/")
 # A check that runs longer than this is a failed check (exit 124) unless runtime.check_timeout_s says otherwise.
 DEFAULT_CHECK_TIMEOUT_S = 1800
 CHECK_TAIL_LINES = 20
@@ -105,6 +107,9 @@ def create_ticket_worktree(parent_id: str, ticket_id: str, repo_root: Path) -> d
     wt_path = _ticket_worktree(repo_root, tid)
 
     if wt_path.exists():
+        problem = _existing_ticket_problem(repo_root, wt_path, t_br)
+        if problem:
+            raise WorktreeError(problem, status="ticket_worktree_invalid")
         return {
             "parent_id": pid,
             "ticket_id": tid,
@@ -156,6 +161,10 @@ def _touched_paths(spec_br: str, t_br: str, wt_path: Path, repo_root: Path) -> l
     return list(dict.fromkeys(paths))
 
 
+def _is_protected(path: str) -> bool:
+    return path in PROTECTED_FILES or path.startswith(PROTECTED_PREFIXES)
+
+
 def verify_touches(
     parent_id: str,
     ticket_id: str,
@@ -174,7 +183,7 @@ def verify_touches(
     changed_files = _touched_paths(spec_br, t_br, wt_path, repo_root)
     violations = [f for f in changed_files if not any(pattern_matches_file(pat, f) for pat in touches)]
     literal_entries = {normalize_pattern(pat) for pat in touches}
-    protected = [f for f in changed_files if f in PROTECTED_FILES and f not in literal_entries]
+    protected = [f for f in changed_files if _is_protected(f) and f not in literal_entries]
 
     if violations or protected:
         parts = []
@@ -213,6 +222,31 @@ def _checked_out_worktrees(repo_root: Path) -> dict[Path, str]:
     return checkouts
 
 
+def _checked_out_on(checkouts: dict[Path, str], wt_path: Path, branch: str) -> bool:
+    """True when wt_path is a worktree of this repository with branch checked out."""
+    return checkouts.get(wt_path.resolve()) == branch
+
+
+def _existing_ticket_problem(repo_root: Path, wt_path: Path, t_br: str) -> str:
+    """Why an existing ticket path is not a worktree on t_br; '' when it is one.
+
+    git keeps listing a worktree whose directory was deleted, so the .git file must exist as well.
+    """
+    checkouts = _checked_out_worktrees(repo_root)
+    if _checked_out_on(checkouts, wt_path, t_br) and (wt_path / ".git").exists():
+        return ""
+    branch = checkouts.get(wt_path.resolve())
+    if branch is None:
+        what = "is not a git worktree of this repository"
+    elif branch == t_br:
+        what = "is a leftover of a removed worktree (no .git file)"
+    elif branch:
+        what = f"is a worktree on branch {branch}"
+    else:
+        what = "is a worktree with a detached HEAD"
+    return f"Ticket worktree {wt_path} {what}, but it must be a worktree on {t_br}: remove it, then retry."
+
+
 def _ensure_spec_worktree(repo_root: Path, parent_id: str, config_path: str) -> Path:
     """Return .bong/worktrees/spec-<parent>, creating the spec branch and worktree when missing."""
     pid = validate_id(parent_id)
@@ -223,7 +257,7 @@ def _ensure_spec_worktree(repo_root: Path, parent_id: str, config_path: str) -> 
 
     checkouts = _checked_out_worktrees(repo_root)
     if spec_wt.exists():
-        if checkouts.get(spec_wt.resolve()) != spec_br:
+        if not _checked_out_on(checkouts, spec_wt, spec_br):
             raise WorktreeError(
                 f"{spec_wt} exists but is not a worktree on {spec_br}; move it aside, then retry.",
                 status="spec_worktree_invalid",

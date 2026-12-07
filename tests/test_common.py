@@ -17,9 +17,11 @@ import time
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 # helpers puts the scripts directory on sys.path; import it before bong_common.
 import helpers  # noqa: F401
+from helpers import make_repo
 import bong_common
 
 # The child gets the scripts dir and an absolute state path through argv, so it needs no helpers import.
@@ -74,6 +76,99 @@ class TestCommonAndConflicts(unittest.TestCase):
         self.assertTrue(bong_common.paths_conflict(["migrations/001.sql"], ["migrations/002.sql"]))
         self.assertFalse(bong_common.paths_conflict(["package.json"], ["pyproject.toml"]))
         self.assertTrue(bong_common.paths_conflict([], ["src/a.py"]))
+
+    def test_ticket_with_an_empty_touches_entry_conflicts_with_everything(self) -> None:
+        self.assertTrue(bong_common.paths_conflict(["/"], ["/"]))
+        self.assertTrue(bong_common.paths_conflict(["/"], ["docs/**"]))
+        self.assertTrue(bong_common.paths_conflict([""], ["src/b.py"]))
+        self.assertTrue(bong_common.paths_conflict(["src/a.py", "./"], ["src/b.py"]))
+        self.assertFalse(bong_common.paths_conflict(["src/a.py"], ["src/b.py"]))
+
+
+class TestEmptyTouchesEntries(unittest.TestCase):
+    """An entry that normalises to nothing ('/', './', blank, '.') matches no path; only '**' matches all."""
+
+    EMPTY_ENTRIES = ("/", "./", "", " ", ".", "./.")
+
+    def test_empty_entries_match_no_path(self) -> None:
+        for pattern in self.EMPTY_ENTRIES:
+            with self.subTest(pattern=pattern):
+                self.assertFalse(bong_common.pattern_matches_file(pattern, "src/a.py"))
+                self.assertFalse(bong_common.pattern_matches_file(pattern, "README.md"))
+
+    def test_empty_entries_overlap_no_pattern(self) -> None:
+        for pattern in self.EMPTY_ENTRIES:
+            with self.subTest(pattern=pattern):
+                self.assertFalse(bong_common.patterns_overlap(pattern, "**"))
+                self.assertFalse(bong_common.patterns_overlap(pattern, "src/**"))
+
+    def test_explicit_double_star_and_directory_globs_are_unchanged(self) -> None:
+        self.assertTrue(bong_common.pattern_matches_file("**", "src/a.py"))
+        self.assertTrue(bong_common.pattern_matches_file("src/**", "src/a.py"))
+        self.assertFalse(bong_common.pattern_matches_file("src/**", "docs/a.md"))
+
+
+class TestFindRepoRoot(unittest.TestCase):
+    def setUp(self) -> None:
+        self.repo = make_repo()
+        self.addCleanup(shutil.rmtree, self.repo, ignore_errors=True)
+        self.root = self.repo.resolve()
+
+    def _linked_worktree(self, ticket: str) -> Path:
+        wt = self.repo / ".bong" / "worktrees" / f"ticket-{ticket}"
+        bong_common.run_cmd(["git", "worktree", "add", "-b", f"bong/ticket-{ticket}", str(wt)], cwd=self.repo)
+        return wt
+
+    def test_main_checkout_subdirectory_and_linked_worktree_share_one_root(self) -> None:
+        sub = self.repo / "src" / "deep"
+        sub.mkdir(parents=True)
+        wt = self._linked_worktree("7")
+        self.assertEqual(bong_common.find_repo_root(self.repo), self.root)
+        self.assertEqual(bong_common.find_repo_root(sub), self.root)
+        self.assertEqual(bong_common.find_repo_root(wt), self.root)
+
+    def test_linked_worktree_subdirectory_resolves_to_the_main_checkout(self) -> None:
+        wt = self._linked_worktree("8")
+        (wt / "src" / "deep").mkdir(parents=True)
+        self.assertEqual(bong_common.find_repo_root(wt / "src" / "deep"), self.root)
+
+    def test_without_git_the_nearest_dot_git_is_used(self) -> None:
+        wt = self._linked_worktree("9")
+        (wt / "src").mkdir()
+        with mock.patch.dict(os.environ, {"PATH": ""}):
+            self.assertEqual(bong_common.find_repo_root(wt / "src"), wt.resolve())
+            self.assertEqual(bong_common.find_repo_root(wt), wt.resolve())
+
+    def test_bare_repository_falls_back_to_the_upward_search(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="bong-bare-"))
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        bare = tmp / "bare.git"
+        bong_common.run_cmd(["git", "init", "--bare", str(bare)], cwd=tmp)
+        self.assertEqual(bong_common.find_repo_root(bare), bare.resolve())
+
+    def test_git_older_than_2_31_is_read_without_path_format(self) -> None:
+        wt = self._linked_worktree("10")
+        deep = wt / "src" / "deep"
+        deep.mkdir(parents=True)
+
+        def old_git(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            if "--path-format=absolute" in cmd:
+                return subprocess.CompletedProcess(cmd, 129, "", "error: unknown option `path-format=absolute'")
+            return subprocess.CompletedProcess(cmd, 0, "../../../../../.git\n", "")
+
+        with mock.patch.object(bong_common.subprocess, "run", side_effect=old_git):
+            self.assertEqual(bong_common.find_repo_root(deep), self.root)
+
+    def test_git_that_echoes_the_flag_is_not_read_as_the_path(self) -> None:
+        wt = self._linked_worktree("11")
+
+        def echoing_git(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            if "--path-format=absolute" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, "--path-format=absolute\n../../../.git\n", "")
+            return subprocess.CompletedProcess(cmd, 0, "../../../.git\n", "")
+
+        with mock.patch.object(bong_common.subprocess, "run", side_effect=echoing_git):
+            self.assertEqual(bong_common.find_repo_root(wt), self.root)
 
 
 class _StateTempDir(unittest.TestCase):

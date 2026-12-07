@@ -341,6 +341,8 @@ ACTION_TABLE: list[tuple[str, dict[str, Any], str]] = [
     ("in-review", {"evidence_ok": True}, "land"),
     ("in-review", {"review_blocked": True}, "dispatch"),
     ("in-review", {}, "review"),
+    ("in-review", {"checks_stale": True}, "gate"),
+    ("in-review", {"checks_stale": True, "review_blocked": True}, "gate"),
     ("in-progress", {"worktree_exists": False}, "release"),
     ("in-progress", {"worktree_exists": True, "ahead": 2}, "gate"),
     ("in-progress", {"worktree_exists": True, "ahead": 2, "review_blocked": True}, "dispatch"),
@@ -359,6 +361,7 @@ def _facts(state: str, overrides: dict[str, Any]) -> dict[str, Any]:
         "merged": False,
         "evidence_ok": False,
         "review_blocked": False,
+        "checks_stale": False,
         "worktree_exists": False,
         "dirty": False,
         "ahead": 0,
@@ -432,6 +435,9 @@ class TestResume(FlowRepoTestCase):
         self._ticket(112, "src/b.py", "b = 2\n")
         blocked_wt = self._ready(113, "src/c.py", "c = 3\n")
         self._write_review(113, "BLOCKED", self._head(blocked_wt))
+        # 114 has checks at its branch head but no worktree: its review is what is missing.
+        checked_wt = self._ready(114, "src/d.py", "d = 4\n")
+        self._git(self.repo, "worktree", "remove", str(checked_wt))
 
         out = self._json(self._cli(["resume", "--parent", "42"]))
         rows = {row["number"]: row for row in out["tickets"]}
@@ -464,6 +470,26 @@ class TestResume(FlowRepoTestCase):
         bong_worktree.create_ticket_worktree("42", "120", self.repo)
         row = {r["number"]: r for r in self._json(self._cli(["resume", "--parent", "42"]))["tickets"]}[120]
         self.assertEqual((row["worktree"]["merged"], row["action"]), (False, "dispatch"))
+
+    def _row(self, number: int) -> dict[str, Any]:
+        return {r["number"]: r for r in self._json(self._cli(["resume", "--parent", "42"]))["tickets"]}[number]
+
+    def test_blocked_review_then_fix_then_pass_reaches_land_without_a_loop(self) -> None:
+        self.tracker.add(make_issue(116, ["ticket", "in-review"], issue_body(touches="src/**")))
+        wt = self._ticket(116, "src/a.py")
+        self.assertEqual(self._cli(["gate-ticket", "42", "116"]).exit_code, 0)
+        self._write_review(116, "BLOCKED", self._head(wt))
+        self.assertEqual(self._row(116)["action"], "dispatch")
+
+        self._commit(wt, "src/a.py", "a = 2\n", "fix the blocker")
+        head2 = self._head(wt)
+        self._write_review(116, "PASS", head2)
+        row = self._row(116)
+        self.assertEqual((row["worktree"]["ahead"], row["action"]), (2, "gate"))
+
+        self.assertEqual(self._cli(["gate-ticket", "42", "116"]).exit_code, 0)
+        self.assertEqual(self._checks_record(116)["head_sha"], head2)
+        self.assertEqual(self._row(116)["action"], "land")
 
     def test_unknown_blocker_counts_as_open(self) -> None:
         self.tracker.add(make_issue(108, ["ticket", "ready-for-agent"], issue_body(), blocked_by=(999,)))
@@ -561,6 +587,143 @@ class TestStartTicket(FlowRepoTestCase):
         self.assertIn("no Touches", self._json(result)["reason"])
         self.assertFalse((self.repo / ".bong" / "worktrees" / "ticket-204").exists())
 
+    def test_result_carries_the_issue_body_and_a_rerun_returns_the_same(self) -> None:
+        body = issue_body(touches="src/auth/**", verification="python3 -m pytest tests/auth -q")
+        self.tracker.add(make_issue(214, ["ticket", "ready-for-agent"], body))
+        first = self._json(self._cli(["start-ticket", "42", "214"]))
+        self.assertEqual(first["body"], body)
+        second = self._json(self._cli(["start-ticket", "42", "214"]))
+        self.assertEqual(second["body"], body)
+
+    def test_plain_directory_at_the_ticket_path_is_refused_and_not_set_in_progress(self) -> None:
+        self.tracker.add(make_issue(810, ["ticket", "ready-for-agent"], issue_body()))
+        plain = self.repo / ".bong" / "worktrees" / "ticket-810"
+        plain.mkdir(parents=True)
+        result = self._cli(["start-ticket", "42", "810"])
+        self.assertEqual(result.exit_code, 1)
+        out = self._json(result)
+        self.assertEqual((out["status"], out["ticket"], out["parent"]), ("ticket_worktree_invalid", 810, 42))
+        self.assertIn(str(plain), out["error"])
+        self.assertEqual(self.tracker.state_calls, [])
+        self.assertIn({"name": "ready-for-agent"}, self.tracker.issues[810]["labels"])
+        self.assertTrue(plain.is_dir())
+
+    def test_worktree_on_another_branch_at_the_ticket_path_is_refused(self) -> None:
+        self.tracker.add(make_issue(811, ["ticket", "ready-for-agent"], issue_body()))
+        path = self.repo / ".bong" / "worktrees" / "ticket-811"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self._git(self.repo, "worktree", "add", "-b", "side-811", str(path), "bong/spec-42")
+        out = self._json(self._cli(["start-ticket", "42", "811"]))
+        self.assertEqual(out["status"], "ticket_worktree_invalid")
+        self.assertIn("side-811", out["error"])
+        self.assertEqual(self.tracker.state_calls, [])
+
+
+class TestBriefRecord(FlowRepoTestCase):
+    """start-ticket records the issue's Touches and Verification; gate and land compare the live issue with them."""
+
+    def _start(self, ticket: int, touches: str = "src/**", verification: str = PASS_CMD) -> dict[str, Any]:
+        self.tracker.add(
+            make_issue(ticket, ["ticket", "ready-for-agent"], issue_body(touches=touches, verification=verification))
+        )
+        out = self._json(self._cli(["start-ticket", "42", str(ticket)]))
+        self.assertEqual(out["status"], "ok", out)
+        return out
+
+    def _edit_issue(self, ticket: int, touches: str, verification: str) -> None:
+        self.tracker.issues[ticket]["body"] = issue_body(touches=touches, verification=verification)
+
+    def test_start_records_the_touches_and_verification_in_briefs(self) -> None:
+        self._start(601)
+        self.assertEqual(self._state_file()["briefs"], {"601": {"touches": ["src/**"], "verification": PASS_CMD}})
+
+    def test_widened_touches_fail_the_gate_as_ticket_changed_and_record_no_failure(self) -> None:
+        self._start(602)
+        self._ticket(602, "src/a.py")
+        self._edit_issue(602, "src/**, docs/**", PASS_CMD)
+        result = self._cli(["gate-ticket", "42", "602"])
+        self.assertEqual(result.exit_code, 1)
+        out = self._json(result)
+        self.assertEqual((out["status"], out["ticket"], out["stage"]), ("fail", 602, "ticket-changed"))
+        self.assertEqual(out["recorded"], {"touches": ["src/**"], "verification": PASS_CMD})
+        self.assertEqual(out["current"], {"touches": ["src/**", "docs/**"], "verification": PASS_CMD})
+        self.assertIn("start-ticket 42 602 --refresh", out["reason"])
+        self.assertNotIn("failure", out)
+        self.assertNotIn("602", self._state_file().get("tickets", {}))
+        self.assertEqual(self.tracker.state_calls, [(602, "in-progress")])
+
+    def test_changed_verification_fails_the_gate_the_same_way(self) -> None:
+        self._start(603)
+        self._ticket(603, "src/a.py")
+        self._edit_issue(603, "src/**", FAIL_CMD)
+        out = self._json(self._cli(["gate-ticket", "42", "603"]))
+        self.assertEqual((out["status"], out["stage"]), ("fail", "ticket-changed"))
+        self.assertEqual(out["recorded"], {"touches": ["src/**"], "verification": PASS_CMD})
+        self.assertEqual(out["current"], {"touches": ["src/**"], "verification": FAIL_CMD})
+        self.assertNotIn("603", self._state_file().get("tickets", {}))
+
+    def test_refresh_accepts_the_change_and_the_gate_passes(self) -> None:
+        self._start(604)
+        self._ticket(604, "src/a.py")
+        self._edit_issue(604, "src/**, docs/**", PASS_CMD)
+        self.assertEqual(self._json(self._cli(["gate-ticket", "42", "604"]))["stage"], "ticket-changed")
+        refreshed = self._cli(["start-ticket", "42", "604", "--refresh"])
+        self.assertEqual(refreshed.exit_code, 0, refreshed.stderr)
+        self.assertEqual(self._state_file()["briefs"]["604"]["touches"], ["src/**", "docs/**"])
+        self.assertEqual(self._json(self._cli(["gate-ticket", "42", "604"]))["status"], "pass")
+
+    def test_land_refuses_a_ticket_whose_issue_changed_after_start(self) -> None:
+        self._start(605)
+        wt = self._ticket(605, "src/a.py")
+        self.assertEqual(self._cli(["gate-ticket", "42", "605"]).exit_code, 0)
+        self._write_review(605, "PASS", self._head(wt))
+        self._edit_issue(605, "src/**, docs/**", PASS_CMD)
+        out = self._json(self._cli(["land-ticket", "42", "605"]))
+        self.assertEqual(out["status"], "refused")
+        self.assertTrue(
+            any(
+                "Touches or Verification changed since start-ticket" in p
+                and "start-ticket 42 605 --refresh" in p
+                for p in out["problems"]
+            ),
+            out["problems"],
+        )
+        self.assertNotIn("src/a.py", self._spec_files())
+
+    def test_without_a_record_the_live_issue_is_read_as_before(self) -> None:
+        self._start(606)
+        self._ticket(606, "src/a.py")
+        (self.repo / ".bong" / "state.json").unlink(missing_ok=True)
+        self._edit_issue(606, "src/**, docs/**", PASS_CMD)
+        out = self._json(self._cli(["gate-ticket", "42", "606"]))
+        self.assertEqual(out["status"], "pass")
+
+    def test_a_rerun_keeps_the_record_until_refresh(self) -> None:
+        self._start(607)
+        self._edit_issue(607, "src/**, docs/**", PASS_CMD)
+        rerun = self._json(self._cli(["start-ticket", "42", "607"]))
+        self.assertEqual(rerun["touches"], ["src/**", "docs/**"])
+        self.assertEqual(self._state_file()["briefs"]["607"]["touches"], ["src/**"])
+        self._cli(["start-ticket", "42", "607", "--refresh"])
+        self.assertEqual(self._state_file()["briefs"]["607"]["touches"], ["src/**", "docs/**"])
+
+    def test_close_wave_removes_the_record_of_each_ticket_it_closes(self) -> None:
+        self._start(608)
+        wt = self._ticket(608, "src/a.py")
+        self.assertEqual(self._cli(["gate-ticket", "42", "608"]).exit_code, 0)
+        self._write_review(608, "PASS", self._head(wt))
+        self.assertEqual(self._cli(["land-ticket", "42", "608"]).exit_code, 0)
+        self.assertIn("608", self._state_file()["briefs"])
+        config = json.loads(config_text(PASS_CMD))
+        bong_herdr.record_failure(config, "608", "earlier failure", repo_root=self.repo)
+        bong_herdr.reset_failures("608", repo_root=self.repo)
+        self.assertNotIn("608", self._state_file()["tickets"])
+        self.assertIn("608", self._state_file()["briefs"])
+        result = self._cli(["close-wave", "42", "608"])
+        self.assertEqual(result.exit_code, 0, result.stdout)
+        self.assertEqual(self._json(result)["closed"], [608])
+        self.assertNotIn("608", self._state_file()["briefs"])
+
 
 class TestGateTicket(FlowRepoTestCase):
     def _gate_issue(self, number: int, verification: str = PASS_CMD, touches: str = "src/**") -> None:
@@ -649,7 +812,32 @@ class TestGateTicket(FlowRepoTestCase):
         self.assertEqual((out["status"], out["stage"]), ("fail", "uncommitted"))
         self.assertIn("a check changed files in the worktree", out["reason"])
         self.assertEqual(self.tracker.state_calls, [])
-        self.assertEqual((self._checks_record(307)["gate"], self._checks_record(307)["dirty"]), (True, False))
+        self.assertEqual((self._checks_record(307)["gate"], self._checks_record(307)["dirty"]), (True, True))
+
+    def test_check_that_rewrites_files_leaves_the_evidence_not_landable(self) -> None:
+        self._gate_issue(373, verification=WRITE_FILE_CMD)
+        wt = self._ticket(373, "src/a.py")
+        self.assertEqual(self._cli(["gate-ticket", "42", "373"]).exit_code, 1)
+        self.assertEqual(self._checks_record(373)["status"], "pass")
+        self.assertIn(
+            "checks file .bong/handoffs/ticket-373-checks.json ran on uncommitted changes; "
+            "commit, then rerun gate-ticket",
+            bong_common.evidence_problems(self.repo, 373, self._head(wt)),
+        )
+
+    def test_touches_of_only_backticks_matches_no_path(self) -> None:
+        self.tracker.add(make_issue(371, ["ticket", "in-progress"], issue_body(touches="``")))
+        self._ticket(371, "src/a.py")
+        out = self._json(self._cli(["gate-ticket", "42", "371"]))
+        self.assertEqual((out["status"], out["stage"]), ("fail", "touches"))
+        self.assertEqual(out["violations"], ["src/a.py"])
+
+    def test_touches_of_a_slash_matches_no_path(self) -> None:
+        self.tracker.add(make_issue(372, ["ticket", "in-progress"], issue_body(touches="/")))
+        self._ticket(372, "src/a.py")
+        out = self._json(self._cli(["gate-ticket", "42", "372"]))
+        self.assertEqual((out["status"], out["stage"]), ("fail", "touches"))
+        self.assertEqual(out["violations"], ["src/a.py"])
 
     def test_detached_ticket_worktree_fails_the_gate_at_the_worktree_stage(self) -> None:
         self._gate_issue(308)
@@ -1217,6 +1405,13 @@ class TestApplyingRules(unittest.TestCase):
         self.assertEqual(bong_flow.applying_rules(rules, ["yarn.lock"]), [])
         self.assertEqual([r["id"] for r in bong_flow.applying_rules(rules, ["package-lock.json"])], ["R6"])
 
+    def test_empty_touches_entry_applies_only_rules_without_applies(self) -> None:
+        rules = bong_flow.parse_rules(
+            rules_doc("- R1 [must] Everywhere", "- R2 [must] Src only | applies: src/**")
+        )["rules"]
+        self.assertEqual([r["id"] for r in bong_flow.applying_rules(rules, ["/"])], ["R1"])
+        self.assertEqual([r["id"] for r in bong_flow.applying_rules(rules, ["./"])], ["R1"])
+
 
 class TestRulesCommand(FlowRepoTestCase):
     def test_lists_all_rules_then_only_those_that_apply(self) -> None:
@@ -1254,6 +1449,16 @@ class TestRulesCommand(FlowRepoTestCase):
     def test_no_rules_file_lists_nothing_and_lints_clean(self) -> None:
         self.assertEqual(self._json(self._cli(["rules"])), {"count": 0, "rules": []})
         self.assertEqual(self._cli(["rules", "--lint"]).exit_code, 0)
+
+
+class TestRulesFromATicketWorktree(FlowRepoTestCase):
+    def test_rules_run_inside_a_ticket_worktree_read_the_main_checkouts_file(self) -> None:
+        self._write_rules(rules_doc("- R1 [must] Main checkout rule"))
+        wt = self._ticket(621, "docs/rules.md", rules_doc("- R9 [must] Ticket branch rule"))
+        os.chdir(wt)
+        self.addCleanup(os.chdir, self.repo)
+        out = self._json(self._cli(["rules"]))
+        self.assertEqual([rule["id"] for rule in out["rules"]], ["R1"])
 
 
 class TestPreflightRules(FlowRepoTestCase):

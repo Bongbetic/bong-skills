@@ -39,7 +39,9 @@ from bong_common import (
     review_evidence_path,
     review_head_matches,
     run_cmd,
+    save_json_atomic,
     ticket_head_sha,
+    update_state,
     validate_config,
     validate_id,
 )
@@ -258,9 +260,58 @@ def _ticket_applying_must(
     return _applying_must(parsed, bong_tracker._extract_touches_from_issue(issue))
 
 
+def _ticket_issue_brief(config: dict[str, Any], repo_root: Path, ticket: int) -> tuple[list[str], str]:
+    """Touches and Verification command of a ticket's issue, read from the tracker every time."""
+    issue = bong_tracker.ticket_view(config, repo_root, str(ticket))
+    return bong_tracker._extract_touches_from_issue(issue), parse_verification(_issue_body(issue))
+
+
 def _ticket_issue_touches(config: dict[str, Any], repo_root: Path, ticket: int) -> list[str]:
     """Touches of a ticket's issue, read from the tracker every time."""
-    return bong_tracker._extract_touches_from_issue(bong_tracker.ticket_view(config, repo_root, str(ticket)))
+    return _ticket_issue_brief(config, repo_root, ticket)[0]
+
+
+def _brief_record(state_path: str, repo_root: Path, ticket: int) -> dict[str, Any] | None:
+    """The Touches and Verification start-ticket recorded for a ticket; None when there is no record."""
+    briefs = load_state(state_path, repo_root).get("briefs")
+    entry = briefs.get(str(ticket)) if isinstance(briefs, dict) else None
+    return entry if isinstance(entry, dict) else None
+
+
+def _brief_changed(record: dict[str, Any], touches: list[str], verification: str) -> bool:
+    return record.get("touches") != touches or record.get("verification") != verification
+
+
+def _brief_change_reason(parent: int, ticket: int) -> str:
+    return (
+        "the issue's Touches or Verification changed since start-ticket; "
+        f"rerun start-ticket {parent} {ticket} --refresh to accept the change"
+    )
+
+
+def _record_brief(
+    state_path: str, repo_root: Path, ticket: int, touches: list[str], verification: str, refresh: bool
+) -> None:
+    """Store the Touches and Verification start-ticket saw; an existing record stays unless refresh is set."""
+    key = str(ticket)
+
+    def store(state: dict[str, Any]) -> None:
+        briefs = state.get("briefs")
+        if not isinstance(briefs, dict):
+            briefs = state["briefs"] = {}
+        if refresh or not isinstance(briefs.get(key), dict):
+            briefs[key] = {"touches": touches, "verification": verification}
+
+    update_state(store, state_path=state_path, repo_root=repo_root)
+
+
+def _forget_brief(state_path: str, repo_root: Path, ticket: int) -> None:
+    def drop(state: dict[str, Any]) -> None:
+        briefs = state.get("briefs")
+        if isinstance(briefs, dict):
+            briefs.pop(str(ticket), None)
+
+    update_state(drop, state_path=state_path, repo_root=repo_root)
 
 
 def _first_rules_error(parsed: dict[str, Any]) -> str:
@@ -518,6 +569,8 @@ def next_action(facts: dict[str, Any]) -> str:
     if state == "in-review":
         if facts["evidence_ok"]:
             return "land"
+        if facts.get("checks_stale", False):
+            return "gate"
         return "dispatch" if facts["review_blocked"] else "review"
     if state == "in-progress":
         if not facts["worktree_exists"]:
@@ -549,6 +602,7 @@ def _ticket_facts(
         "worktree": worktree,
         "evidence_ok": False,
         "review_blocked": False,
+        "checks_stale": False,
         "worktree_exists": worktree["exists"],
         "dirty": worktree["dirty"],
         "ahead": worktree["ahead"],
@@ -562,6 +616,7 @@ def _ticket_facts(
             facts["evidence_ok"] = head is not None and not _ticket_evidence_problems(
                 repo_root, number, head, parsed, applied
             )
+            facts["checks_stale"] = head is None or _evidence_head(repo_root, number) != head
     if state == "ready-for-agent":
         facts["blockers_closed"] = _blockers_closed(issue, by_num, config, repo_root)
     return facts
@@ -613,9 +668,18 @@ def _start_refusal(state: str, touches: list[str]) -> str:
 
 
 def start_ticket(
-    config: dict[str, Any], repo_root: Path, parent: int, ticket: int, config_path: str
+    config: dict[str, Any],
+    repo_root: Path,
+    parent: int,
+    ticket: int,
+    config_path: str,
+    state_path: str = DEFAULT_STATE_PATH,
+    refresh: bool = False,
 ) -> dict[str, Any]:
-    """Create the ticket worktree, set in-progress and return what the worker needs."""
+    """Create the ticket worktree, record its Touches and Verification, set in-progress and return the brief.
+
+    The record is what gate-ticket and land-ticket compare the live issue with. refresh replaces it.
+    """
     issue = bong_tracker.ticket_view(config, repo_root, str(ticket))
     touches = bong_tracker._extract_touches_from_issue(issue)
     refusal = _start_refusal(_workflow_state(bong_tracker._extract_labels(issue)), touches)
@@ -627,7 +691,10 @@ def start_ticket(
     applied = _applying_must(parsed, touches)
 
     bong_worktree.prepare_spec(str(parent), None, config_path, repo_root)
-    wt = bong_worktree.create_ticket_worktree(str(parent), str(ticket), repo_root)
+    try:
+        wt = bong_worktree.create_ticket_worktree(str(parent), str(ticket), repo_root)
+    except bong_worktree.WorktreeError as err:
+        return {"status": err.status, "ticket": ticket, "parent": parent, "error": str(err)}
     base = {
         "ticket": ticket,
         "parent": parent,
@@ -635,18 +702,21 @@ def start_ticket(
         "worktree_path": wt["worktree_path"],
         "branch": wt["branch"],
     }
+    body = _issue_body(issue)
+    verification = parse_verification(body)
+    _record_brief(state_path, repo_root, ticket, touches, verification, refresh)
     try:
         bong_tracker.ticket_state(config, repo_root, str(ticket), "in-progress")
     except (RuntimeError, ValueError, OSError) as exc:
         return {"status": "fail", "stage": "label", "error": _one_line(exc), **base}
 
-    body = _issue_body(issue)
     return {
         "status": "ok",
         **base,
         "touches": touches,
-        "verification": parse_verification(body),
+        "verification": verification,
         "acceptance_criteria": parse_acceptance_criteria(body),
+        "body": body,
         "rules": [{"id": rule["id"], "text": rule["text"]} for rule in applied],
     }
 
@@ -688,6 +758,18 @@ def _dirty(wt: Path) -> bool:
     return bool(run_cmd(["git", "status", "--porcelain"], cwd=wt).stdout.strip())
 
 
+def _mark_checks_dirty(repo_root: Path, ticket: int) -> None:
+    """Set dirty: true in the ticket's checks evidence, so a pass that changed the worktree is never landable."""
+    path = checks_evidence_path(repo_root, ticket)
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    if isinstance(record, dict):
+        record["dirty"] = True
+        save_json_atomic(path, record)
+
+
 def _worktree_position(wt: Path) -> tuple[str, str]:
     """HEAD commit of a worktree and the branch it is on ('' when HEAD is detached)."""
     head = run_cmd(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
@@ -718,6 +800,16 @@ def gate_ticket(
     wt = bong_worktree._ticket_worktree(repo_root, ticket)
     ctx = {"config": config, "repo_root": repo_root, "state_path": state_path, "ticket": ticket}
 
+    record = _brief_record(state_path, repo_root, ticket)
+    if record is not None and _brief_changed(record, touches, verification):
+        return {
+            "status": "fail",
+            "ticket": ticket,
+            "stage": "ticket-changed",
+            "reason": _brief_change_reason(parent, ticket),
+            "recorded": {"touches": record.get("touches"), "verification": record.get("verification")},
+            "current": {"touches": touches, "verification": verification},
+        }
     if not wt.is_dir():
         reason = f"ticket worktree {wt} does not exist; run start-ticket first"
         return _gate_fail(**ctx, stage="worktree", reason=reason)
@@ -780,6 +872,7 @@ def gate_ticket(
         )
 
     if _dirty(wt):
+        _mark_checks_dirty(repo_root, ticket)
         reason = f"a check changed files in the worktree {wt}; commit or discard them, then rerun gate-ticket"
         return _gate_fail(**ctx, stage="uncommitted", reason=reason)
 
@@ -795,19 +888,28 @@ def gate_ticket(
 
 
 def land_ticket(
-    config: dict[str, Any], repo_root: Path, parent: int, ticket: int, config_path: str
+    config: dict[str, Any],
+    repo_root: Path,
+    parent: int,
+    ticket: int,
+    config_path: str,
+    state_path: str = DEFAULT_STATE_PATH,
 ) -> dict[str, Any]:
     """Merge the ticket into the spec worktree when its Touches, evidence and rules are valid at head.
 
     The merge takes the head the evidence was checked against, so a commit made after that is refused.
+    A live issue whose Touches or Verification differ from the start-ticket record is refused too.
     Never closes.
     """
     parsed = load_rules(repo_root)
     try:
-        touches = _ticket_issue_touches(config, repo_root, ticket)
+        touches, verification = _ticket_issue_brief(config, repo_root, ticket)
     except (RuntimeError, ValueError, OSError) as exc:
         reason = f"cannot read ticket #{ticket} for its Touches: {_one_line(exc)}"
         return {"status": "refused", "ticket": ticket, "problems": [reason]}
+    record = _brief_record(state_path, repo_root, ticket)
+    if record is not None and _brief_changed(record, touches, verification):
+        return {"status": "refused", "ticket": ticket, "problems": [_brief_change_reason(parent, ticket)]}
     if not touches:
         return {"status": "refused", "ticket": ticket, "problems": ["the issue has no Touches"]}
     try:
@@ -859,13 +961,14 @@ def _spec_dirty(spec_wt: Path, after_checks: bool) -> dict[str, Any]:
 
 
 def _cleanup_closed(repo_root: Path, parent: int, ticket: int, state_path: str) -> str:
-    """Remove the closed ticket's worktree and reset its failures. Returns '' or the error text."""
+    """Remove the closed ticket's worktree, reset its failures and drop its brief record. Returns '' or the error."""
     error = ""
     try:
         bong_worktree.cleanup_ticket(str(ticket), repo_root, parent_id=str(parent))
     except RuntimeError as exc:
         error = f"closed, but cleanup failed: {_one_line(exc)}"
     bong_herdr.reset_failures(str(ticket), state_path=state_path, repo_root=repo_root)
+    _forget_brief(state_path, repo_root, ticket)
     return error
 
 
@@ -979,6 +1082,12 @@ def build_parser() -> argparse.ArgumentParser:
         p_ticket = sub.add_parser(name, help=help_text)
         p_ticket.add_argument("parent", help="Parent spec issue number")
         p_ticket.add_argument("ticket", help="Child ticket issue number")
+        if name == "start-ticket":
+            p_ticket.add_argument(
+                "--refresh",
+                action="store_true",
+                help="Replace the recorded Touches and Verification with the issue's current values",
+            )
 
     p_close = sub.add_parser("close-wave", help="Run the spec checks, then close the merged tickets")
     p_close.add_argument("parent", help="Parent spec issue number")
@@ -1017,10 +1126,10 @@ def _run(args: argparse.Namespace, repo_root: Path) -> dict[str, Any]:
         return close_wave(config, repo_root, parent, tickets, args.config, args.state, extra_cmds=args.cmd)
     ticket = _num(args.ticket)
     if args.command == "start-ticket":
-        return start_ticket(config, repo_root, parent, ticket, args.config)
+        return start_ticket(config, repo_root, parent, ticket, args.config, state_path=args.state, refresh=args.refresh)
     if args.command == "gate-ticket":
         return gate_ticket(config, repo_root, parent, ticket, args.config, args.state)
-    return land_ticket(config, repo_root, parent, ticket, args.config)
+    return land_ticket(config, repo_root, parent, ticket, args.config, state_path=args.state)
 
 
 def _exit_code(out: dict[str, Any]) -> int:

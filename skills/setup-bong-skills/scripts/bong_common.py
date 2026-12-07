@@ -47,9 +47,40 @@ EXCLUSIVE_PREFIXES = (
 )
 
 
+def _git_common_dir(cwd: Path) -> Path | None:
+    """Absolute common git directory seen from cwd; None when git cannot say.
+
+    --path-format needs git 2.31. An older git rejects the flag or echoes it, so the flagged answer counts
+    only as one absolute line; otherwise the plain form is read and a relative answer is resolved against cwd.
+    """
+    for flags in (["--path-format=absolute"], []):
+        try:
+            proc = subprocess.run(
+                ["git", "rev-parse", *flags, "--git-common-dir"], cwd=cwd, capture_output=True, text=True, check=False
+            )
+        except OSError:
+            return None
+        lines = proc.stdout.splitlines() if proc.returncode == 0 else []
+        if len(lines) != 1 or not lines[0].strip():
+            continue
+        text = lines[0].strip()
+        if flags and not Path(text).is_absolute():
+            continue
+        return (cwd / text).resolve()
+    return None
+
+
 def find_repo_root(start: Path | None = None) -> Path:
-    """Return the nearest ancestor containing .git, or current working directory."""
+    """Return the main checkout's root for the repository containing start (default: cwd).
+
+    A linked worktree (for example .bong/worktrees/ticket-7) resolves to the main checkout, whose .git
+    directory is the common git directory. Without git, or for a bare repository, the nearest ancestor
+    containing .git is used, or the directory itself.
+    """
     cur = (start or Path.cwd()).resolve()
+    common = _git_common_dir(cur)
+    if common is not None and common.name == ".git":
+        return common.parent
     for candidate in (cur, *cur.parents):
         if (candidate / ".git").exists():
             return candidate
@@ -271,11 +302,15 @@ def _segments_overlap(segs_a: tuple[str, ...], segs_b: tuple[str, ...]) -> bool:
     return _dp(0, 0)
 
 
+def _is_empty_entry(pattern: str) -> bool:
+    """True for a pattern that normalises to no path segment ('/', './', blank, '.'). Only '**' matches all."""
+    return not _split_segments(pattern)
+
+
 def _expand_dir_variants(pattern: str) -> list[tuple[str, ...]]:
-    norm = normalize_pattern(pattern)
-    if not norm:
-        return [("**",)]
-    segs = _split_segments(norm)
+    segs = _split_segments(pattern)
+    if not segs:
+        return []
     variants = [segs]
     # A bare directory name without extension or wildcards may represent dir/**.
     if segs and segs[-1] != "**" and "*" not in segs[-1] and "?" not in segs[-1] and "." not in segs[-1]:
@@ -318,9 +353,15 @@ def exclusive_group(pattern: str) -> str | None:
 
 
 def paths_conflict(touches_a: list[str] | tuple[str, ...], touches_b: list[str] | tuple[str, ...]) -> bool:
-    """Return True if two ticket Touches lists can conflict during parallel execution."""
-    list_a = [normalize_pattern(p) for p in touches_a if normalize_pattern(p)]
-    list_b = [normalize_pattern(p) for p in touches_b if normalize_pattern(p)]
+    """Return True if two ticket Touches lists can conflict during parallel execution.
+
+    A Touches entry that matches no path cannot be checked for overlap, so a ticket that has one conflicts
+    with every other ticket: two tickets must never run in parallel on files they might share.
+    """
+    if any(_is_empty_entry(p) for p in (*touches_a, *touches_b)):
+        return True
+    list_a = [normalize_pattern(p) for p in touches_a]
+    list_b = [normalize_pattern(p) for p in touches_b]
 
     if not list_a or not list_b:
         return True

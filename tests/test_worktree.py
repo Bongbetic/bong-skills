@@ -345,6 +345,77 @@ class TestVerifyTouches(_RepoTestCase):
         self.assertEqual(ctx.exception.fields["protected_violations"], [".bong/config.json", "AGENTS.md"])
         self.assertEqual(ctx.exception.fields["violations"], [])
 
+    def test_claude_md_needs_its_exact_path_in_touches(self) -> None:
+        wt = self._ticket_wt("803")
+        (wt / "CLAUDE.md").write_text("# claude\n", encoding="utf-8")
+        with self.assertRaises(RuntimeError) as ctx:
+            bong_worktree.verify_touches("42", "803", ["*.md"], self.repo)
+        self.assertEqual(ctx.exception.fields["protected_violations"], ["CLAUDE.md"])
+        self.assertEqual(ctx.exception.fields["violations"], [])
+        ok = bong_worktree.verify_touches("42", "803", ["CLAUDE.md"], self.repo)
+        self.assertEqual(ok["protected_violations"], [])
+
+    def test_bong_scripts_need_their_exact_path_in_touches(self) -> None:
+        wt = self._ticket_wt("804")
+        (wt / ".bong" / "scripts").mkdir(parents=True)
+        (wt / ".bong" / "scripts" / "bong_flow.py").write_text("# edited\n", encoding="utf-8")
+        with self.assertRaises(RuntimeError) as ctx:
+            bong_worktree.verify_touches("42", "804", ["**"], self.repo)
+        self.assertEqual(ctx.exception.fields["protected_violations"], [".bong/scripts/bong_flow.py"])
+        self.assertEqual(ctx.exception.fields["violations"], [])
+        ok = bong_worktree.verify_touches("42", "804", [".bong/scripts/bong_flow.py"], self.repo)
+        self.assertEqual(ok["protected_violations"], [])
+
+    def test_bong_refs_need_their_exact_path_in_touches(self) -> None:
+        wt = self._ticket_wt("805")
+        (wt / ".bong" / "refs").mkdir(parents=True)
+        (wt / ".bong" / "refs" / "gate.md").write_text("# gate\n", encoding="utf-8")
+        with self.assertRaises(RuntimeError) as ctx:
+            bong_worktree.verify_touches("42", "805", ["**"], self.repo)
+        self.assertEqual(ctx.exception.fields["protected_violations"], [".bong/refs/gate.md"])
+        ok = bong_worktree.verify_touches("42", "805", [".bong/refs/gate.md"], self.repo)
+        self.assertEqual(ok["protected_violations"], [])
+
+
+class TestTicketWorktreePath(_RepoTestCase):
+    """An existing path is the ticket worktree only when it is a worktree of this repo on bong/ticket-<id>."""
+
+    def test_plain_directory_at_the_ticket_path_is_refused_and_kept(self) -> None:
+        wt = self.repo / ".bong" / "worktrees" / "ticket-901"
+        wt.mkdir(parents=True)
+        (wt / "notes.txt").write_text("mine\n", encoding="utf-8")
+        with self.assertRaises(bong_worktree.WorktreeError) as ctx:
+            bong_worktree.create_ticket_worktree("42", "901", self.repo)
+        self.assertEqual(ctx.exception.status, "ticket_worktree_invalid")
+        self.assertIn(str(wt), str(ctx.exception))
+        self.assertIn("remove it", str(ctx.exception))
+        self.assertTrue((wt / "notes.txt").is_file())
+
+    def test_worktree_on_another_branch_is_refused(self) -> None:
+        wt = self.repo / ".bong" / "worktrees" / "ticket-902"
+        wt.parent.mkdir(parents=True)
+        self._git(self.repo, "worktree", "add", "-b", "side-902", str(wt), "bong/spec-42")
+        with self.assertRaises(bong_worktree.WorktreeError) as ctx:
+            bong_worktree.create_ticket_worktree("42", "902", self.repo)
+        self.assertEqual(ctx.exception.status, "ticket_worktree_invalid")
+        self.assertIn("side-902", str(ctx.exception))
+        self.assertIn("remove it", str(ctx.exception))
+
+    def test_directory_recreated_after_its_worktree_was_removed_is_refused(self) -> None:
+        wt = self._ticket_wt("903")
+        shutil.rmtree(wt)
+        wt.mkdir()
+        with self.assertRaises(bong_worktree.WorktreeError) as ctx:
+            bong_worktree.create_ticket_worktree("42", "903", self.repo)
+        self.assertEqual(ctx.exception.status, "ticket_worktree_invalid")
+        self.assertIn("leftover", str(ctx.exception))
+
+    def test_valid_ticket_worktree_is_reused_as_existing(self) -> None:
+        first = bong_worktree.create_ticket_worktree("42", "904", self.repo)
+        second = bong_worktree.create_ticket_worktree("42", "904", self.repo)
+        self.assertEqual((first["status"], second["status"]), ("created", "existing"))
+        self.assertEqual(second["worktree_path"], first["worktree_path"])
+
 
 class TestIds(_RepoTestCase):
     def test_cli_rejects_traversal_ticket_id_and_creates_nothing(self) -> None:
