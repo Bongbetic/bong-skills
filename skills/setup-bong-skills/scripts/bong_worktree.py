@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -23,12 +24,16 @@ from bong_common import (
     normalize_pattern,
     pattern_matches_file,
     run_cmd,
+    save_json_atomic,
     validate_config,
     validate_id,
 )
 
 # Files only the user changes. A ticket may change one only when Touches names its exact path.
 PROTECTED_FILES = ("docs/rules.md", "docs/principles.md", "AGENTS.md", ".bong/config.json")
+# A check that runs longer than this is a failed check (exit 124) unless runtime.check_timeout_s says otherwise.
+DEFAULT_CHECK_TIMEOUT_S = 1800
+CHECK_TAIL_LINES = 20
 
 
 class WorktreeError(RuntimeError):
@@ -401,6 +406,148 @@ def list_worktree_status(repo_root: Path) -> dict[str, Any]:
     return {"worktrees": bong_worktrees, "all_worktree_count": len(entries)}
 
 
+def _check_entries(config: dict[str, Any]) -> list[tuple[str, str]]:
+    """Each checks.* entry in config order as (name, command); an empty or 'none' value gives an empty command."""
+    checks = config.get("checks")
+    if checks is None:
+        return []
+    if not isinstance(checks, dict):
+        raise ValueError("checks must be an object mapping check names to command strings")
+    entries: list[tuple[str, str]] = []
+    for name, value in checks.items():
+        if value is None:
+            entries.append((name, ""))
+        elif isinstance(value, str):
+            cmd = value.strip()
+            entries.append((name, "" if cmd.lower() == "none" else cmd))
+        else:
+            raise ValueError(f"checks.{name} must be a command string or 'none' (got {value!r})")
+    return entries
+
+
+def _check_timeout_s(config: dict[str, Any]) -> int:
+    """runtime.check_timeout_s when it is a positive int (not a bool), else DEFAULT_CHECK_TIMEOUT_S."""
+    runtime = config.get("runtime")
+    value = runtime.get("check_timeout_s") if isinstance(runtime, dict) else None
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 1:
+        return value
+    return DEFAULT_CHECK_TIMEOUT_S
+
+
+def _select_checks(entries: list[tuple[str, str]], only: list[str] | None) -> list[tuple[str, str]]:
+    """Configured checks that have a command, limited to the --only names when given."""
+    if only:
+        valid = [name for name, _ in entries]
+        unknown = [name for name in only if name not in valid]
+        if unknown:
+            raise ValueError(
+                f"unknown check name(s) for --only: {', '.join(unknown)}; "
+                f"valid names: {', '.join(valid) or '(none configured)'}"
+            )
+    return [(name, cmd) for name, cmd in entries if cmd and (not only or name in only)]
+
+
+def _failed_check(name: str, cmd: str, exit_code: int, reason: str) -> dict[str, Any]:
+    return {"name": name, "cmd": cmd, "exit": exit_code, "tail": [reason]}
+
+
+def _run_one(name: str, cmd: str, cwd: Path, timeout: int) -> dict[str, Any]:
+    """Run one check without a shell. A command that cannot run is a failed check, not an exception."""
+    try:
+        args = shlex.split(cmd)
+    except ValueError as exc:
+        return _failed_check(name, cmd, 127, f"cannot split command: {exc}")
+    if not args:
+        return _failed_check(name, cmd, 127, "empty command")
+    try:
+        proc = subprocess.run(
+            args, cwd=cwd, capture_output=True, text=True, errors="replace", timeout=timeout
+        )
+    except FileNotFoundError:
+        return _failed_check(name, cmd, 127, f"command not found: {args[0]}")
+    except OSError as exc:
+        return _failed_check(name, cmd, 126, f"cannot run {args[0]}: {exc.strerror or exc}")
+    except subprocess.TimeoutExpired:
+        return _failed_check(name, cmd, 124, f"timed out after {timeout} seconds")
+    lines = proc.stdout.splitlines() + proc.stderr.splitlines()
+    tail = lines[-CHECK_TAIL_LINES:] if proc.returncode != 0 else []
+    return {"name": name, "cmd": cmd, "exit": proc.returncode, "tail": tail}
+
+
+def _extra_check_name(index: int) -> str:
+    return "ticket" if index == 0 else f"ticket-{index + 1}"
+
+
+def _existing_ticket_worktree(repo_root: Path, ticket_id: str) -> Path:
+    wt_path = _ticket_worktree(repo_root, ticket_id)
+    if not wt_path.is_dir():
+        raise WorktreeError(
+            f"Ticket worktree {wt_path} does not exist; create it with create-ticket first.",
+            status="ticket_worktree_missing",
+        )
+    return wt_path
+
+
+def _checks_record(label: str, head_sha: str, results: list[dict[str, Any]], dirty: bool) -> dict[str, Any]:
+    """The evidence object: pass only when something ran and every exit code is 0."""
+    passed = bool(results) and all(result["exit"] == 0 for result in results)
+    record: dict[str, Any] = {
+        "ticket": label,
+        "head_sha": head_sha,
+        "status": "pass" if passed else "fail",
+        "results": results,
+        "dirty": dirty,
+    }
+    if not results:
+        record["reason"] = "no verification ran"
+    return record
+
+
+def run_checks(
+    parent_id: str | int,
+    ticket_id: str | int | None,
+    repo_root: Path,
+    config_path: str = DEFAULT_CONFIG_PATH,
+    only: list[str] | None = None,
+    extra_cmds: list[str] | None = None,
+    spec: bool = False,
+    named_cmds: list[tuple[str, str]] | None = None,
+) -> dict[str, Any]:
+    """Run the configured checks, then named_cmds, then extra_cmds, in a ticket or spec worktree.
+
+    Ticket mode runs in .bong/worktrees/ticket-<ticket_id>. spec=True (ticket_id None) runs in
+    .bong/worktrees/spec-<parent_id>, created when missing. The evidence object is written under
+    <repo_root>/.bong/handoffs and returned with its path in "evidence_path".
+    """
+    pid = validate_id(parent_id)
+    if spec and ticket_id is not None:
+        raise ValueError("Give a ticket id or --spec, not both.")
+    if not spec and ticket_id is None:
+        raise ValueError("Give a ticket id, or --spec to run the spec worktree.")
+    tid = None if spec else validate_id(ticket_id)
+
+    config = load_config(config_path, repo_root=repo_root)
+    configured = _select_checks(_check_entries(config), only)
+    extras = [(_extra_check_name(i), cmd) for i, cmd in enumerate(extra_cmds or [])]
+    selected = configured + list(named_cmds or []) + extras
+
+    if spec:
+        cwd = _ensure_spec_worktree(repo_root, pid, config_path)
+        label, stem = f"spec-{pid}", f"spec-{pid}"
+    else:
+        cwd = _existing_ticket_worktree(repo_root, tid)
+        label, stem = tid, f"ticket-{tid}"
+
+    head_sha = run_cmd(["git", "rev-parse", "HEAD"], cwd=cwd).stdout.strip()
+    dirty = bool(run_cmd(["git", "status", "--porcelain"], cwd=cwd).stdout.strip())
+    timeout = _check_timeout_s(config)
+    results = [_run_one(name, cmd, cwd, timeout) for name, cmd in selected]
+    record = _checks_record(label, head_sha, results, dirty)
+    evidence_path = repo_root / ".bong" / "handoffs" / f"{stem}-checks.json"
+    save_json_atomic(evidence_path, record)
+    return {**record, "evidence_path": str(evidence_path)}
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="bong-skills isolated git worktree manager")
     add_common_args(parser)
@@ -432,6 +579,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_clns = sub.add_parser("cleanup-spec", help="Remove temporary spec worktree")
     p_clns.add_argument("parent_id", help="Parent spec issue number")
     p_clns.add_argument("--force", action="store_true", help="Force removal")
+
+    p_chk = sub.add_parser("run-checks", help="Run configured checks and --cmd, write the checks evidence file")
+    p_chk.add_argument("parent_id", help="Parent spec issue number")
+    p_chk.add_argument("ticket_id", nargs="?", default=None, help="Child ticket issue number (omit with --spec)")
+    p_chk.add_argument("--spec", action="store_true", help="Run in the spec worktree instead of a ticket worktree")
+    p_chk.add_argument("--only", nargs="+", default=None, metavar="NAME", help="Run only these configured checks")
+    p_chk.add_argument(
+        "--cmd", action="append", default=None, metavar="COMMAND",
+        help="Extra command run after the checks (repeatable)",
+    )
 
     sub.add_parser("status", help="List active .bong/worktrees entries")
     return parser
@@ -472,6 +629,18 @@ def main(argv: list[str] | None = None) -> int:
             out = cleanup_ticket(args.ticket_id, repo_root, parent_id=args.parent, force=args.force)
         elif args.command == "cleanup-spec":
             out = cleanup_spec(args.parent_id, repo_root, force=args.force)
+        elif args.command == "run-checks":
+            out = run_checks(
+                args.parent_id,
+                args.ticket_id,
+                repo_root,
+                config_path=args.config,
+                only=args.only,
+                extra_cmds=args.cmd,
+                spec=args.spec,
+            )
+            emit(out, pretty=args.pretty)
+            return 0 if out["status"] == "pass" else 1
         elif args.command == "status":
             out = list_worktree_status(repo_root)
         else:
