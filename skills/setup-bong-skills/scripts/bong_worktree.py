@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -15,27 +16,44 @@ if str(SCRIPT_DIR) not in sys.path:
 
 from bong_common import (
     DEFAULT_CONFIG_PATH,
+    add_common_args,
+    emit,
     find_repo_root,
     load_config,
+    normalize_pattern,
     pattern_matches_file,
     run_cmd,
+    validate_config,
+    validate_id,
 )
+
+# Files only the user changes. A ticket may change one only when Touches names its exact path.
+PROTECTED_FILES = ("docs/rules.md", "docs/principles.md", "AGENTS.md", ".bong/config.json")
+
+
+class WorktreeError(RuntimeError):
+    """A refused operation: a message, a machine-readable status and extra fields for the JSON error."""
+
+    def __init__(self, message: str, status: str, **fields: Any) -> None:
+        super().__init__(message)
+        self.status = status
+        self.fields = fields
 
 
 def _spec_branch(parent_id: str | int) -> str:
-    return f"bong/spec-{str(parent_id).lstrip('#')}"
+    return f"bong/spec-{validate_id(parent_id)}"
 
 
 def _ticket_branch(ticket_id: str | int) -> str:
-    return f"bong/ticket-{str(ticket_id).lstrip('#')}"
+    return f"bong/ticket-{validate_id(ticket_id)}"
 
 
 def _ticket_worktree(repo_root: Path, ticket_id: str | int) -> Path:
-    return repo_root / ".bong" / "worktrees" / f"ticket-{str(ticket_id).lstrip('#')}"
+    return repo_root / ".bong" / "worktrees" / f"ticket-{validate_id(ticket_id)}"
 
 
 def _spec_worktree(repo_root: Path, parent_id: str | int) -> Path:
-    return repo_root / ".bong" / "worktrees" / f"spec-{str(parent_id).lstrip('#')}"
+    return repo_root / ".bong" / "worktrees" / f"spec-{validate_id(parent_id)}"
 
 
 def _branch_exists(repo_root: Path, branch: str) -> bool:
@@ -58,28 +76,30 @@ def _default_base_branch(repo_root: Path, config_path: str) -> str:
 
 def prepare_spec(parent_id: str, base_branch: str | None, config_path: str, repo_root: Path) -> dict[str, Any]:
     """Create integration branch bong/spec-<parent_id> if missing."""
-    branch = _spec_branch(parent_id)
+    pid = validate_id(parent_id)
+    branch = _spec_branch(pid)
     if _branch_exists(repo_root, branch):
-        return {"parent_id": str(parent_id).lstrip("#"), "branch": branch, "status": "existing"}
+        return {"parent_id": pid, "branch": branch, "status": "existing"}
 
     base = base_branch or _default_base_branch(repo_root, config_path)
     run_cmd(["git", "branch", branch, base], cwd=repo_root)
-    return {"parent_id": str(parent_id).lstrip("#"), "branch": branch, "base": base, "status": "created"}
+    return {"parent_id": pid, "branch": branch, "base": base, "status": "created"}
 
 
 def create_ticket_worktree(parent_id: str, ticket_id: str, repo_root: Path) -> dict[str, Any]:
     """Create isolated worktree .bong/worktrees/ticket-<id> branched from bong/spec-<parent>."""
-    spec_br = _spec_branch(parent_id)
+    pid = validate_id(parent_id)
+    tid = validate_id(ticket_id)
+    spec_br = _spec_branch(pid)
     if not _branch_exists(repo_root, spec_br):
         raise RuntimeError(f"Spec integration branch '{spec_br}' missing; run prepare-spec first.")
 
-    tid = str(ticket_id).lstrip("#")
     t_br = _ticket_branch(tid)
     wt_path = _ticket_worktree(repo_root, tid)
 
     if wt_path.exists():
         return {
-            "parent_id": str(parent_id).lstrip("#"),
+            "parent_id": pid,
             "ticket_id": tid,
             "branch": t_br,
             "worktree_path": str(wt_path),
@@ -93,12 +113,40 @@ def create_ticket_worktree(parent_id: str, ticket_id: str, repo_root: Path) -> d
         run_cmd(["git", "worktree", "add", "-b", t_br, str(wt_path), spec_br], cwd=repo_root)
 
     return {
-        "parent_id": str(parent_id).lstrip("#"),
+        "parent_id": pid,
         "ticket_id": tid,
         "branch": t_br,
         "worktree_path": str(wt_path),
         "status": "created",
     }
+
+
+def _porcelain_paths(output: str) -> list[str]:
+    """Paths named by `git status --porcelain -z`; a rename or copy record is followed by its source path."""
+    fields = output.split("\0")
+    paths: list[str] = []
+    pos = 0
+    while pos < len(fields):
+        record = fields[pos]
+        pos += 1
+        if len(record) <= 3:
+            continue
+        paths.append(record[3:])
+        if set(record[:2]) & {"R", "C"} and pos < len(fields):
+            paths.append(fields[pos])
+            pos += 1
+    return paths
+
+
+def _touched_paths(spec_br: str, t_br: str, wt_path: Path, repo_root: Path) -> list[str]:
+    """Every path changed on the ticket: committed against the spec branch, plus uncommitted and untracked."""
+    committed = run_cmd(
+        ["git", "diff", "--name-only", "-z", "--no-renames", f"{spec_br}...{t_br}"], cwd=repo_root
+    ).stdout
+    paths = [p for p in committed.split("\0") if p]
+    if wt_path.exists():
+        paths.extend(_porcelain_paths(run_cmd(["git", "status", "--porcelain", "-z", "-uall"], cwd=wt_path).stdout))
+    return list(dict.fromkeys(paths))
 
 
 def verify_touches(
@@ -111,31 +159,27 @@ def verify_touches(
     if not touches:
         raise ValueError("Provide at least one --touches pattern to verify.")
 
+    tid = validate_id(ticket_id)
     spec_br = _spec_branch(parent_id)
-    tid = str(ticket_id).lstrip("#")
     t_br = _ticket_branch(tid)
     wt_path = _ticket_worktree(repo_root, tid)
 
-    diff_proc = run_cmd(["git", "diff", "--name-only", f"{spec_br}...{t_br}"], cwd=repo_root)
-    changed_files = [line.strip() for line in diff_proc.stdout.splitlines() if line.strip()]
+    changed_files = _touched_paths(spec_br, t_br, wt_path, repo_root)
+    violations = [f for f in changed_files if not any(pattern_matches_file(pat, f) for pat in touches)]
+    literal_entries = {normalize_pattern(pat) for pat in touches}
+    protected = [f for f in changed_files if f in PROTECTED_FILES and f not in literal_entries]
 
-    if wt_path.exists():
-        st_proc = run_cmd(["git", "status", "--porcelain"], cwd=wt_path)
-        for line in st_proc.stdout.splitlines():
-            if len(line) > 3:
-                path_part = line[3:].strip()
-                if " -> " in path_part:
-                    path_part = path_part.split(" -> ", 1)[1].strip()
-                if path_part and path_part not in changed_files:
-                    changed_files.append(path_part)
-
-    violations = [
-        f for f in changed_files if not any(pattern_matches_file(pat, f) for pat in touches)
-    ]
-    if violations:
-        raise RuntimeError(
-            f"Ticket #{tid} modified files outside declared Touches ({', '.join(touches)}): "
-            + ", ".join(violations)
+    if violations or protected:
+        parts = []
+        if violations:
+            parts.append(f"outside declared Touches ({', '.join(touches)}): {', '.join(violations)}")
+        if protected:
+            parts.append(f"protected files not named literally in Touches: {', '.join(protected)}")
+        raise WorktreeError(
+            f"Ticket #{tid} changed " + "; ".join(parts),
+            status="fail",
+            violations=violations,
+            protected_violations=protected,
         )
 
     return {
@@ -143,17 +187,92 @@ def verify_touches(
         "touches": touches,
         "changed_files": changed_files,
         "violations": [],
+        "protected_violations": [],
         "status": "ok",
     }
 
 
-def merge_ticket(parent_id: str, ticket_id: str, repo_root: Path) -> dict[str, Any]:
-    """Merge clean ticket branch into bong/spec-<parent_id>."""
-    spec_br = _spec_branch(parent_id)
-    tid = str(ticket_id).lstrip("#")
+def _checked_out_worktrees(repo_root: Path) -> dict[Path, str]:
+    """Map each worktree path (resolved) to its checked-out branch name; empty when detached."""
+    proc = run_cmd(["git", "worktree", "list", "--porcelain"], cwd=repo_root)
+    checkouts: dict[Path, str] = {}
+    current: Path | None = None
+    for line in proc.stdout.splitlines():
+        if line.startswith("worktree "):
+            current = Path(line[len("worktree "):]).resolve()
+            checkouts[current] = ""
+        elif line.startswith("branch refs/heads/") and current is not None:
+            checkouts[current] = line[len("branch refs/heads/"):]
+    return checkouts
+
+
+def _ensure_spec_worktree(repo_root: Path, parent_id: str, config_path: str) -> Path:
+    """Return .bong/worktrees/spec-<parent>, creating the spec branch and worktree when missing."""
+    pid = validate_id(parent_id)
+    spec_br = _spec_branch(pid)
+    spec_wt = _spec_worktree(repo_root, pid)
+    if not _branch_exists(repo_root, spec_br):
+        prepare_spec(pid, None, config_path, repo_root)
+
+    checkouts = _checked_out_worktrees(repo_root)
+    if spec_wt.exists():
+        if checkouts.get(spec_wt.resolve()) != spec_br:
+            raise WorktreeError(
+                f"{spec_wt} exists but is not a worktree on {spec_br}; move it aside, then retry.",
+                status="spec_worktree_invalid",
+            )
+        return spec_wt
+
+    holder = next((path for path, branch in checkouts.items() if branch == spec_br), None)
+    if holder is not None:
+        where = "the main checkout" if holder == repo_root.resolve() else str(holder)
+        raise WorktreeError(
+            f"Spec branch {spec_br} is checked out in {where}; git cannot add a worktree for it. "
+            "Switch that checkout to another branch by hand, then retry.",
+            status="spec_branch_checked_out",
+        )
+    spec_wt.parent.mkdir(parents=True, exist_ok=True)
+    run_cmd(["git", "worktree", "add", str(spec_wt), spec_br], cwd=repo_root)
+    return spec_wt
+
+
+def _merge_failure(
+    spec_wt: Path, t_br: str, spec_br: str, merge_proc: subprocess.CompletedProcess[str]
+) -> WorktreeError:
+    """Classify a failed merge: a conflict (aborted here) or a refusal that git reported without conflicts."""
+    conflict_files = [
+        p
+        for p in run_cmd(["git", "diff", "--name-only", "-z", "--diff-filter=U"], cwd=spec_wt).stdout.split("\0")
+        if p
+    ]
+    detail = (merge_proc.stderr or merge_proc.stdout or "").strip() or (
+        f"git merge exited with status {merge_proc.returncode}"
+    )
+    if not conflict_files:
+        return WorktreeError(f"Merge of {t_br} into {spec_br} failed: {detail}", status="merge_failed")
+    run_cmd(["git", "merge", "--abort"], cwd=spec_wt, check=False)
+    return WorktreeError(
+        f"Merge conflict merging {t_br} into {spec_br}. Conflicting files: {', '.join(conflict_files)}\n{detail}",
+        status="conflict",
+        conflict_files=conflict_files,
+    )
+
+
+def merge_ticket(
+    parent_id: str,
+    ticket_id: str,
+    repo_root: Path,
+    config_path: str = DEFAULT_CONFIG_PATH,
+) -> dict[str, Any]:
+    """Merge clean ticket branch into bong/spec-<parent_id>, always inside the spec worktree."""
+    pid = validate_id(parent_id)
+    tid = validate_id(ticket_id)
+    spec_br = _spec_branch(pid)
     t_br = _ticket_branch(tid)
     wt_path = _ticket_worktree(repo_root, tid)
 
+    if not _branch_exists(repo_root, t_br):
+        raise RuntimeError(f"Ticket branch {t_br} does not exist; create the ticket worktree first.")
     if wt_path.exists():
         dirty_wt = run_cmd(["git", "status", "--porcelain"], cwd=wt_path).stdout.strip()
         if dirty_wt:
@@ -161,47 +280,21 @@ def merge_ticket(parent_id: str, ticket_id: str, repo_root: Path) -> dict[str, A
                 f"Ticket worktree {wt_path} has uncommitted changes; commit or discard before merge."
             )
 
-    spec_wt = _spec_worktree(repo_root, parent_id)
-    if spec_wt.exists():
-        merge_cwd = spec_wt
-    else:
-        # Check which worktree (if any) currently has spec_br checked out, or if main repo is clean.
-        cur_branch = run_cmd(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=repo_root).stdout.strip()
-        main_dirty = run_cmd(["git", "status", "--porcelain"], cwd=repo_root).stdout.strip()
-        if cur_branch == spec_br and not main_dirty:
-            merge_cwd = repo_root
-        elif not main_dirty:
-            run_cmd(["git", "checkout", spec_br], cwd=repo_root)
-            merge_cwd = repo_root
-        else:
-            spec_wt.parent.mkdir(parents=True, exist_ok=True)
-            run_cmd(["git", "worktree", "add", str(spec_wt), spec_br], cwd=repo_root)
-            merge_cwd = spec_wt
-
+    spec_wt = _ensure_spec_worktree(repo_root, pid, config_path)
     merge_proc = run_cmd(
         ["git", "merge", "--no-ff", "--no-edit", t_br, "-m", f"Merge ticket #{tid} into {spec_br}"],
-        cwd=merge_cwd,
+        cwd=spec_wt,
         check=False,
     )
     if merge_proc.returncode != 0:
-        conflict_files = run_cmd(
-            ["git", "diff", "--name-only", "--diff-filter=U"],
-            cwd=merge_cwd,
-            check=False,
-        ).stdout.splitlines()
-        run_cmd(["git", "merge", "--abort"], cwd=merge_cwd, check=False)
-        detail = (merge_proc.stderr or merge_proc.stdout or "").strip()
-        raise RuntimeError(
-            f"Merge conflict merging {t_br} into {spec_br}. Conflicting files: "
-            f"{', '.join(conflict_files) or 'unknown'}\n{detail}"
-        )
+        raise _merge_failure(spec_wt, t_br, spec_br, merge_proc)
 
     return {
-        "parent_id": str(parent_id).lstrip("#"),
+        "parent_id": pid,
         "ticket_id": tid,
         "merged_branch": t_br,
         "target_branch": spec_br,
-        "merge_cwd": str(merge_cwd),
+        "merge_cwd": str(spec_wt),
         "status": "merged",
     }
 
@@ -237,9 +330,17 @@ def cleanup_ticket(
     force: bool = False,
 ) -> dict[str, Any]:
     """Remove ticket worktree and delete ticket branch once merged into spec or HEAD."""
-    tid = str(ticket_id).lstrip("#")
+    tid = validate_id(ticket_id)
+    pid = validate_id(parent_id) if parent_id is not None else None
     wt_path = _ticket_worktree(repo_root, tid)
     t_br = _ticket_branch(tid)
+
+    if _branch_exists(repo_root, t_br) and not force and not _is_branch_merged(repo_root, t_br, parent_id=pid):
+        raise WorktreeError(
+            f"Could not delete branch {t_br}: not merged into spec branch or HEAD (use --force). "
+            f"Worktree {wt_path} kept.",
+            status="not_merged",
+        )
 
     removed_wt = False
     if wt_path.exists():
@@ -252,8 +353,6 @@ def cleanup_ticket(
 
     deleted_branch = False
     if _branch_exists(repo_root, t_br):
-        if not force and not _is_branch_merged(repo_root, t_br, parent_id=parent_id):
-            raise RuntimeError(f"Could not delete branch {t_br}: not merged into spec branch or HEAD (use --force).")
         run_cmd(["git", "branch", "-D", t_br], cwd=repo_root)
         deleted_branch = True
 
@@ -266,7 +365,8 @@ def cleanup_ticket(
 
 def cleanup_spec(parent_id: str, repo_root: Path, force: bool = False) -> dict[str, Any]:
     """Remove temporary spec worktree (keeps bong/spec-<parent> branch for final PR)."""
-    spec_wt = _spec_worktree(repo_root, parent_id)
+    pid = validate_id(parent_id)
+    spec_wt = _spec_worktree(repo_root, pid)
     removed = False
     if spec_wt.exists():
         cmd = ["git", "worktree", "remove"]
@@ -275,7 +375,7 @@ def cleanup_spec(parent_id: str, repo_root: Path, force: bool = False) -> dict[s
         cmd.append(str(spec_wt))
         run_cmd(cmd, cwd=repo_root)
         removed = True
-    return {"parent_id": str(parent_id).lstrip("#"), "spec_worktree_removed": removed}
+    return {"parent_id": pid, "spec_worktree_removed": removed}
 
 
 def list_worktree_status(repo_root: Path) -> dict[str, Any]:
@@ -303,6 +403,7 @@ def list_worktree_status(repo_root: Path) -> dict[str, Any]:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="bong-skills isolated git worktree manager")
+    add_common_args(parser)
     parser.add_argument("--config", default=DEFAULT_CONFIG_PATH, help="Path to .bong/config.json")
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -336,11 +437,29 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _check_config(config_path: str, repo_root: Path) -> None:
+    """Validate .bong/config.json when it exists; worktree commands also work without one."""
+    try:
+        config = load_config(config_path, repo_root=repo_root)
+    except FileNotFoundError:
+        return
+    validate_config(config)
+
+
+def _error_payload(exc: Exception) -> dict[str, Any]:
+    payload: dict[str, Any] = {"error": str(exc)}
+    if isinstance(exc, WorktreeError):
+        payload["status"] = exc.status
+        payload.update(exc.fields)
+    return payload
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     repo_root = find_repo_root()
     try:
+        _check_config(args.config, repo_root)
         if args.command == "prepare-spec":
             out = prepare_spec(args.parent_id, args.base, args.config, repo_root)
         elif args.command == "create-ticket":
@@ -348,7 +467,7 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "verify-touches":
             out = verify_touches(args.parent_id, args.ticket_id, args.touches, repo_root)
         elif args.command == "merge-ticket":
-            out = merge_ticket(args.parent_id, args.ticket_id, repo_root)
+            out = merge_ticket(args.parent_id, args.ticket_id, repo_root, config_path=args.config)
         elif args.command == "cleanup":
             out = cleanup_ticket(args.ticket_id, repo_root, parent_id=args.parent, force=args.force)
         elif args.command == "cleanup-spec":
@@ -359,10 +478,10 @@ def main(argv: list[str] | None = None) -> int:
             parser.error(f"Unknown command: {args.command}")
             return 2
 
-        print(json.dumps(out, indent=2))
+        emit(out, pretty=args.pretty)
         return 0
     except Exception as exc:
-        print(json.dumps({"error": str(exc)}), file=sys.stderr)
+        print(json.dumps(_error_payload(exc), separators=(",", ":"), ensure_ascii=False), file=sys.stderr)
         return 1
 
 

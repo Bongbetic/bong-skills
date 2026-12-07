@@ -202,7 +202,7 @@ Then T23: one real run of setup, plan and orchestrate on a throwaway repository.
 - [ ] T7 Tracker: `finish-spec`
 - [x] T8 Herdr: locked state, escalation fixes
 - [ ] T9 Herdr: timeouts and runtime modes
-- [ ] T10 Worktree: merge, cleanup, Touches fixes
+- [x] T10 Worktree: merge, cleanup, Touches fixes
 - [ ] T11 Worktree: `run-checks`
 - [ ] T12 Flow: `preflight`, `resume`, `start-ticket`, `gate-ticket`, `land-ticket`, `close-wave`
 - [ ] T25 CLI coverage tests for untested commands
