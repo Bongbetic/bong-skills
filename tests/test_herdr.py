@@ -1128,5 +1128,93 @@ class TestAnsweredConsultationOnce(_HerdrCliRepo):
         self.assertEqual(ticket["post_advisor_failures"], 0)
 
 
+class TestEscalateErrorCountsAsUnanswered(_HerdrCliRepo):
+    """A failed spawn or prompt during escalate is one unanswered attempt and is reported as a result, not a traceback."""
+
+    def test_spawn_error_then_timeout_reaches_human_escalation(self) -> None:
+        cfg = self.config()
+        self.record_failures(cfg, 4)
+        self.herdr["start_fails"] = True
+        first = self.run_main(cfg, "escalate", "21", "--log-file", str(self.log_file))
+        self.assertEqual(first.exit_code, 1, first.stdout)
+        self.assertEqual(first.stderr, "")
+        out = json.loads(first.stdout)
+        self.assertEqual(out["status"], "error")
+        self.assertIn("herdr agent start failed for 'advisor'", out["error"])
+        self.assertEqual(self.state()["tickets"]["21"]["advisor_attempts_unanswered"], 1)
+
+        self.herdr["start_fails"] = False
+        self.herdr["prompt_fail"] = (1, PROMPT_TIMEOUT_STDERR)
+        second = bong_herdr.escalate_to_advisor(cfg, "21", self.log_file, repo_root=self.root)
+        self.assertEqual(second["status"], "timeout")
+        self.assertEqual(self.state()["tickets"]["21"]["advisor_attempts_unanswered"], 2)
+        self.assertTrue(second["human_escalation_required"])
+        self.assertFalse(second["advisor_required"])
+
+    def test_ask_error_twice_reaches_human_escalation(self) -> None:
+        cfg = self.config()
+        self.record_failures(cfg, 4)
+        self.herdr["prompt_fail"] = (1, PROMPT_STALLED_STDERR)
+        first = self.run_main(cfg, "escalate", "21", "--log-file", str(self.log_file))
+        self.assertEqual(first.exit_code, 1, first.stdout)
+        self.assertEqual(first.stderr, "")
+        out = json.loads(first.stdout)
+        self.assertEqual(out["status"], "error")
+        self.assertIn("agent_prompt_stalled", out["error"])
+        self.assertEqual(out["advisor_attempts_unanswered"], 1)
+        self.assertFalse(out["human_escalation_required"])
+
+        second = bong_herdr.escalate_to_advisor(cfg, "21", self.log_file, repo_root=self.root)
+        self.assertEqual(second["status"], "error")
+        self.assertNotIn("\n", second["error"])
+        self.assertEqual(second["advisor_attempts_unanswered"], 2)
+        self.assertTrue(second["human_escalation_required"])
+        self.assertFalse(second["advisor_required"])
+
+        third = bong_herdr.escalate_to_advisor(cfg, "21", self.log_file, repo_root=self.root)
+        self.assertEqual(third["status"], "human_escalation_required")
+        self.assertEqual(len([cmd for cmd in self.calls if cmd[:3] == ["herdr", "agent", "prompt"]]), 2)
+
+    def test_error_result_has_the_escalation_fields(self) -> None:
+        cfg = self.config()
+        self.record_failures(cfg, 4)
+        self.herdr["prompt_fail"] = (1, PROMPT_STALLED_STDERR)
+        result = self.run_main(cfg, "escalate", "21", "--log-file", str(self.log_file))
+        self.assertEqual(
+            set(json.loads(result.stdout)),
+            {
+                "status", "mode", "ticket_id", "error", "advisor_attempts_unanswered",
+                "advisor_required", "human_escalation_required", "brief_path", "handoff_path",
+            },
+        )
+
+    def test_error_then_answered_consultation_keeps_the_unanswered_count(self) -> None:
+        cfg = self.config()
+        self.record_failures(cfg, 4)
+        self.herdr["prompt_fail"] = (1, PROMPT_STALLED_STDERR)
+        bong_herdr.escalate_to_advisor(cfg, "21", self.log_file, repo_root=self.root)
+        self.herdr["prompt_fail"] = None
+        answered = bong_herdr.escalate_to_advisor(cfg, "21", self.log_file, repo_root=self.root)
+        self.assertEqual(answered["status"], "escalated")
+        ticket = self.state()["tickets"]["21"]
+        self.assertEqual(ticket["advisor_consultations"], 1)
+        self.assertEqual(ticket["post_advisor_failures"], 0)
+        self.assertEqual(ticket["advisor_attempts_unanswered"], 1)
+        self.assertEqual(ticket["consecutive_failures"], 4)
+        self.assertEqual(len(ticket["history"]), 4)
+
+    def test_record_failure_after_two_errored_attempts_requires_human_escalation(self) -> None:
+        cfg = self.config()
+        self.record_failures(cfg, 4)
+        self.herdr["prompt_fail"] = (1, PROMPT_STALLED_STDERR)
+        for _ in range(2):
+            bong_herdr.escalate_to_advisor(cfg, "21", self.log_file, repo_root=self.root)
+        result = self.run_main(cfg, "record-failure", "21", "--reason", "fail 5")
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        out = json.loads(result.stdout)
+        self.assertTrue(out["human_escalation_required"])
+        self.assertFalse(out["advisor_required"])
+
+
 if __name__ == "__main__":
     unittest.main()

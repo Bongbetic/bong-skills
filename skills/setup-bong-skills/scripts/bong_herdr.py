@@ -580,7 +580,10 @@ def escalate_to_advisor(
     state_path: str = DEFAULT_STATE_PATH,
     repo_root: Path | None = None,
 ) -> dict[str, Any]:
-    """Consult Advisor role after >3 failures (lazy Herdr spawn or handoff brief)."""
+    """Consult Advisor role after >3 failures (lazy Herdr spawn or handoff brief).
+
+    In herdr mode a failed spawn or prompt returns status "error" (exit 1) and counts as an unanswered attempt.
+    """
     root = repo_root or find_repo_root()
     key = validate_id(ticket_id)
     if not advisor_enabled(config):
@@ -624,19 +627,32 @@ def escalate_to_advisor(
             "handoff_path": str(out_handoff),
         }
     else:
-        spawn_info = spawn_agent_pane(config, "advisor", name="advisor", cwd=root, state_path=state_path, repo_root=root)
-        prompt = _herdr_consult_prompt(key, entry, brief_path, out_handoff)
-        ask_res = ask_agent_pane("advisor", prompt, handoff_path=out_handoff, timeout_ms=wait_ms, repo_root=root)
-        answered = ask_res["status"] == "ok"
-        result = {
-            "status": "escalated" if answered else ask_res["status"],
-            "mode": mode,
-            "ticket_id": key,
-            "spawn": spawn_info,
-            "response": ask_res,
-            "brief_path": str(brief_path),
-            "handoff_path": str(out_handoff),
-        }
+        try:
+            spawn_info = spawn_agent_pane(config, "advisor", name="advisor", cwd=root, state_path=state_path, repo_root=root)
+            prompt = _herdr_consult_prompt(key, entry, brief_path, out_handoff)
+            ask_res = ask_agent_pane("advisor", prompt, handoff_path=out_handoff, timeout_ms=wait_ms, repo_root=root)
+        except (OSError, RuntimeError, ValueError) as exc:
+            # A failed spawn or prompt gave the Advisor no chance to answer: one unanswered attempt, reported as a result.
+            answered = False
+            result = {
+                "status": "error",
+                "mode": mode,
+                "ticket_id": key,
+                "error": " ".join(str(exc).split()),
+                "brief_path": str(brief_path),
+                "handoff_path": str(out_handoff),
+            }
+        else:
+            answered = ask_res["status"] == "ok"
+            result = {
+                "status": "escalated" if answered else ask_res["status"],
+                "mode": mode,
+                "ticket_id": key,
+                "spawn": spawn_info,
+                "response": ask_res,
+                "brief_path": str(brief_path),
+                "handoff_path": str(out_handoff),
+            }
 
     def record_outcome(locked: dict[str, Any]) -> None:
         recorded = _ticket_entry(locked, key)
@@ -648,7 +664,10 @@ def escalate_to_advisor(
         locked["tickets"][key] = recorded
 
     saved = update_state(record_outcome, state_path=state_path, repo_root=root)
-    result.update(_escalation_flags(_ticket_entry(saved, key), True, trigger_after, max_post_retries))
+    entry = _ticket_entry(saved, key)
+    result.update(_escalation_flags(entry, True, trigger_after, max_post_retries))
+    if result["status"] == "error":
+        result["advisor_attempts_unanswered"] = entry["advisor_attempts_unanswered"]
     return result
 
 
@@ -812,8 +831,8 @@ def main(argv: list[str] | None = None) -> int:
                 return 2
 
         emit(out, pretty=args.pretty)
-        consulted_already = args.command == "escalate" and out["status"] == "already_consulted"
-        return 1 if consulted_already else 0
+        escalate_refused = args.command == "escalate" and out["status"] in {"already_consulted", "error"}
+        return 1 if escalate_refused else 0
     except Exception as exc:
         print(json.dumps({"error": str(exc)}), file=sys.stderr)
         return 1
