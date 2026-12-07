@@ -217,7 +217,7 @@ Then T23: one real run of setup, plan and orchestrate on a throwaway repository.
 - [ ] T14 Rewrite `setup-bong-skills`
 - [x] T15 Rewrite `bong-plan`
 - [ ] T16 Rewrite `bong-orchestrate`
-- [ ] T17 Rewrite `bong-review`
+- [x] T17 Rewrite `bong-review`
 - [ ] T18 Rewrite `bong-triage`
 - [x] T19 Rewrite `bong-prototype`
 - [ ] T20 Templates, README, AGENTS, drift and budget tests

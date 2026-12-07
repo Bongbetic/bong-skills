@@ -1,51 +1,34 @@
 ---
 name: bong-review
-description: >-
-  Run an independent multi-lens code review on a ticket worktree, branch, or diff
-  comparing against Spec Acceptance Criteria and Touches scope, Engineering
-  Principles (simplicity, debuggability, robustness), Context7 pinned APIs, and
-  docs/design.md UI compliance.
+description: Use when a ticket branch passed its gate and needs an independent review before merge, or the user asks for a review of a branch or diff against its ticket.
 ---
 
-# `bong-review` — Independent Multi-Lens Code Review
+The reviewer is independent of the author: a fresh context, never the one that wrote the diff. Change no file but the verdict file. Never ask the user.
 
-Evaluate changes strictly against requirements, code quality, and design contracts before merging or closing a ticket.
+1. Run `python3 .bong/scripts/bong_flow.py preflight --need 2`. If the script is missing or `status` is `fail`, stop; tell the caller to run `setup-bong-skills`.
 
-## Independence Rule
+2. Inputs from the Orchestrator: parent `<N>`, ticket `<T>`, and `head_sha`, `review_path`, `review_rules` from the `gate-ticket` result. Stop when `git rev-parse bong/ticket-<T>` differs from `head_sha`; tell the caller to rerun `gate-ticket`. With no ticket (a plain branch or diff): take the changed paths as Touches, report in chat, write no verdict file.
 
-Never let the same Worker context that wrote a diff sign off its own work. Always run review in a fresh Orchestrator/Reviewer context or parallel read-only review subagents.
+3. Run `python3 .bong/scripts/bong_tracker.py ticket-view <T> --full` (Acceptance Criteria, Scope, Out of Scope, Touches). Read `docs/principles.md`, `docs/context.md`, and `docs/design.md` (UI only) from the main checkout, not the ticket branch. Read `git diff bong/spec-<N>...bong/ticket-<T>`. Get applying rules: `python3 .bong/scripts/bong_flow.py rules --touches <glob> ...`.
 
-## Step 1: Collect Evidence
+4. Apply the lenses; each finding is a Blocker or Suggestion.
+   - Spec: map each Acceptance Criterion to a named test or command, run it in `.bong/worktrees/ticket-<T>`, and list it under Evidence. A stub, `TODO` or mocked unit under test standing in for behaviour, or a change outside Scope or Touches, is a Blocker. Each new boundary and failure path has a test with a literal expected value.
+   - Rules: a `must` rule in `review_rules` with a `check` passed the gate: mark it `ok`, do not rerun. Judge other applying rules from the diff. Broken `must` is a Blocker; broken `should` a Suggestion.
+   - Craft: judge against `docs/principles.md`; cite the id (`P7`), never restate it. Skip principles `docs/rules.md` switches off by id. Security, correctness or data risk is a Blocker, the rest Suggestions. Unknown library API: check it per `.bong/refs/context7.md`.
+   - Design, UI files only: a break of `docs/design.md` (tokens, components, required states, breakpoints, accessibility) is a Blocker.
 
-1. Identify diff target (e.g., `bong/spec-<parent>...bong/ticket-<id>`, PR branch, or `main...HEAD`) and list modified files (`git diff --name-only <range>`).
-2. Read:
-   - Target ticket Acceptance Criteria, `Scope`, `Out of Scope`, and `Touches:`
-   - `docs/context.md` and `docs/rules.md`
-   - `docs/principles.md`
-   - `docs/design.md` (required whenever UI/style/component files are touched)
+5. Write `review_path` (`.bong/handoffs/ticket-<T>-review.md` in the main checkout, not the ticket worktree). Its first three lines, nothing above them:
 
-## Step 2: Inspect Across 3 Lenses (Parallel Read-Only When Supported)
+```
+Verdict: PASS
+Head: <head_sha>
+Rules: R1 ok, R4 ok
+```
 
-1. **Lens 1 — Spec, Scope & `Touches:`**
-   - Every Acceptance Criterion is proven by real code + deterministic tests (no stubs, `TODO`s, or mocked unit under test).
-   - Zero unrequested changes outside `Scope` or `Touches:` (no drive-by reformatting or unrelated refactoring).
-   - New or changed boundary conditions and failure paths have tests with literal expected values.
+- Line 1: `Verdict: PASS` with zero Blockers, else `Verdict: BLOCKED`.
+- Line 2: `Head:` and the full `head_sha`.
+- Line 3: every applying `must` rule by id from `review_rules`, `ok` or `fail`; `Rules: none` if there are none. Keep `should` rules off. Any `fail` makes it `BLOCKED`.
 
-2. **Lens 2 — Craft, Debuggability, Robustness & Context7**
-   - **Simplicity:** Flat control flow (guard clauses, early returns), no over-engineered single-use abstractions, no thin pass-through layers.
-   - **Pragmatic DRY & Orthogonality:** Pure core separated from I/O shell; no duplicated domain rules/constants; orphans created by this diff removed.
-   - **Fail-Fast & Errors:** Trust-boundary validation present; errors carry operation, identifier/shape (never secrets), and cause; zero swallowed errors or silent fake defaults.
-   - **Debuggability & Robustness:** Boundary observability where appropriate; edge cases (empty, null/missing, bounds, timezones) handled; files/connections/timers cleaned up; loops/batches/retries bounded and timed out; no secret leakage or injection vectors.
-   - **External API accuracy:** When unfamiliar or updated library APIs are used, verify signatures/options against `npx ctx7@latest` or installed definitions.
+Below them: `Blockers:` (numbered; `file:line`, criterion, rule or principle id, smallest fix), `Suggestions:` (at most 5), `Evidence:` (commands run, their results).
 
-3. **Lens 3 — UI Design Contract (`docs/design.md`, when UI files touched)**
-   - Uses approved tokens, typography, spacing, and components from `docs/design.md` (no ad-hoc hard-coded colors or conflicting styles).
-   - Implements required states (`default`, `loading`, `empty`, `validation error`, `failure`), breakpoints, and accessibility requirements (`WCAG 2.2 AA`, keyboard navigation, focus visibility).
-
-## Step 3: Report Verdict (`PASS` or `BLOCKED`)
-
-Separate objective defects from optional polish:
-- **Verdict:** `PASS` (only when zero Blockers exist and checks actually passed) or `BLOCKED`.
-- **Blockers:** Numbered list with exact `file:line`, violated criterion/principle, and concrete minimal fix.
-- **Suggestions:** Optional non-blocking improvements (never fail a ticket over Suggestions).
-- **Evidence:** Exact test/check commands run and observed results.
+Return the verdict line and Blockers to the caller.
