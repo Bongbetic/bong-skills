@@ -46,7 +46,7 @@ so script tasks do not collide.
 
 - `.bong/handoffs/ticket-<T>-checks.json`: `{"ticket", "head_sha", "status": "pass"|"fail", "results": [{"name", "cmd", "exit", "tail"}]}`. `tail` holds at most 20 lines, and only for a failed check.
 - `.bong/handoffs/ticket-<T>-review.md`: first line is exactly `Verdict: PASS` or `Verdict: BLOCKED`. Second line is `Head: <sha>`. Third line is `Rules: R1 ok, R4 fail` and names every `must` rule that applies to the ticket (`Rules: none` when no rule applies).
-- Evidence is valid only when `head_sha` equals the current head of `bong/ticket-<T>`.
+- Evidence is valid only when `head_sha` (checks file) and `Head:` (review file) both equal the current head of `bong/ticket-<T>`.
 
 ### Ticket state (one workflow label at a time)
 
@@ -67,7 +67,7 @@ editing it, and setup never commits it, so a worktree cut from the spec branch m
   destructive commands) belong here as well as code rules. Limits: 30 rules, 160 characters per rule text.
 - **Capture.** Setup offers candidates found in instruction files inside the repository (`AGENTS.md`, `CLAUDE.md`, `CONTRIBUTING.md`, linter configuration) and asks for more. It never copies from the user's private global instructions without asking.
 - **Deliver.** `start-ticket` returns the text of every `must` rule that applies to the ticket's Touches. The Orchestrator pastes that text into the worker brief. Rules are read from the main checkout, never from a ticket branch.
-- **Verify.** `gate-ticket` runs the `check` command of each applying rule and records it by rule id in the checks evidence. The review lists every applying `must` rule on its `Rules:` line. A `fail`, or a missing id, blocks `land-ticket` and `ticket-close`.
+- **Verify.** `gate-ticket` runs the `check` command of each applying rule and records it in the checks evidence `results` with `"name": "rule:R7"` (the rule id after `rule:`). The review lists every applying `must` rule on its `Rules:` line. A `fail`, or a missing id, blocks `land-ticket` and `ticket-close`.
 - **Change.** Only the user changes rules. Protected files: `docs/rules.md`, `docs/principles.md`, `AGENTS.md`, `.bong/config.json`. A ticket diff that touches one fails `verify-touches` unless its Touches names that exact file. A ticket that cannot be done without breaking a rule stops and goes to `needs-grilling`.
 - **Precedence.** User instruction for the task, then project rules, then `docs/design.md`, then principles. A project switches a principle off with a rule that names its id.
 - **One home for check commands.** `.bong/config.json` `checks.*`. `docs/rules.md` section 5 keeps the dev start command, the seed command and env var names, and points to the config.
@@ -209,7 +209,7 @@ Then T23: one real run of setup, plan and orchestrate on a throwaway repository.
 - [x] T26 Rules template and format
 - [ ] T27 Flow: deliver and check project rules
 - [x] T28 Principles template rewrite
-- [ ] T13 Shared reference files
+- [x] T13 Shared reference files
 - [ ] T24 Skill checker: drift, budget, must-keep rules
 - [ ] T14 Rewrite `setup-bong-skills`
 - [ ] T15 Rewrite `bong-plan`
