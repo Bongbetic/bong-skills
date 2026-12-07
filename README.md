@@ -4,11 +4,66 @@ Orchestrator-driven engineering skill pack for coding agents, built for `skills.
 
 ## Install (`skills.sh`)
 
+### Interactive (Humans)
+
 ```bash
 npx skills@latest add Bongbetic/bong-skills
 ```
 
-Published publicly at `Bongbetic/bong-skills` for `skills.sh` discovery and agent installation (`skills/` + `.claude/skills` symlink).
+### Non-Interactive (Coding Agents & CI)
+
+Avoid bare `npx skills@latest add` in automated shells — it prompts for scope, skills, and target agents. Use non-interactive flags instead:
+
+```bash
+# 1. Inspect available skills without installing
+npx -y skills@latest add Bongbetic/bong-skills -l
+
+# 2a. Install globally for all detected agents (recommended once per workstation)
+npx -y skills@latest add Bongbetic/bong-skills -g --all
+
+# 2b. Install globally for specific agent(s) (e.g., claude-code, codex, antigravity-cli, cursor, opencode, gemini-cli, amp)
+npx -y skills@latest add Bongbetic/bong-skills -g -s '*' -a claude-code codex antigravity-cli -y
+
+# 2c. Install project-local into the current repository only
+npx -y skills@latest add Bongbetic/bong-skills -s '*' -a claude-code -y
+```
+
+> **Scope rule:** Install globally (`-g`) OR project-local for an agent, not both, so skills are not registered twice.
+
+### Verify Installation
+
+```bash
+npx -y skills@latest list -g --json   # omit -g to check project-local installs
+```
+
+Confirm the bundled scripts and templates are present alongside `setup-bong-skills/SKILL.md` (for example under `~/.agents/skills/setup-bong-skills/` for global installs):
+
+```bash
+ls -la ~/.agents/skills/setup-bong-skills/scripts/bong_tracker.py ~/.agents/skills/setup-bong-skills/templates/config.example.json
+```
+
+### Manual Install (No Node / No `npx`)
+
+```bash
+git clone https://github.com/Bongbetic/bong-skills.git /tmp/bong-skills
+mkdir -p ~/.agents/skills ~/.claude/skills
+cp -R /tmp/bong-skills/skills/* ~/.agents/skills/
+ln -sfn ~/.agents/skills/* ~/.claude/skills/
+```
+
+### Update & Uninstall
+
+```bash
+# Update installed skills
+npx -y skills@latest update -g -y
+
+# Uninstall bong-skills globally
+npx -y skills@latest remove setup-bong-skills bong-plan bong-prototype bong-triage bong-orchestrate bong-review -g -y
+```
+
+### Post-Install Note for Coding Agents
+
+`skills add` only registers the 6 skill files (`SKILL.md`, scripts, and templates) in your agent environment — it does **not** initialize a repository. Before planning or coding in any project, invoke `setup-bong-skills` (and ensure `gh`, `gt`, or `glab` is authenticated) to lock the remote, configure models/Herdr, scaffold `.bong/` + `docs/`, and hand off to `bong-plan`.
 
 ## Why `bong-skills`
 
