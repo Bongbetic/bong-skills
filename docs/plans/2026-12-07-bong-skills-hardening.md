@@ -207,7 +207,7 @@ Then T23: one real run of setup, plan and orchestrate on a throwaway repository.
 - [x] T12 Flow: `preflight`, `resume`, `start-ticket`, `gate-ticket`, `land-ticket`, `close-wave`
 - [ ] T25 CLI coverage tests for untested commands
 - [x] T26 Rules template and format
-- [ ] T27 Flow: deliver and check project rules
+- [x] T27 Flow: deliver and check project rules
 - [x] T28 Principles template rewrite
 - [x] T13 Shared reference files
 - [ ] T24 Skill checker: drift, budget, must-keep rules

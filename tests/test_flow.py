@@ -63,6 +63,18 @@ def issue_body(touches: str = "src/**", verification: str | None = None) -> str:
     return "\n".join(lines) + "\n"
 
 
+RULE_FORBIDDEN = "- R3 [must] No forbidden file | check: test ! -e forbidden.txt"
+REAL_RULES_TEMPLATE = helpers.REPO_ROOT / "skills" / "setup-bong-skills" / "templates" / "rules.md"
+
+
+def rules_doc(*lines: str, heading: str = "## Rules") -> str:
+    """A docs/rules.md: a title, an overview section, then one Rules section holding the given lines.
+
+    The first rule line is line 7.
+    """
+    return "\n".join(["# Project Rules", "", "## 1. Overview", "", heading, "", *lines, ""])
+
+
 def make_issue(
     number: int,
     labels: list[str],
@@ -221,6 +233,14 @@ class FlowRepoTestCase(unittest.TestCase):
         self._write_review(ticket, "PASS", self._head(wt))
         return wt
 
+    def _write_rules(self, text: str) -> None:
+        path = self.repo / "docs" / "rules.md"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+    def _checks_record(self, ticket: int) -> dict[str, Any]:
+        return json.loads(bong_common.checks_evidence_path(self.repo, ticket).read_text(encoding="utf-8"))
+
     def _state_file(self) -> dict[str, Any]:
         path = self.repo / ".bong" / "state.json"
         return json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
@@ -252,7 +272,9 @@ class TestPreflight(FlowRepoTestCase):
         self.assertEqual(result.exit_code, 0)
         out = self._json(result)
         self.assertEqual(out["status"], "ok")
-        self.assertEqual([c["name"] for c in out["checks"]], ["version", "config", "remote", "auth", "herdr"])
+        self.assertEqual(
+            [c["name"] for c in out["checks"]], ["version", "config", "rules", "remote", "auth", "herdr"]
+        )
         self.assertEqual(out["checks"][-1]["detail"], "not required in subagents mode")
 
     def test_uncommitted_rules_file_warns_without_failing(self) -> None:
@@ -744,6 +766,397 @@ class TestBodyParsing(unittest.TestCase):
 
     def test_no_criteria_gives_empty_list(self) -> None:
         self.assertEqual(bong_flow.parse_acceptance_criteria("Parent: #42\n"), [])
+
+
+class TestParseRules(unittest.TestCase):
+    def test_three_line_shapes(self) -> None:
+        text = rules_doc(
+            "- R1 [must] Text only",
+            "- R2 [should] With applies | applies: src/**, lib/**",
+            "- R3 [must] With applies and check | applies: src/** | check: test -e x",
+            "- R4 [must] Check only | check: test -e y",
+        )
+        out = bong_flow.parse_rules(text)
+        self.assertEqual((out["errors"], out["warnings"]), ([], []))
+        self.assertEqual(
+            out["rules"],
+            [
+                {"id": "R1", "level": "must", "text": "Text only", "applies": [], "check": "", "line": 7},
+                {
+                    "id": "R2",
+                    "level": "should",
+                    "text": "With applies",
+                    "applies": ["src/**", "lib/**"],
+                    "check": "",
+                    "line": 8,
+                },
+                {
+                    "id": "R3",
+                    "level": "must",
+                    "text": "With applies and check",
+                    "applies": ["src/**"],
+                    "check": "test -e x",
+                    "line": 9,
+                },
+                {"id": "R4", "level": "must", "text": "Check only", "applies": [], "check": "test -e y", "line": 10},
+            ],
+        )
+
+    def test_template_examples_are_commented_out(self) -> None:
+        text = REAL_RULES_TEMPLATE.read_text(encoding="utf-8")
+        self.assertIn("- R3 [must] No .env file in src", text)
+        self.assertEqual(bong_flow.parse_rules(text), {"rules": [], "errors": [], "warnings": []})
+
+    def test_numbered_and_plain_headings_both_count(self) -> None:
+        for heading in ("## Rules", "## 9. Rules", "## 9. rules", "## RULES"):
+            with self.subTest(heading=heading):
+                out = bong_flow.parse_rules(rules_doc("- R1 [must] One", heading=heading))
+                self.assertEqual([rule["id"] for rule in out["rules"]], ["R1"])
+
+    def test_rules_after_the_next_heading_are_ignored(self) -> None:
+        text = "## Rules\n- R1 [must] Inside\n## 10. Other\n- R2 [must] Outside\n"
+        self.assertEqual([rule["id"] for rule in bong_flow.parse_rules(text)["rules"]], ["R1"])
+
+    def test_bullets_outside_the_rules_section_are_not_rules(self) -> None:
+        text = "# Project Rules\n\n## 5. Environment\n\n- Dev start: npm run dev\n- R1 [must] not a rule here\n"
+        self.assertEqual(bong_flow.parse_rules(text), {"rules": [], "errors": [], "warnings": []})
+
+    def test_html_comments_hide_rule_lines_including_multiline_ones(self) -> None:
+        text = (
+            "## Rules\n<!--\n- R1 [must] Commented out\n-->\n- R2 [must] Real\n"
+            "<!-- - R3 [must] inline --> - R4 [must] After inline\n"
+        )
+        out = bong_flow.parse_rules(text)
+        self.assertEqual([rule["id"] for rule in out["rules"]], ["R2", "R4"])
+        self.assertEqual(out["errors"], [])
+
+    def test_prose_in_the_rules_section_is_ignored(self) -> None:
+        text = rules_doc("One rule per line: `- R1 [must] text`.", "", "Only the user edits this.")
+        out = bong_flow.parse_rules(text)
+        self.assertEqual(out, {"rules": [], "errors": [], "warnings": []})
+
+    def test_malformed_lines_are_reported_with_their_line(self) -> None:
+        cases = {
+            "- R1 must have no brackets": "malformed-rule",
+            "- R1 [must] Empty check | check:": "malformed-rule",
+            "- R1 [must] Empty applies | applies:": "malformed-rule",
+            "- R1 [must] Applies after check | check: x | applies: src/**": "malformed-rule",
+            "- R1 [must]": "malformed-rule",
+            "- R2 [maybe] Level is wrong": "bad-level",
+            "- X3 [must] Id is wrong": "bad-id",
+            "- R [must] No digits": "bad-id",
+        }
+        for line, code in cases.items():
+            with self.subTest(line=line):
+                out = bong_flow.parse_rules(rules_doc(line))
+                self.assertEqual([(e["code"], e["line"]) for e in out["errors"]], [(code, 7)])
+
+    def test_duplicate_id_names_the_id_and_both_lines(self) -> None:
+        out = bong_flow.parse_rules(rules_doc("- R1 [must] First", "- R1 [should] Second"))
+        self.assertEqual([(e["code"], e["line"]) for e in out["errors"]], [("duplicate-id", 8)])
+        self.assertIn("R1", out["errors"][0]["message"])
+        self.assertIn("line 7", out["errors"][0]["message"])
+
+    def test_thirty_rules_are_fine_and_the_31st_is_an_error(self) -> None:
+        lines = [f"- R{n} [must] Rule {n}" for n in range(1, 32)]
+        self.assertEqual(bong_flow.parse_rules(rules_doc(*lines[:30]))["errors"], [])
+        out = bong_flow.parse_rules(rules_doc(*lines))
+        self.assertEqual(len(out["rules"]), 31)
+        self.assertEqual([(e["code"], e["line"]) for e in out["errors"]], [("too-many-rules", 37)])
+
+    def test_text_limit_is_160_characters(self) -> None:
+        self.assertEqual(bong_flow.parse_rules(rules_doc("- R1 [must] " + "x" * 160))["errors"], [])
+        out = bong_flow.parse_rules(rules_doc("- R1 [must] " + "x" * 161))
+        self.assertEqual([(e["code"], e["line"]) for e in out["errors"]], [("text-too-long", 7)])
+        self.assertIn("161 characters", out["errors"][0]["message"])
+
+    def test_should_with_check_warns_and_keeps_the_check(self) -> None:
+        out = bong_flow.parse_rules(rules_doc("- R2 [should] Soft | check: test -e x"))
+        self.assertEqual(out["errors"], [])
+        self.assertEqual([(w["code"], w["line"]) for w in out["warnings"]], [("should-with-check", 7)])
+        self.assertEqual(out["rules"][0]["check"], "test -e x")
+
+    def test_check_command_may_contain_pipes(self) -> None:
+        out = bong_flow.parse_rules(rules_doc("- R5 [must] Pipes | check: grep -q a foo | grep -q b"))
+        self.assertEqual(out["rules"][0]["check"], "grep -q a foo | grep -q b")
+        self.assertEqual(out["rules"][0]["applies"], [])
+
+    def test_no_rules_section_gives_nothing(self) -> None:
+        self.assertEqual(bong_flow.parse_rules("# Title\n\nJust prose.\n"), {"rules": [], "errors": [], "warnings": []})
+
+
+class TestApplyingRules(unittest.TestCase):
+    def test_glob_scope_for_api_rule(self) -> None:
+        rules = bong_flow.parse_rules(rules_doc("- R4 [must] API only | applies: src/api/**"))["rules"]
+        self.assertEqual(bong_flow.applying_rules(rules, ["docs/**"]), [])
+        self.assertEqual([r["id"] for r in bong_flow.applying_rules(rules, ["src/api/users.py"])], ["R4"])
+        self.assertEqual([r["id"] for r in bong_flow.applying_rules(rules, ["src/**"])], ["R4"])
+
+    def test_rule_without_applies_applies_to_every_ticket(self) -> None:
+        rules = bong_flow.parse_rules(rules_doc("- R1 [must] Everywhere"))["rules"]
+        self.assertEqual(bong_flow.applying_rules(rules, ["docs/**"]), rules)
+
+    def test_rule_on_one_lockfile_does_not_apply_to_a_sibling_lockfile(self) -> None:
+        rules = bong_flow.parse_rules(rules_doc("- R6 [must] npm lock | applies: package-lock.json"))["rules"]
+        self.assertEqual(bong_flow.applying_rules(rules, ["yarn.lock"]), [])
+        self.assertEqual([r["id"] for r in bong_flow.applying_rules(rules, ["package-lock.json"])], ["R6"])
+
+
+class TestRulesCommand(FlowRepoTestCase):
+    def test_lists_all_rules_then_only_those_that_apply(self) -> None:
+        self._write_rules(
+            rules_doc(
+                "- R1 [must] Everywhere",
+                "- R2 [should] Soft rule | applies: docs/**",
+                "- R3 [must] API only | applies: src/api/**",
+            )
+        )
+        listed = self._json(self._cli(["rules"]))
+        self.assertEqual(listed["count"], 3)
+        self.assertEqual(
+            listed["rules"][1],
+            {"id": "R2", "level": "should", "text": "Soft rule", "applies": ["docs/**"], "check": ""},
+        )
+        docs = self._json(self._cli(["rules", "--touches", "docs/**"]))
+        self.assertEqual([r["id"] for r in docs["rules"]], ["R1", "R2"])
+        api = self._json(self._cli(["rules", "--touches", "src/api/users.py"]))
+        self.assertEqual([r["id"] for r in api["rules"]], ["R1", "R3"])
+
+    def test_lint_fails_on_duplicate_id_and_passes_on_clean_file(self) -> None:
+        self._write_rules(rules_doc("- R1 [must] One", "- R1 [must] Two"))
+        result = self._cli(["rules", "--lint"])
+        self.assertEqual(result.exit_code, 1)
+        out = self._json(result)
+        self.assertEqual((out["status"], out["count"]), ("fail", 2))
+        self.assertEqual([e["code"] for e in out["errors"]], ["duplicate-id"])
+
+        self._write_rules(rules_doc("- R1 [must] One"))
+        result = self._cli(["rules", "--lint"])
+        self.assertEqual(result.exit_code, 0)
+        self.assertEqual(self._json(result), {"status": "ok", "count": 1, "errors": [], "warnings": []})
+
+    def test_no_rules_file_lists_nothing_and_lints_clean(self) -> None:
+        self.assertEqual(self._json(self._cli(["rules"])), {"count": 0, "rules": []})
+        self.assertEqual(self._cli(["rules", "--lint"]).exit_code, 0)
+
+
+class TestPreflightRules(FlowRepoTestCase):
+    def test_duplicate_id_fails_the_rules_check(self) -> None:
+        self._write_rules(rules_doc("- R1 [must] One", "- R1 [must] Two"))
+        result = self._cli(["preflight", "--need", "2"])
+        self.assertEqual(result.exit_code, 1)
+        by_name = {c["name"]: c for c in self._json(result)["checks"]}
+        self.assertEqual(by_name["rules"]["status"], "fail")
+        self.assertIn("rule R1 is already defined on line 7", by_name["rules"]["detail"])
+
+    def test_valid_rules_file_reports_the_rule_count(self) -> None:
+        self._write_rules(rules_doc("- R1 [must] One", "- R2 [should] Two"))
+        by_name = {c["name"]: c for c in self._json(self._cli(["preflight", "--need", "2"]))["checks"]}
+        self.assertEqual(by_name["rules"], {"name": "rules", "status": "ok", "detail": "2 rules"})
+
+
+class TestStartTicketRules(FlowRepoTestCase):
+    def test_returns_applying_must_rules_in_file_order(self) -> None:
+        self._write_rules(
+            rules_doc(
+                "- R1 [must] Everywhere",
+                "- R2 [should] Soft everywhere",
+                "- R3 [must] API only | applies: src/api/**",
+                "- R4 [must] Docs only | applies: docs/**",
+            )
+        )
+        self.tracker.add(make_issue(211, ["ticket", "ready-for-agent"], issue_body(touches="src/auth/**")))
+        self.tracker.add(make_issue(212, ["ticket", "ready-for-agent"], issue_body(touches="src/api/**")))
+        auth = self._json(self._cli(["start-ticket", "42", "211"]))
+        self.assertEqual(auth["rules"], [{"id": "R1", "text": "Everywhere"}])
+        api = self._json(self._cli(["start-ticket", "42", "212"]))
+        self.assertEqual(api["rules"], [{"id": "R1", "text": "Everywhere"}, {"id": "R3", "text": "API only"}])
+
+    def test_broken_rules_file_refuses_before_worktree_or_label(self) -> None:
+        self._write_rules(rules_doc("- R1 [must] One", "- R1 [must] Two"))
+        self.tracker.add(make_issue(213, ["ticket", "ready-for-agent"], issue_body()))
+        result = self._cli(["start-ticket", "42", "213"])
+        self.assertEqual(result.exit_code, 1)
+        out = self._json(result)
+        self.assertEqual(out["status"], "fail")
+        self.assertIn("docs/rules.md line 8", out["reason"])
+        self.assertIn("R1", out["reason"])
+        self.assertFalse((self.repo / ".bong" / "worktrees" / "ticket-213").exists())
+        self.assertEqual(self.tracker.state_calls, [])
+
+
+class TestGateRules(FlowRepoTestCase):
+    def _gate_issue(self, number: int, touches: str = "src/**", verification: str = PASS_CMD) -> None:
+        body = issue_body(touches=touches, verification=verification)
+        self.tracker.add(make_issue(number, ["ticket", "in-progress"], body))
+
+    def test_no_commits_on_the_ticket_branch_fails_before_the_checks(self) -> None:
+        self._gate_issue(310)
+        bong_worktree.create_ticket_worktree("42", "310", self.repo)
+        result = self._cli(["gate-ticket", "42", "310"])
+        self.assertEqual(result.exit_code, 1)
+        out = self._json(result)
+        self.assertEqual(out["stage"], "no-commits")
+        self.assertEqual(out["reason"], "ticket branch has no commits; nothing to review")
+        self.assertFalse(bong_common.checks_evidence_path(self.repo, 310).exists())
+        self.assertEqual(self.tracker.state_calls, [])
+
+    def test_planted_violation_fails_the_gate_and_names_the_rule(self) -> None:
+        self._write_rules(rules_doc(RULE_FORBIDDEN))
+        self._gate_issue(320, touches="src/**, forbidden.txt")
+        self._ticket(320, "forbidden.txt", "secret\n")
+        result = self._cli(["gate-ticket", "42", "320"])
+        self.assertEqual(result.exit_code, 1)
+        out = self._json(result)
+        self.assertEqual((out["status"], out["stage"]), ("fail", "checks"))
+        self.assertEqual(out["failed_rules"], ["R3"])
+        self.assertEqual([item["name"] for item in out["failed"]], ["rule:R3"])
+        self.assertIn("rule:R3", out["reason"])
+        rule_results = [r for r in self._checks_record(320)["results"] if r["name"] == "rule:R3"]
+        self.assertEqual(len(rule_results), 1)
+        self.assertNotEqual(rule_results[0]["exit"], 0)
+        self.assertEqual(self.tracker.state_calls, [])
+
+    def test_same_ticket_without_the_file_passes_and_lists_the_review_rules(self) -> None:
+        self._write_rules(rules_doc(RULE_FORBIDDEN))
+        self._gate_issue(321)
+        self._ticket(321, "src/a.py")
+        result = self._cli(["gate-ticket", "42", "321"])
+        self.assertEqual(result.exit_code, 0, result.stdout)
+        out = self._json(result)
+        self.assertEqual((out["status"], out["review_rules"]), ("pass", ["R3"]))
+        rule_results = [r for r in self._checks_record(321)["results"] if r["name"] == "rule:R3"]
+        self.assertEqual([r["exit"] for r in rule_results], [0])
+
+    def test_failing_ordinary_check_has_no_failed_rules(self) -> None:
+        self._gate_issue(324, verification=FAIL_CMD)
+        self._ticket(324, "src/a.py")
+        out = self._json(self._cli(["gate-ticket", "42", "324"]))
+        self.assertEqual((out["stage"], out["failed_rules"]), ("checks", []))
+
+    def test_should_rule_check_is_not_run_at_the_gate(self) -> None:
+        self._write_rules(rules_doc("- R2 [should] Soft | check: test ! -e forbidden.txt"))
+        self._gate_issue(325, touches="src/**, forbidden.txt")
+        self._ticket(325, "forbidden.txt", "secret\n")
+        out = self._json(self._cli(["gate-ticket", "42", "325"]))
+        self.assertEqual((out["status"], out["review_rules"]), ("pass", []))
+        self.assertEqual([r["name"] for r in self._checks_record(325)["results"]], ["test", "ticket"])
+
+    def test_broken_rules_file_fails_the_gate_at_the_rules_stage(self) -> None:
+        self._write_rules(rules_doc("- R3 [must] One", "- R3 [must] Two"))
+        self._gate_issue(322)
+        self._ticket(322, "src/a.py")
+        out = self._json(self._cli(["gate-ticket", "42", "322"]))
+        self.assertEqual(out["stage"], "rules")
+        self.assertIn("rule R3 is already defined on line 7", out["reason"])
+        self.assertFalse(bong_common.checks_evidence_path(self.repo, 322).exists())
+
+    def test_worker_copy_of_the_rules_file_is_not_the_one_read(self) -> None:
+        self._write_rules(rules_doc(RULE_FORBIDDEN))
+        self._gate_issue(323, touches="src/**, docs/rules.md, forbidden.txt")
+        wt = self._ticket(323, "forbidden.txt", "secret\n")
+        self._commit(wt, "docs/rules.md", rules_doc("- R9 [must] Nothing here"), "weaken the rules")
+        self.assertEqual([rule["id"] for rule in bong_flow.load_rules(self.repo)["rules"]], ["R3"])
+        self.assertNotIn("R3", (wt / "docs" / "rules.md").read_text(encoding="utf-8"))
+        out = self._json(self._cli(["gate-ticket", "42", "323"]))
+        self.assertEqual((out["stage"], out["failed_rules"]), ("checks", ["R3"]))
+
+
+class TestRuleEvidence(FlowRepoTestCase):
+    def _gated_ticket(self, number: int) -> Path:
+        """A ticket with R3 in the main checkout, committed, and a passing gate (so in-review)."""
+        self._write_rules(rules_doc(RULE_FORBIDDEN))
+        self.tracker.add(make_issue(number, ["ticket", "in-progress"], issue_body(touches="src/**")))
+        wt = self._ticket(number, "src/a.py")
+        self.assertEqual(self._cli(["gate-ticket", "42", str(number)]).exit_code, 0)
+        return wt
+
+    def test_review_without_the_applying_rule_refuses_the_merge(self) -> None:
+        wt = self._gated_ticket(411)
+        self._write_review(411, "PASS", self._head(wt), "Rules: none")
+        out = self._json(self._cli(["land-ticket", "42", "411"]))
+        self.assertEqual(out["status"], "refused")
+        self.assertTrue(any("R3" in problem for problem in out["problems"]), out["problems"])
+        self.assertNotIn("src/a.py", self._spec_files())
+
+    def test_review_marking_the_rule_fail_refuses_the_merge(self) -> None:
+        wt = self._gated_ticket(412)
+        self._write_review(412, "PASS", self._head(wt), "Rules: R3 fail")
+        out = self._json(self._cli(["land-ticket", "42", "412"]))
+        self.assertEqual(out["status"], "refused")
+        self.assertIn("marks rule R3 as fail", " ".join(out["problems"]))
+        self.assertNotIn("src/a.py", self._spec_files())
+
+    def test_review_listing_the_rule_ok_merges(self) -> None:
+        wt = self._gated_ticket(413)
+        self._write_review(413, "PASS", self._head(wt), "Rules: R3 ok")
+        result = self._cli(["land-ticket", "42", "413"])
+        self.assertEqual(result.exit_code, 0, result.stdout)
+        self.assertEqual(self._json(result)["status"], "merged")
+        self.assertIn("src/a.py", self._spec_files())
+
+    def test_rule_added_after_the_gate_refuses_until_the_gate_reruns(self) -> None:
+        self.tracker.add(make_issue(414, ["ticket", "in-progress"], issue_body(touches="src/**")))
+        wt = self._ticket(414, "src/a.py")
+        self.assertEqual(self._cli(["gate-ticket", "42", "414"]).exit_code, 0)
+        self._write_rules(rules_doc(RULE_FORBIDDEN))
+        self._write_review(414, "PASS", self._head(wt), "Rules: R3 ok")
+        out = self._json(self._cli(["land-ticket", "42", "414"]))
+        self.assertEqual(out["status"], "refused")
+        self.assertTrue(
+            any("rule:R3" in p and "rerun gate-ticket" in p for p in out["problems"]), out["problems"]
+        )
+        self.assertNotIn("src/a.py", self._spec_files())
+
+    def test_file_without_a_rules_section_changes_nothing(self) -> None:
+        self._write_rules("# Project Rules\n\n## 1. Overview\n\n- R1 [must] not a rule here\n")
+        self.tracker.add(make_issue(443, ["ticket", "ready-for-agent"], issue_body()))
+        started = self._json(self._cli(["start-ticket", "42", "443"]))
+        self.assertEqual((started["status"], started["rules"]), ("ok", []))
+        self._ticket(443, "src/a.py")
+        gated = self._json(self._cli(["gate-ticket", "42", "443"]))
+        self.assertEqual((gated["status"], gated["review_rules"]), ("pass", []))
+        wt = self.repo / ".bong" / "worktrees" / "ticket-443"
+        self._write_review(443, "PASS", self._head(wt), "Rules: none")
+        self.assertEqual(self._json(self._cli(["land-ticket", "42", "443"]))["status"], "merged")
+
+    def test_load_rules_without_a_file_is_empty(self) -> None:
+        self.assertEqual(bong_flow.load_rules(self.repo), {"rules": [], "errors": [], "warnings": []})
+
+    def test_close_wave_skips_a_ticket_whose_review_lost_the_rule_id(self) -> None:
+        wt = self._gated_ticket(421)
+        self._write_review(421, "PASS", self._head(wt), "Rules: R3 ok")
+        self.assertEqual(self._cli(["land-ticket", "42", "421"]).exit_code, 0)
+        self._write_review(421, "PASS", self._head(wt), "Rules: none")
+        result = self._cli(["close-wave", "42", "421"])
+        out = self._json(result)
+        self.assertEqual(result.exit_code, 1)
+        self.assertEqual(out["closed"], [])
+        self.assertEqual(out["skipped"][0]["ticket"], 421)
+        self.assertIn("does not list required rule R3", out["skipped"][0]["reason"])
+        self.assertEqual(self.tracker.closed, [])
+
+    def test_close_wave_refuses_a_broken_rules_file_before_the_spec_checks(self) -> None:
+        self._write_rules(rules_doc("- R1 [must] a", "- R1 [must] b"))
+        out = self._json(self._cli(["close-wave", "42", "441"]))
+        self.assertEqual((out["status"], out["stage"]), ("fail", "rules"))
+        self.assertFalse((self.repo / ".bong" / "worktrees" / "spec-42").exists())
+
+    def test_resume_offers_review_until_the_rule_is_listed(self) -> None:
+        wt = self._gated_ticket(431)
+        self._write_review(431, "PASS", self._head(wt), "Rules: none")
+        rows = {row["number"]: row for row in self._json(self._cli(["resume", "--parent", "42"]))["tickets"]}
+        self.assertEqual(rows[431]["action"], "review")
+        self._write_review(431, "PASS", self._head(wt), "Rules: R3 ok")
+        rows = {row["number"]: row for row in self._json(self._cli(["resume", "--parent", "42"]))["tickets"]}
+        self.assertEqual(rows[431]["action"], "land")
+
+    def test_resume_loads_the_rules_once_for_all_tickets(self) -> None:
+        self._gated_ticket(432)
+        self.tracker.add(make_issue(433, ["ticket", "ready-for-agent"], issue_body()))
+        with mock.patch.object(bong_flow, "load_rules", wraps=bong_flow.load_rules) as spy:
+            self.assertEqual(self._cli(["resume", "--parent", "42"]).exit_code, 0)
+        self.assertEqual(spy.call_count, 1)
 
 
 class TestCli(unittest.TestCase):

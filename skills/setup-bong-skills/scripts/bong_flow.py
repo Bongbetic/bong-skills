@@ -26,6 +26,7 @@ from bong_common import (
     BONG_VERSION,
     DEFAULT_CONFIG_PATH,
     DEFAULT_STATE_PATH,
+    HANDOFFS_DIR,
     add_common_args,
     checks_evidence_path,
     emit,
@@ -34,6 +35,7 @@ from bong_common import (
     load_config,
     load_state,
     parse_review_evidence,
+    patterns_overlap,
     review_evidence_path,
     review_head_matches,
     run_cmd,
@@ -47,8 +49,17 @@ START_STATES = frozenset({"ready-for-agent", "in-progress"})
 WARNED_PATHS = ("AGENTS.md", "docs/rules.md", ".bong/scripts", ".bong/config.json")
 OK_STATUSES = frozenset({"ok", "pass", "merged"})
 EMPTY_VERIFICATION = frozenset({"", "none", "-", "n/a"})
+RULES_RELPATH = "docs/rules.md"
+RULE_LIMIT = 30
+RULE_TEXT_LIMIT = 160
+RULE_LEVELS = ("must", "should")
 _VERIFICATION_RE = re.compile(r"^[ \t]*(?:-[ \t]*)?Verification:[ \t]*(.*?)[ \t]*$", re.IGNORECASE | re.MULTILINE)
 _CRITERION_RE = re.compile(r"^[ \t]*-[ \t]*\[[ xX]\][ \t]*(.+?)[ \t]*$", re.MULTILINE)
+_RULES_HEADING_RE = re.compile(r"^##\s+(?:\d+\.\s+)?rules$", re.IGNORECASE)
+_RULE_HEAD_RE = re.compile(r"^(\S+)\s+\[([^\]]*)\]\s*(.*)$")
+_RULE_ID_RE = re.compile(r"R[0-9]+")
+_APPLIES_MARK = " | applies:"
+_CHECK_MARK = " | check:"
 
 
 def _num(value: str) -> int:
@@ -85,6 +96,219 @@ def parse_verification(body: str) -> str:
 def parse_acceptance_criteria(body: str) -> list[str]:
     """Text of every '- [ ]' and '- [x]' checkbox line in the body, in order."""
     return [match.group(1) for match in _CRITERION_RE.finditer(body)]
+
+
+def _error(line: int, code: str, message: str) -> dict[str, Any]:
+    return {"line": line, "code": code, "message": message}
+
+
+def _visible_lines(text: str) -> list[str]:
+    """Each line with its HTML comment text removed; a line inside a comment becomes empty."""
+    visible: list[str] = []
+    in_comment = False
+    for line in text.splitlines():
+        kept = ""
+        rest = line
+        while True:
+            if in_comment:
+                end = rest.find("-->")
+                if end < 0:
+                    break
+                rest = rest[end + len("-->"):]
+                in_comment = False
+                continue
+            start = rest.find("<!--")
+            if start < 0:
+                kept += rest
+                break
+            kept += rest[:start]
+            rest = rest[start + len("<!--"):]
+            in_comment = True
+        visible.append(kept)
+    return visible
+
+
+def _globs(text: str) -> list[str]:
+    return [glob.strip() for glob in text.split(",") if glob.strip()]
+
+
+def _malformed_reason(
+    match: re.Match[str] | None, has_applies: bool, applies: list[str], has_check: bool, check: str
+) -> str:
+    """Why a rule line cannot be read, or '' when it can."""
+    if has_check and _APPLIES_MARK in check:
+        return "applies must come before check"
+    if has_check and not check:
+        return "check names no command"
+    if has_applies and not applies:
+        return "applies names no glob"
+    if match is None:
+        return "expected '- R<n> [must|should] <text>'"
+    if not match.group(3).strip():
+        return "rule text is empty"
+    return ""
+
+
+def _field_errors(line: int, rule_id: str, level: str, text: str) -> list[dict[str, Any]]:
+    found: list[dict[str, Any]] = []
+    if not _RULE_ID_RE.fullmatch(rule_id):
+        found.append(_error(line, "bad-id", f"rule id {rule_id!r} must be R followed by digits"))
+    if level not in RULE_LEVELS:
+        found.append(_error(line, "bad-level", f"rule {rule_id} level {level!r} must be must or should"))
+    if len(text) > RULE_TEXT_LIMIT:
+        message = f"rule {rule_id} text is {len(text)} characters; the limit is {RULE_TEXT_LIMIT}"
+        found.append(_error(line, "text-too-long", message))
+    return found
+
+
+def _parse_rule_line(body: str, line: int, errors: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """One rule from the text after '- '. A line that cannot be read adds a malformed-rule error and gives None."""
+    head, has_check, check_text = body.partition(_CHECK_MARK)
+    text_part, has_applies, applies_text = head.partition(_APPLIES_MARK)
+    applies = _globs(applies_text)
+    check = check_text.strip()
+    match = _RULE_HEAD_RE.match(text_part.strip())
+    reason = _malformed_reason(match, bool(has_applies), applies, bool(has_check), check)
+    if reason or match is None:
+        errors.append(_error(line, "malformed-rule", f"{reason}: {body.strip()}"))
+        return None
+    rule_id, level, text = match.group(1), match.group(2), match.group(3).strip()
+    errors.extend(_field_errors(line, rule_id, level, text))
+    return {"id": rule_id, "level": level, "text": text, "applies": applies, "check": check, "line": line}
+
+
+def _duplicate_errors(rules: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    first_line: dict[str, int] = {}
+    found: list[dict[str, Any]] = []
+    for rule in rules:
+        rule_id, line = rule["id"], rule["line"]
+        if rule_id in first_line:
+            message = f"rule {rule_id} is already defined on line {first_line[rule_id]}; line {line} repeats it"
+            found.append(_error(line, "duplicate-id", message))
+        else:
+            first_line[rule_id] = line
+    return found
+
+
+def parse_rules(text: str) -> dict[str, Any]:
+    """Rules of every '## Rules' section, with the errors and warnings found. HTML comments are ignored."""
+    rules: list[dict[str, Any]] = []
+    errors: list[dict[str, Any]] = []
+    in_rules = False
+    for line_no, line in enumerate(_visible_lines(text), start=1):
+        stripped = line.strip()
+        if stripped.startswith("## "):
+            in_rules = _RULES_HEADING_RE.match(stripped) is not None
+        elif in_rules and stripped.startswith("- "):
+            rule = _parse_rule_line(stripped[2:], line_no, errors)
+            if rule is not None:
+                rules.append(rule)
+    errors.extend(_duplicate_errors(rules))
+    if len(rules) > RULE_LIMIT:
+        message = f"{len(rules)} rules; the limit is {RULE_LIMIT}"
+        errors.append(_error(rules[RULE_LIMIT]["line"], "too-many-rules", message))
+    message = "a check on a should rule is not enforced; only must checks run"
+    warnings = [
+        _error(rule["line"], "should-with-check", f"rule {rule['id']}: {message}")
+        for rule in rules
+        if rule["level"] == "should" and rule["check"]
+    ]
+    errors.sort(key=lambda item: item["line"])
+    return {"rules": rules, "errors": errors, "warnings": warnings}
+
+
+def load_rules(repo_root: Path) -> dict[str, Any]:
+    """Parsed <repo_root>/docs/rules.md, the main checkout's file. Without the file there are no rules."""
+    path = repo_root / RULES_RELPATH
+    if not path.is_file():
+        return parse_rules("")
+    return parse_rules(path.read_text(encoding="utf-8", errors="replace"))
+
+
+def _rule_globs_cover(applies: list[str], touches: list[str]) -> bool:
+    """True when a rule's globs and the Touches can match a common path.
+
+    Plain glob overlap, not paths_conflict: its exclusive groups would make a rule on package-lock.json
+    apply to a ticket that touches yarn.lock.
+    """
+    return any(patterns_overlap(glob, touch) for glob in applies for touch in touches)
+
+
+def applying_rules(rules: list[dict[str, Any]], touches: list[str]) -> list[dict[str, Any]]:
+    """The rules that apply to Touches: every rule without applies, and each rule whose globs cover a path."""
+    return [rule for rule in rules if not rule["applies"] or _rule_globs_cover(rule["applies"], touches)]
+
+
+def _applying_must(parsed: dict[str, Any], touches: list[str]) -> list[dict[str, Any]]:
+    must = [rule for rule in parsed["rules"] if rule["level"] == "must"]
+    return applying_rules(must, touches)
+
+
+def _ticket_applying_must(
+    config: dict[str, Any], repo_root: Path, ticket: int, parsed: dict[str, Any]
+) -> list[dict[str, Any]]:
+    """Must rules that apply to a ticket. Its issue is read only when the rules file has a must rule."""
+    if not any(rule["level"] == "must" for rule in parsed["rules"]):
+        return []
+    issue = bong_tracker.ticket_view(config, repo_root, str(ticket))
+    return _applying_must(parsed, bong_tracker._extract_touches_from_issue(issue))
+
+
+def _first_rules_error(parsed: dict[str, Any]) -> str:
+    first = parsed["errors"][0]
+    return f"{RULES_RELPATH} line {first['line']}: {first['message']}"
+
+
+def _rules_file_problems(parsed: dict[str, Any]) -> list[str]:
+    return [_first_rules_error(parsed)] if parsed["errors"] else []
+
+
+def _rule_check_cmds(applied: list[dict[str, Any]]) -> list[tuple[str, str]]:
+    """(name, command) for each applying must rule with a check. The name is rule:<id>."""
+    return [(f"rule:{rule['id']}", rule["check"]) for rule in applied if rule["check"]]
+
+
+def _failed_rule_ids(failed: list[dict[str, Any]]) -> list[str]:
+    return [item["name"][len("rule:"):] for item in failed if item["name"].startswith("rule:")]
+
+
+def _passed_check_names(repo_root: Path, ticket: int) -> set[str] | None:
+    """Names of the passing results in a ticket's checks evidence; None when that file cannot be read."""
+    try:
+        record = json.loads(checks_evidence_path(repo_root, ticket).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    results = record.get("results") if isinstance(record, dict) else None
+    if not isinstance(results, list):
+        return None
+    return {item.get("name") for item in results if isinstance(item, dict) and item.get("exit") == 0}
+
+
+def _rule_result_problems(repo_root: Path, ticket: int, applied: list[dict[str, Any]]) -> list[str]:
+    """A must rule with a check needs a passing rule:<id> result. A rule added after the gate has none."""
+    checked = [rule["id"] for rule in applied if rule["check"]]
+    passed = _passed_check_names(repo_root, ticket) if checked else set()
+    if passed is None:
+        return []  # evidence_problems already reports an unreadable checks file
+    name = f"{HANDOFFS_DIR}/{checks_evidence_path(repo_root, ticket).name}"
+    return [
+        f"checks file {name} has no passing rule:{rule_id} result; the rules changed after the gate ran, "
+        "rerun gate-ticket"
+        for rule_id in checked
+        if f"rule:{rule_id}" not in passed
+    ]
+
+
+def _ticket_evidence_problems(
+    repo_root: Path, ticket: int, head: str, parsed: dict[str, Any], applied: list[dict[str, Any]]
+) -> list[str]:
+    """Everything that blocks landing or closing a ticket at head: the rules file, the evidence and rule results."""
+    required = [rule["id"] for rule in applied]
+    return (
+        _rules_file_problems(parsed)
+        + evidence_problems(repo_root, ticket, head, required)
+        + _rule_result_problems(repo_root, ticket, applied)
+    )
 
 
 def _load_valid_config(config_path: str, repo_root: Path) -> dict[str, Any]:
@@ -164,11 +388,22 @@ def _path_warnings(repo_root: Path) -> list[str]:
     return warnings
 
 
+def _rules_check(repo_root: Path) -> dict[str, str]:
+    try:
+        parsed = load_rules(repo_root)
+    except OSError as exc:
+        return _check("rules", "fail", str(exc))
+    if parsed["errors"]:
+        return _check("rules", "fail", f"{_first_rules_error(parsed)} ({len(parsed['errors'])} error(s))")
+    return _check("rules", "ok", f"{len(parsed['rules'])} rules")
+
+
 def preflight(need: int, config_path: str, repo_root: Path) -> dict[str, Any]:
-    """Start-up checks for a skill: scripts version, config, remote lock, tracker auth and Herdr."""
+    """Start-up checks for a skill: scripts version, config, rules, remote lock, tracker auth and Herdr."""
     checks = [_version_check(need)]
     config, config_check = _load_config_check(config_path, repo_root)
     checks.append(config_check)
+    checks.append(_rules_check(repo_root))
     if config is None:
         checks.extend(_check(name, "skipped", "needs a readable config") for name in ("remote", "auth", "herdr"))
     else:
@@ -272,6 +507,7 @@ def _ticket_facts(
     parent: int,
     issue: dict[str, Any],
     by_num: dict[int, dict[str, Any]],
+    parsed: dict[str, Any],
 ) -> dict[str, Any]:
     number = bong_tracker._issue_num(issue)
     state = _workflow_state(bong_tracker._extract_labels(issue))
@@ -289,7 +525,10 @@ def _ticket_facts(
     }
     if state == "in-review":
         head = _head_or_none(repo_root, number)
-        facts["evidence_ok"] = head is not None and not evidence_problems(repo_root, number, head)
+        applied = _applying_must(parsed, bong_tracker._extract_touches_from_issue(issue))
+        facts["evidence_ok"] = head is not None and not _ticket_evidence_problems(
+            repo_root, number, head, parsed, applied
+        )
         facts["review_blocked"] = _review_blocked_for(repo_root, number, head)
     if state == "ready-for-agent":
         facts["blockers_closed"] = _blockers_closed(issue, by_num, config, repo_root)
@@ -312,9 +551,10 @@ def resume(config: dict[str, Any], repo_root: Path, parent: int, state_path: str
         if bong_tracker._extract_parent_from_issue(issue) == parent and bong_tracker._issue_state(issue) != "closed"
     ]
     state_data = load_state(state_path, repo_root)
+    parsed = load_rules(repo_root)
     rows: list[dict[str, Any]] = []
     for issue in sorted(children, key=bong_tracker._issue_num):
-        facts = _ticket_facts(config, repo_root, parent, issue, by_num)
+        facts = _ticket_facts(config, repo_root, parent, issue, by_num, parsed)
         number = bong_tracker._issue_num(issue)
         rows.append(
             {
@@ -349,6 +589,10 @@ def start_ticket(
     refusal = _start_refusal(_workflow_state(bong_tracker._extract_labels(issue)), touches)
     if refusal:
         return {"status": "fail", "ticket": ticket, "parent": parent, "reason": refusal}
+    parsed = load_rules(repo_root)
+    if parsed["errors"]:
+        return {"status": "fail", "ticket": ticket, "parent": parent, "reason": _first_rules_error(parsed)}
+    applied = _applying_must(parsed, touches)
 
     bong_worktree.prepare_spec(str(parent), None, config_path, repo_root)
     wt = bong_worktree.create_ticket_worktree(str(parent), str(ticket), repo_root)
@@ -371,7 +615,7 @@ def start_ticket(
         "touches": touches,
         "verification": parse_verification(body),
         "acceptance_criteria": parse_acceptance_criteria(body),
-        "rules": [],
+        "rules": [{"id": rule["id"], "text": rule["text"]} for rule in applied],
     }
 
 
@@ -432,6 +676,10 @@ def gate_ticket(
         return _gate_fail(
             **ctx, stage="touches", reason="the issue has no Touches", violations=[], protected_violations=[]
         )
+    parsed = load_rules(repo_root)
+    if parsed["errors"]:
+        return _gate_fail(**ctx, stage="rules", reason=_first_rules_error(parsed))
+    applied = _applying_must(parsed, touches)
     try:
         bong_worktree.verify_touches(parent, ticket, touches, repo_root)
     except bong_worktree.WorktreeError as err:
@@ -449,12 +697,27 @@ def gate_ticket(
             reason="ticket worktree has uncommitted changes; commit them, then rerun gate-ticket",
         )
 
+    if _rev_count(repo_root, bong_worktree._spec_branch(parent), bong_worktree._ticket_branch(ticket)) == 0:
+        reason = "ticket branch has no commits; nothing to review"
+        return _gate_fail(**ctx, stage="no-commits", reason=reason)
+
     record = bong_worktree.run_checks(
-        parent, ticket, repo_root, config_path=config_path, extra_cmds=[verification] if verification else None
+        parent,
+        ticket,
+        repo_root,
+        config_path=config_path,
+        extra_cmds=[verification] if verification else None,
+        named_cmds=_rule_check_cmds(applied),
     )
     if record["status"] != "pass":
         failed = _failed_results(record)
-        return _gate_fail(**ctx, stage="checks", reason=_checks_reason(record, failed), failed=failed)
+        return _gate_fail(
+            **ctx,
+            stage="checks",
+            reason=_checks_reason(record, failed),
+            failed=failed,
+            failed_rules=_failed_rule_ids(failed),
+        )
 
     bong_tracker.ticket_state(config, repo_root, str(ticket), "in-review")
     return {
@@ -463,14 +726,21 @@ def gate_ticket(
         "head_sha": record["head_sha"],
         "evidence_path": record["evidence_path"],
         "review_path": str(review_evidence_path(repo_root, ticket)),
+        "review_rules": [rule["id"] for rule in applied],
     }
 
 
 def land_ticket(
     config: dict[str, Any], repo_root: Path, parent: int, ticket: int, config_path: str
 ) -> dict[str, Any]:
-    """Merge the ticket into the spec worktree when its evidence is valid at the current head. Never closes."""
-    problems = evidence_problems(repo_root, ticket, ticket_head_sha(repo_root, ticket))
+    """Merge the ticket into the spec worktree when its evidence and rules are valid at head. Never closes."""
+    parsed = load_rules(repo_root)
+    try:
+        applied = _ticket_applying_must(config, repo_root, ticket, parsed)
+    except (RuntimeError, ValueError, OSError) as exc:
+        reason = f"cannot read ticket #{ticket} for its Touches: {_one_line(exc)}"
+        return {"status": "refused", "ticket": ticket, "problems": [reason]}
+    problems = _ticket_evidence_problems(repo_root, ticket, ticket_head_sha(repo_root, ticket), parsed, applied)
     if problems:
         return {"status": "refused", "ticket": ticket, "problems": problems}
     try:
@@ -479,7 +749,7 @@ def land_ticket(
         return {"status": err.status, "ticket": ticket, "error": str(err), **err.fields}
 
 
-def _not_closable(repo_root: Path, parent: int, ticket: int) -> str:
+def _not_closable(config: dict[str, Any], repo_root: Path, parent: int, ticket: int, parsed: dict[str, Any]) -> str:
     """Why a ticket must not be closed by close-wave; '' when it may be."""
     t_br = bong_worktree._ticket_branch(ticket)
     s_br = bong_worktree._spec_branch(parent)
@@ -487,7 +757,12 @@ def _not_closable(repo_root: Path, parent: int, ticket: int) -> str:
         return f"branch {t_br} does not exist; nothing to verify"
     if not _is_ancestor(repo_root, t_br, s_br):
         return f"branch {t_br} is not merged into {s_br}"
-    return "; ".join(evidence_problems(repo_root, ticket, ticket_head_sha(repo_root, ticket)))
+    try:
+        applied = _ticket_applying_must(config, repo_root, ticket, parsed)
+    except (RuntimeError, ValueError, OSError) as exc:
+        return f"cannot read ticket #{ticket} for its Touches: {_one_line(exc)}"
+    head = ticket_head_sha(repo_root, ticket)
+    return "; ".join(_ticket_evidence_problems(repo_root, ticket, head, parsed, applied))
 
 
 def _cleanup_closed(repo_root: Path, parent: int, ticket: int, state_path: str) -> str:
@@ -510,6 +785,9 @@ def close_wave(
     state_path: str,
 ) -> dict[str, Any]:
     """Run the spec checks once; on pass close each merged ticket with valid evidence, clean up and reset."""
+    parsed = load_rules(repo_root)
+    if parsed["errors"]:
+        return {"status": "fail", "stage": "rules", "reason": _first_rules_error(parsed)}
     spec = bong_worktree.run_checks(parent, None, repo_root, config_path=config_path, spec=True)
     if spec["status"] != "pass":
         failed = _failed_results(spec)
@@ -520,7 +798,7 @@ def close_wave(
     close_errors: list[dict[str, Any]] = []
     comment_tail = f"spec checks pass at {spec['head_sha'][:12]}."
     for ticket in tickets:
-        reason = _not_closable(repo_root, parent, ticket)
+        reason = _not_closable(config, repo_root, parent, ticket, parsed)
         if reason:
             skipped.append({"ticket": ticket, "reason": reason})
             continue
@@ -553,6 +831,25 @@ def release_ticket(config: dict[str, Any], repo_root: Path, ticket: int, to: str
     return {"status": "ok", "ticket": ticket, "state": to}
 
 
+def _public_rule(rule: dict[str, Any]) -> dict[str, Any]:
+    return {key: rule[key] for key in ("id", "level", "text", "applies", "check")}
+
+
+def rules_listing(repo_root: Path, touches: list[str] | None, lint: bool) -> dict[str, Any]:
+    """The rules of docs/rules.md, only those that apply to touches when given; lint reports errors instead."""
+    parsed = load_rules(repo_root)
+    if lint:
+        status = "fail" if parsed["errors"] else "ok"
+        return {
+            "status": status,
+            "count": len(parsed["rules"]),
+            "errors": parsed["errors"],
+            "warnings": parsed["warnings"],
+        }
+    listed = parsed["rules"] if touches is None else applying_rules(parsed["rules"], touches)
+    return {"count": len(listed), "rules": [_public_rule(rule) for rule in listed]}
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="bong-skills composite workflow commands")
     add_common_args(parser)
@@ -583,12 +880,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_rel.add_argument("ticket", help="Child ticket issue number")
     p_rel.add_argument("--to", required=True, choices=["ready-for-agent", "blocked"])
     p_rel.add_argument("--reason", default=None, help="Comment to post on the ticket")
+
+    p_rules = sub.add_parser("rules", help="List the project rules in docs/rules.md, or lint them")
+    p_rules.add_argument(
+        "--touches", nargs="+", default=None, metavar="PATTERN", help="Only the rules that apply to these Touches"
+    )
+    p_rules.add_argument("--lint", action="store_true", help="Report rule errors and warnings; fails on any error")
     return parser
 
 
 def _run(args: argparse.Namespace, repo_root: Path) -> dict[str, Any]:
     if args.command == "preflight":
         return preflight(args.need, args.config, repo_root)
+    if args.command == "rules":
+        return rules_listing(repo_root, args.touches, args.lint)
     config = _load_valid_config(args.config, repo_root)
     if args.command == "release-ticket":
         return release_ticket(config, repo_root, _num(args.ticket), args.to, args.reason)
