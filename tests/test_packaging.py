@@ -1,12 +1,77 @@
 #!/usr/bin/env python3
-"""Tests for the repository layout: skill frontmatter and instruction symlinks."""
+"""Tests for the repository layout, the skill checker, drift between documents and scripts, and output shape."""
 
 from __future__ import annotations
 
+import json
 import re
+import shutil
 import unittest
+from pathlib import Path
+from unittest import mock
 
-from helpers import REPO_ROOT
+# helpers puts the scripts directory on sys.path; import it before the scripts and the checker.
+from helpers import REPO_ROOT, make_repo, run_cli
+import bong_flow
+import bong_tracker
+import check_skill
+
+SKILLS_DIR = REPO_ROOT / "skills"
+SCRIPT_DIR = SKILLS_DIR / "setup-bong-skills" / "scripts"
+TEMPLATES_DIR = SKILLS_DIR / "setup-bong-skills" / "templates"
+CONFIG_TEMPLATE = TEMPLATES_DIR / "config.example.json"
+SKILL_FILES = sorted(SKILLS_DIR.glob("*/SKILL.md"))
+REFERENCE_FILES = sorted(SKILLS_DIR.glob("*/references/*.md"))
+DOC_FILES = [REPO_ROOT / "README.md", *sorted(p for p in TEMPLATES_DIR.iterdir() if p.is_file()), *REFERENCE_FILES]
+
+# Config keys that no script reads by name. Each entry says who reads it, or why it is listed.
+AGENT_READ_KEYS = {
+    "context7.enabled",  # agents check it before each Context7 lookup (references/context7.md, interview.md)
+}
+UNREAD_KEYS = {
+    # Nothing reads it yet: references/context7.md hard-codes `npx ctx7@latest`. Listed so the gap stays visible.
+    "context7.cmd",
+}
+ITERATED_MAPS = {"checks"}  # bong_worktree.py runs every entry of the checks map, so its names are not literals
+REMOVED_KEYS = ("spawn", "readonly")
+# bong_common.py is a library the scripts import, not a command. A call with only --help names no subcommand.
+LIBRARY_SCRIPTS = {"bong_common.py"}
+
+RULES_FIXTURE = """# Rules
+
+## Rules
+
+- R1 [must] Domain code never imports UI | applies: src/domain/**
+- R2 [should] Keep commits small
+"""
+
+
+def _read(path: Path) -> str:
+    return path.read_text(encoding="utf-8")
+
+
+def _config_paths(node: dict, prefix: str = "") -> list[str]:
+    paths: list[str] = []
+    for key, value in node.items():
+        if isinstance(value, dict):
+            paths.extend(_config_paths(value, f"{prefix}{key}."))
+        else:
+            paths.append(f"{prefix}{key}")
+    return paths
+
+
+def _command_problems(text: str) -> list[tuple[str, str]]:
+    """The checker's command check (check_skill.check_commands) without two false positives."""
+    problems: list[tuple[str, str]] = []
+    for call in check_skill.find_calls(text):
+        if call.script in LIBRARY_SCRIPTS or call.args == ["--help"]:
+            continue
+        problems.extend(("command", f"'{call.text}': {problem}") for problem in check_skill.split_call(call)[2])
+    return problems
+
+
+def _has_literal(scripts: str, name: str) -> bool:
+    return re.search(rf"[\"']{re.escape(name)}[\"']", scripts) is not None
 
 
 class TestRepoSkillPackaging(unittest.TestCase):
@@ -35,6 +100,119 @@ class TestRepoSkillPackaging(unittest.TestCase):
 
         self.assertEqual((REPO_ROOT / "CLAUDE.md").resolve(), (REPO_ROOT / "AGENTS.md").resolve())
         self.assertEqual((REPO_ROOT / ".claude" / "skills").resolve(), skills_dir.resolve())
+
+
+class TestSkillChecker(unittest.TestCase):
+    def test_every_skill_passes_the_checker(self) -> None:
+        self.assertEqual(len(SKILL_FILES), 6)
+        for path in SKILL_FILES:
+            with self.subTest(skill=path.parent.name):
+                self.assertEqual(check_skill.check_skill_file(path), [])
+
+    def test_descriptions_total_within_the_limit(self) -> None:
+        # --all runs check_descriptions_total over the six bundled descriptions and prints its verdict.
+        result = run_cli(check_skill, ["--all"])
+        self.assertEqual(result.exit_code, 0, result.stdout)
+        self.assertIn("ok: bundled descriptions within 1200 characters in total", result.stdout)
+
+
+class TestDocumentDrift(unittest.TestCase):
+    def test_documents_name_only_existing_subcommands_and_flags(self) -> None:
+        self.assertTrue(check_skill.find_calls(_read(REPO_ROOT / "README.md")), "README names no script call")
+        for path in DOC_FILES:
+            with self.subTest(doc=path.relative_to(REPO_ROOT).as_posix()):
+                self.assertEqual(_command_problems(_read(path)), [])
+
+    def test_documents_name_only_standard_labels(self) -> None:
+        for path in DOC_FILES:
+            with self.subTest(doc=path.relative_to(REPO_ROOT).as_posix()):
+                self.assertEqual(check_skill.check_labels(_read(path)), [])
+
+    def test_readme_standard_label_list_equals_the_scripts_list(self) -> None:
+        line = next(
+            (text for text in _read(REPO_ROOT / "README.md").splitlines() if text.startswith("Standard labels")),
+            "",
+        )
+        self.assertTrue(line, "README has no line that starts with 'Standard labels'")
+        readme_labels = re.findall(r"`([^`]+)`", line)
+        script_labels = [name for name, _, _ in bong_tracker.STANDARD_LABELS]
+        self.assertEqual(sorted(readme_labels), sorted(script_labels))
+
+
+class TestDocumentBudgets(unittest.TestCase):
+    def test_setup_agents_template_is_within_budget(self) -> None:
+        size = len((TEMPLATES_DIR / "AGENTS.md").read_bytes())
+        self.assertLessEqual(size, 2200, f"templates/AGENTS.md is {size} bytes, budget 2200")
+
+    def test_protocol_reference_is_within_budget(self) -> None:
+        path = SKILLS_DIR / "setup-bong-skills" / "references" / "protocol.md"
+        size = len(path.read_bytes())
+        self.assertLessEqual(size, 5200, f"protocol.md is {size} bytes, budget 5200")
+
+
+class TestConfigTemplateKeys(unittest.TestCase):
+    def test_every_config_key_is_read_by_a_script_or_listed(self) -> None:
+        config = json.loads(_read(CONFIG_TEMPLATE))
+        scripts = "\n".join(_read(p) for p in sorted(SCRIPT_DIR.glob("*.py")))
+        for path in _config_paths(config):
+            with self.subTest(key=path):
+                if path in AGENT_READ_KEYS or path in UNREAD_KEYS:
+                    continue
+                head = path.split(".")[0]
+                name = head if head in ITERATED_MAPS else path.rsplit(".", 1)[-1]
+                self.assertTrue(_has_literal(scripts, name), f"no script reads config key {path}")
+
+    def test_removed_config_keys_are_not_in_the_template(self) -> None:
+        names = {path.rsplit(".", 1)[-1] for path in _config_paths(json.loads(_read(CONFIG_TEMPLATE)))}
+        for removed in REMOVED_KEYS:
+            self.assertNotIn(removed, names)
+
+
+class TestCompactOutput(unittest.TestCase):
+    def test_rules_listing_is_one_compact_line_and_pretty_on_request(self) -> None:
+        repo = make_repo()
+        self.addCleanup(shutil.rmtree, repo, ignore_errors=True)
+        # The rules command reads no config; a minimal file only shows the repository has one.
+        (repo / ".bong" / "config.json").write_text('{"runtime": {"mode": "single"}}\n', encoding="utf-8")
+        (repo / "docs").mkdir()
+        (repo / "docs" / "rules.md").write_text(RULES_FIXTURE, encoding="utf-8")
+        with mock.patch.object(bong_flow, "find_repo_root", return_value=repo):
+            compact = run_cli(bong_flow, ["rules"])
+            pretty = run_cli(bong_flow, ["--pretty", "rules"])
+
+        self.assertEqual(compact.exit_code, 0, compact.stderr)
+        self.assertEqual(compact.stdout, EXPECTED_COMPACT_RULES)
+        self.assertEqual(pretty.exit_code, 0, pretty.stderr)
+        self.assertEqual(pretty.stdout, EXPECTED_PRETTY_RULES)
+
+
+EXPECTED_COMPACT_RULES = (
+    '{"count":2,"rules":[{"id":"R1","level":"must","text":"Domain code never imports UI",'
+    '"applies":["src/domain/**"],"check":""},{"id":"R2","level":"should","text":"Keep commits small",'
+    '"applies":[],"check":""}]}\n'
+)
+EXPECTED_PRETTY_RULES = """{
+  "count": 2,
+  "rules": [
+    {
+      "id": "R1",
+      "level": "must",
+      "text": "Domain code never imports UI",
+      "applies": [
+        "src/domain/**"
+      ],
+      "check": ""
+    },
+    {
+      "id": "R2",
+      "level": "should",
+      "text": "Keep commits small",
+      "applies": [],
+      "check": ""
+    }
+  ]
+}
+"""
 
 
 if __name__ == "__main__":

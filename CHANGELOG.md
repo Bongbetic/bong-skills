@@ -7,17 +7,19 @@ All notable changes to bong-skills are listed here. The format follows [Keep a C
 ### Added
 
 - `bong_flow.py`, a composite script with `preflight`, `resume`, `start-ticket`, `gate-ticket`, `land-ticket`, `close-wave`, `release-ticket` and `rules`.
-- Project rules: `docs/rules.md` gets a `## Rules` section with one rule per line, `- R1 [must] text | applies: glob | check: command`.
-- `start-ticket` returns the text of each `must` rule that applies to the ticket, for the worker brief.
-- `gate-ticket` runs the `check` command of each applying rule and records the result in the checks file.
+- Project rules: `docs/rules.md` gets a `## Rules` section with one rule per line, `- R1 [must|should] text | applies: glob | check: command`.
+- `start-ticket` returns the issue body and the text of each `must` rule that applies to the ticket, for the worker brief.
+- `start-ticket` records the ticket's Touches and Verification; `start-ticket --refresh` replaces them with the issue's current values.
+- `gate-ticket` runs the `check` command of each applying `must` rule and records the result in the checks file.
 - `land-ticket` refuses a review whose `Rules:` line does not name every applying `must` rule.
 - `rules --lint` reports rule errors: duplicate ids, more than 30 rules, and rule text over 160 characters.
-- Evidence files per ticket: `ticket-<id>-checks.json` from `run-checks`, and `ticket-<id>-review.md` with the verdict; both count only at the ticket branch's current head commit.
+- Evidence files per ticket: `ticket-<id>-checks.json` written by `gate-ticket`, and `ticket-<id>-review.md` with the verdict; both count only at the ticket branch's current head commit.
 - `ticket-state <id> <state>` sets one workflow label and removes the other state labels in one call.
-- `lint-plan` checks a plan file for publish errors and runs no tracker command.
+- `lint-plan` checks a plan file for publish errors, including `blocker-cycle` errors, and runs no tracker command.
 - `finish-spec` pushes the spec branch, opens a pull request into the configured base branch and labels the parent issue `awaiting-merge`; the parent stays open.
 - `run-checks` in `bong_worktree.py` runs the configured checks and `--cmd` commands for one ticket or the spec, with `--only` and `--exclude` to select checks.
-- Shared reference files in `skills/setup-bong-skills/references/`: `protocol.md`, `host-tools.md` and `context7.md`.
+- `close-wave` refuses a spec worktree with uncommitted changes, including changes a spec check writes, and reports stage `spec-dirty`.
+- Reference files: `bong-orchestrate` reads `references/herdr.md` and `references/escalation.md`; setup reads `references/interview.md` on a first run. The shared files `protocol.md`, `host-tools.md` and `context7.md` are copied to `.bong/refs/`.
 - Principles in `templates/principles.md` have ids `P1` to `P26`; new principles P9 (compatibility and migrations), P10 (concurrency), P11 (change discipline) and P12 (agent conduct).
 - `tests/check_skill.py` checks each SKILL.md for unknown subcommands and flags, removed config keys, invented labels, missing reference files, the size budget, the `Use when` description and the must-keep rules.
 - Continuous integration in `.github/workflows/test.yml` runs the unit tests, the CLI help commands and the skill checker self-test on Python 3.10 and the newest Python 3.
@@ -25,7 +27,16 @@ All notable changes to bong-skills are listed here. The format follows [Keep a C
 
 ### Changed
 
-- `ticket-close --verified` refuses unless the ticket's checks and review evidence pass for its head commit; a ticket with no code branch needs `--no-evidence "<reason>"`, and the reason goes into the closing comment.
+- All six skills are rewritten: shorter text, a `Use when` description, a `bong_flow.py preflight --need 2` first step, and the rules each one must keep.
+- `ticket-close --verified` enforces project rules and refuses unless the ticket's checks and review evidence pass for its head commit. A ticket with no code branch needs `--no-evidence "<reason>"`, and the reason goes into the closing comment.
+- Only checks evidence written by `gate-ticket` on a clean worktree counts; a checks file from a direct `run-checks` does not.
+- `land-ticket` rechecks Touches and merges exactly the reviewed commit; when the ticket branch has moved since the review, it refuses with `head_moved`.
+- Protected paths now include `CLAUDE.md`, `.bong/scripts/` and `.bong/refs/`, besides the rules, principles, `AGENTS.md` and `.bong/config.json`.
+- `ticket-state` also removes `needs-triage`.
+- `resume` sends a ticket whose checks are stale or invalid back to the gate (action `gate`).
+- The Advisor is consulted once per ticket unless `--force` is given; two unanswered consultations lead to human escalation.
+- `spawn` refuses a live pane name recorded for another role or working directory.
+- The Advisor brief is a file, `ticket-<id>-advisor-brief.md`, not a prompt argument.
 - The pack no longer closes the parent spec issue; its pull request body says `Closes #<parent>`, so merging that pull request closes it.
 - Ticket merges (`merge-ticket` and `land-ticket`) run in the spec worktree; the pack never checks out a branch in the main checkout.
 - `e2e` runs once at the end of a spec, with `bong_worktree.py run-checks <parent> --spec`; `gate-ticket` and `close-wave` skip it.
@@ -37,7 +48,6 @@ All notable changes to bong-skills are listed here. The format follows [Keep a C
 - Config: the unused `roles.*.spawn` and `roles.researcher.readonly` keys are gone from the template, and the code ignores them if they are still present.
 - Check commands run without a shell: each command is split into arguments and run directly, so shell syntax such as pipes, `&&` and redirects needs `sh -c '...'`.
 - The Advisor is off unless `roles.advisor.enabled` is `true`; a config with no such key has it off.
-- Four skills are rewritten, `bong-plan`, `bong-review`, `bong-triage` and `bong-prototype`: shorter, with a `Use when` description, a preflight step and a must-keep rule check.
 
 ### Fixed
 
@@ -48,11 +58,18 @@ All notable changes to bong-skills are listed here. The format follows [Keep a C
 - An open issue with a workflow state label is no longer listed for triage unless it still carries `needs-triage` or `needs-grilling`.
 - A failed blocker link is reported in the `warnings` list of `publish-plan` output instead of being dropped.
 - `ticket-close` posts no comment when the close command fails.
+- Scripts run from inside a ticket worktree use the main checkout.
+- A Touches entry that is empty after normalising (`/`, `./`) matches no file instead of every file.
+- A plain directory at a ticket worktree path is refused; the path must be a registered worktree on the ticket branch.
+- A rule id listed twice on the `Rules:` line is refused.
+- A fenced `### Ticket` example in a plan is not published.
+- A rerun of `finish-spec` posts no second comment.
+- `ask` reports `blocked` when the agent stops at a dialog after the prompt.
 
 ### Upgrade notes
 
-- `BONG_VERSION` is 2. `bong-plan`, `bong-review`, `bong-triage` and `bong-prototype` run `bong_flow.py preflight --need 2` first; with older scripts they stop and say to run setup-bong-skills to upgrade.
-- Projects set up earlier must copy the new `scripts/*.py` into `.bong/scripts/` before those skills run.
+- `BONG_VERSION` is 2. All six skills run `bong_flow.py preflight --need 2` first; with older scripts they stop and say to run setup-bong-skills to upgrade.
+- Projects set up earlier: run `setup-bong-skills`. Its upgrade path copies the scripts and reference files, runs `ensure-labels`, adds new config keys and never overwrites `docs/rules.md` or `docs/principles.md`.
 - Check commands in `.bong/config.json` under `checks` that use shell syntax must be wrapped in `sh -c '...'`.
 - The Advisor needs `roles.advisor.enabled` set to `true`; configs without the key now have it off.
 - `docs/rules.md` has no rules until it has a `## Rules` section; run `bong_flow.py rules --lint` to check it.

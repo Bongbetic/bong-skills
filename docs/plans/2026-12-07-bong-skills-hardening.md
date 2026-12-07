@@ -226,7 +226,7 @@ Then T23: one real run of setup, plan and orchestrate on a throwaway repository.
 - [x] T17 Rewrite `bong-review`
 - [x] T18 Rewrite `bong-triage`
 - [x] T19 Rewrite `bong-prototype`
-- [ ] T20 Templates, README, AGENTS, drift and budget tests
+- [x] T20 Templates, README, AGENTS, drift and budget tests
 - [x] T21 CI, changelog, trigger eval list
 - [ ] T22 Owner: LICENSE and default model ids
 - [ ] T23 Owner: end-to-end run and token measurement
