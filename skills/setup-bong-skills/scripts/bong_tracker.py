@@ -1154,11 +1154,12 @@ def ticket_label(
 
 
 def ticket_state(config: dict[str, Any], repo_root: Path, ticket_id: str, state: str) -> dict[str, Any]:
-    """Set one workflow state label and remove the other state labels in one edit call."""
+    """Set one workflow state label and remove the other state labels and needs-triage in one edit call."""
     if state not in TICKET_STATE_LABELS:
         raise ValueError(f"Unknown ticket state {state!r}; expected one of {', '.join(TICKET_STATE_LABELS)}.")
     tid = validate_id(ticket_id)
-    others = [lbl for lbl in TICKET_STATE_LABELS if lbl != state]
+    # A ticket that has a state has been triaged, so needs-triage goes in the same edit.
+    others = [lbl for lbl in TICKET_STATE_LABELS if lbl != state] + ["needs-triage"]
     ticket_label(config, repo_root, tid, [state], others)
     return {"status": "ok", "issue": tid, "state": state}
 

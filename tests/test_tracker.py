@@ -557,6 +557,7 @@ class TestTrackerCommands(unittest.TestCase):
                 "--remove-label", "blocked",
                 "--remove-label", "needs-human",
                 "--remove-label", "needs-grilling",
+                "--remove-label", "needs-triage",
                 "-R", "Bongbetic/demo",
             ],
             "gitea": [
@@ -567,12 +568,13 @@ class TestTrackerCommands(unittest.TestCase):
                 "--remove-label", "blocked",
                 "--remove-label", "needs-human",
                 "--remove-label", "needs-grilling",
+                "--remove-label", "needs-triage",
                 "-R", "Bongbetic/demo",
             ],
             "gitlab": [
                 "glab", "issue", "update", "5",
                 "--label", "in-review",
-                "--unlabel", "ready-for-agent,in-progress,blocked,needs-human,needs-grilling",
+                "--unlabel", "ready-for-agent,in-progress,blocked,needs-human,needs-grilling,needs-triage",
                 "-R", "Bongbetic/demo",
             ],
         }

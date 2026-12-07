@@ -586,6 +586,45 @@ class TestRunChecks(_RepoTestCase):
         self.assertEqual(result["status"], "pass")
         self.assertEqual(self._evidence("ticket-101-checks.json")["results"][1]["name"], "rule:R3")
 
+    def test_exclude_skips_the_named_configured_check(self) -> None:
+        self._ticket("101")
+        self._write_config({"test": _py("import sys; sys.exit(0)"), "e2e": "false"})
+        result = bong_worktree.run_checks("42", "101", self.repo, exclude=["e2e"])
+        self.assertEqual(result["status"], "pass")
+        self.assertEqual([r["name"] for r in result["results"]], ["test"])
+
+    def test_cli_exclude_flag_skips_the_named_check(self) -> None:
+        self._ticket("101")
+        self._write_config({"test": _py("import sys; sys.exit(0)"), "e2e": "false"})
+        printed = self._printed(self._cli(["run-checks", "42", "101", "--exclude", "e2e"]))
+        self.assertEqual(printed["status"], "pass")
+        self.assertEqual([r["name"] for r in printed["results"]], ["test"])
+
+    def test_only_and_exclude_together_exclude_a_name_in_both(self) -> None:
+        self._ticket("101")
+        self._write_config({"test": _py("import sys; sys.exit(0)"), "lint": _py("import sys; sys.exit(0)"), "e2e": "false"})
+        argv = ["run-checks", "42", "101", "--only", "test", "e2e", "--exclude", "e2e"]
+        printed = self._printed(self._cli(argv))
+        self.assertEqual(printed["status"], "pass")
+        self.assertEqual([r["name"] for r in printed["results"]], ["test"])
+
+    def test_exclude_does_not_drop_named_or_extra_commands(self) -> None:
+        self._ticket("101")
+        self._write_config({"e2e": "false"})
+        pass_cmd = _py("import sys; sys.exit(0)")
+        result = bong_worktree.run_checks(
+            "42", "101", self.repo, exclude=["e2e"], extra_cmds=[pass_cmd], named_cmds=[("rule:R3", pass_cmd)]
+        )
+        self.assertEqual([r["name"] for r in result["results"]], ["rule:R3", "ticket"])
+        self.assertEqual(result["status"], "pass")
+
+    def test_spec_run_without_exclude_runs_e2e_and_fails(self) -> None:
+        self._write_config({"test": _py("import sys; sys.exit(0)"), "e2e": "false"})
+        result = self._cli(["run-checks", "42", "--spec"])
+        self.assertEqual(result.exit_code, 1)
+        printed = self._printed(result)
+        self.assertEqual([(r["name"], r["exit"]) for r in printed["results"]], [("test", 0), ("e2e", 1)])
+
     def test_uncommitted_changes_set_dirty_without_failing_the_checks(self) -> None:
         wt = self._ticket("101")
         (wt / "scratch.txt").write_text("wip\n", encoding="utf-8")

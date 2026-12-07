@@ -45,7 +45,7 @@ from bong_common import (
 )
 
 HUMAN_STATES = frozenset({"needs-human", "needs-grilling", "blocked"})
-START_STATES = frozenset({"ready-for-agent", "in-progress"})
+START_STATES = frozenset({"ready-for-agent", "in-progress", "in-review"})
 WARNED_PATHS = ("AGENTS.md", "docs/rules.md", ".bong/scripts", ".bong/config.json")
 OK_STATUSES = frozenset({"ok", "pass", "merged"})
 EMPTY_VERIFICATION = frozenset({"", "none", "-", "n/a"})
@@ -53,6 +53,10 @@ RULES_RELPATH = "docs/rules.md"
 RULE_LIMIT = 30
 RULE_TEXT_LIMIT = 160
 RULE_LEVELS = ("must", "should")
+# Configured checks that run only at the end of a spec (run-checks --spec with no --exclude), not at a gate or wave.
+END_ONLY_CHECKS = ("e2e",)
+GATE_NO_RUN_REASON = "no verification ran: every configured check is none and the ticket has no Verification command"
+CLOSE_NO_RUN_REASON = "no verification ran: every configured check is none; pass a command with --cmd"
 _VERIFICATION_RE = re.compile(r"^[ \t]*(?:-[ \t]*)?Verification:[ \t]*(.*?)[ \t]*$", re.IGNORECASE | re.MULTILINE)
 _CRITERION_RE = re.compile(r"^[ \t]*-[ \t]*\[[ xX]\][ \t]*(.+?)[ \t]*$", re.MULTILINE)
 _RULES_HEADING_RE = re.compile(r"^##\s+(?:\d+\.\s+)?rules$", re.IGNORECASE)
@@ -493,6 +497,8 @@ def next_action(facts: dict[str, Any]) -> str:
     if state == "in-progress":
         if not facts["worktree_exists"]:
             return "release"
+        if facts["review_blocked"]:
+            return "dispatch"
         if not facts["dirty"] and facts["ahead"] > 0:
             return "gate"
         return "dispatch"
@@ -523,13 +529,14 @@ def _ticket_facts(
         "ahead": worktree["ahead"],
         "blockers_closed": False,
     }
-    if state == "in-review":
+    if state in ("in-review", "in-progress"):
         head = _head_or_none(repo_root, number)
-        applied = _applying_must(parsed, bong_tracker._extract_touches_from_issue(issue))
-        facts["evidence_ok"] = head is not None and not _ticket_evidence_problems(
-            repo_root, number, head, parsed, applied
-        )
         facts["review_blocked"] = _review_blocked_for(repo_root, number, head)
+        if state == "in-review":
+            applied = _applying_must(parsed, bong_tracker._extract_touches_from_issue(issue))
+            facts["evidence_ok"] = head is not None and not _ticket_evidence_problems(
+                repo_root, number, head, parsed, applied
+            )
     if state == "ready-for-agent":
         facts["blockers_closed"] = _blockers_closed(issue, by_num, config, repo_root)
     return facts
@@ -574,7 +581,7 @@ def resume(config: dict[str, Any], repo_root: Path, parent: int, state_path: str
 
 def _start_refusal(state: str, touches: list[str]) -> str:
     if state not in START_STATES:
-        return f"ticket state is {state}; start-ticket needs ready-for-agent or in-progress"
+        return f"ticket state is {state}; start-ticket needs ready-for-agent, in-progress or in-review"
     if not touches:
         return "ticket has no Touches; add the paths it may change before starting it"
     return ""
@@ -627,9 +634,11 @@ def _failed_results(record: dict[str, Any]) -> list[dict[str, Any]]:
     ]
 
 
-def _checks_reason(record: dict[str, Any], failed: list[dict[str, Any]]) -> str:
+def _checks_reason(record: dict[str, Any], failed: list[dict[str, Any]], no_run_reason: str) -> str:
     if failed:
         return "failed check(s): " + ", ".join(result["name"] for result in failed)
+    if not record["results"]:
+        return no_run_reason
     return str(record.get("reason", "checks did not pass"))
 
 
@@ -708,13 +717,14 @@ def gate_ticket(
         config_path=config_path,
         extra_cmds=[verification] if verification else None,
         named_cmds=_rule_check_cmds(applied),
+        exclude=list(END_ONLY_CHECKS),
     )
     if record["status"] != "pass":
         failed = _failed_results(record)
         return _gate_fail(
             **ctx,
             stage="checks",
-            reason=_checks_reason(record, failed),
+            reason=_checks_reason(record, failed, GATE_NO_RUN_REASON),
             failed=failed,
             failed_rules=_failed_rule_ids(failed),
         )
@@ -783,15 +793,25 @@ def close_wave(
     tickets: list[int],
     config_path: str,
     state_path: str,
+    extra_cmds: list[str] | None = None,
 ) -> dict[str, Any]:
     """Run the spec checks once; on pass close each merged ticket with valid evidence, clean up and reset."""
     parsed = load_rules(repo_root)
     if parsed["errors"]:
         return {"status": "fail", "stage": "rules", "reason": _first_rules_error(parsed)}
-    spec = bong_worktree.run_checks(parent, None, repo_root, config_path=config_path, spec=True)
+    spec = bong_worktree.run_checks(
+        parent,
+        None,
+        repo_root,
+        config_path=config_path,
+        spec=True,
+        exclude=list(END_ONLY_CHECKS),
+        extra_cmds=extra_cmds,
+    )
     if spec["status"] != "pass":
         failed = _failed_results(spec)
-        return {"status": "fail", "stage": "spec-checks", "failed": failed, "reason": _checks_reason(spec, failed)}
+        reason = _checks_reason(spec, failed, CLOSE_NO_RUN_REASON)
+        return {"status": "fail", "stage": "spec-checks", "failed": failed, "reason": reason}
 
     closed: list[int] = []
     skipped: list[dict[str, Any]] = []
@@ -875,6 +895,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_close = sub.add_parser("close-wave", help="Run the spec checks, then close the merged tickets")
     p_close.add_argument("parent", help="Parent spec issue number")
     p_close.add_argument("tickets", nargs="+", help="Child ticket issue numbers of the wave")
+    p_close.add_argument(
+        "--cmd", action="append", default=None, metavar="COMMAND",
+        help="Extra command run with the spec checks (repeatable)",
+    )
 
     p_rel = sub.add_parser("release-ticket", help="Move a stuck ticket to ready-for-agent or blocked")
     p_rel.add_argument("ticket", help="Child ticket issue number")
@@ -902,7 +926,7 @@ def _run(args: argparse.Namespace, repo_root: Path) -> dict[str, Any]:
         return resume(config, repo_root, parent, args.state)
     if args.command == "close-wave":
         tickets = [_num(item) for item in args.tickets]
-        return close_wave(config, repo_root, parent, tickets, args.config, args.state)
+        return close_wave(config, repo_root, parent, tickets, args.config, args.state, extra_cmds=args.cmd)
     ticket = _num(args.ticket)
     if args.command == "start-ticket":
         return start_ticket(config, repo_root, parent, ticket, args.config)

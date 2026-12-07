@@ -80,6 +80,8 @@ Optional, not planned: per-ticket waivers (`Waives: R3`), built-in diff checks (
 Today the full checks run on the merged spec branch before any ticket of the wave is closed
 (`skills/bong-orchestrate/SKILL.md:116`). That order stays: `land-ticket` merges only, then
 `close-wave` runs the spec checks once and closes the merged tickets only when they pass.
+The `e2e` check is left out of `gate-ticket` and `close-wave` (T31); it runs once at the end with
+`bong_worktree.py run-checks <parent> --spec`. `close-wave --cmd` adds a command for a project whose checks are all `none`.
 
 ### Versioning
 
@@ -210,7 +212,7 @@ Then T23: one real run of setup, plan and orchestrate on a throwaway repository.
 - [x] T27 Flow: deliver and check project rules
 - [x] T29 Herdr and worktree fixes found by the coverage tests (added during implementation): no pane split before the role is validated; brief directory created; `--timeout` and ticket ids validated; `stop` exits 1 on a failed close; `status` matches worktree paths by component
 - [x] T30 Tracker fixes found by the coverage tests (added during implementation): a ticket with a state label is not a triage candidate; `--max-workers` must be 1 or more; GitLab blocker link failures become `warnings`; dry-run shows the parent command and placeholders; `--comment` with `--comment-file` is refused; label edit builder rejects an unknown platform
-- [ ] T31 Flow fixes found before the skill rewrites (added during implementation): `close-wave --cmd`; `e2e` runs only at the end, not at each gate and wave; `resume` sends a ticket whose review is BLOCKED at its head back to the worker; `start-ticket` is safe to rerun
+- [x] T31 Flow fixes found before the skill rewrites (added during implementation): `close-wave --cmd`; `e2e` runs only at the end, not at each gate and wave; `resume` sends a ticket whose review is BLOCKED at its head back to the worker; `start-ticket` is safe to rerun
 - [x] T28 Principles template rewrite
 - [x] T13 Shared reference files
 - [x] T24 Skill checker: drift, budget, must-keep rules

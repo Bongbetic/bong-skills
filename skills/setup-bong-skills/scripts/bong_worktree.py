@@ -434,8 +434,10 @@ def _check_timeout_s(config: dict[str, Any]) -> int:
     return DEFAULT_CHECK_TIMEOUT_S
 
 
-def _select_checks(entries: list[tuple[str, str]], only: list[str] | None) -> list[tuple[str, str]]:
-    """Configured checks that have a command, limited to the --only names when given."""
+def _select_checks(
+    entries: list[tuple[str, str]], only: list[str] | None, exclude: list[str] | None = None
+) -> list[tuple[str, str]]:
+    """Configured checks that have a command, limited to the --only names when given, minus the exclude names."""
     if only:
         valid = [name for name, _ in entries]
         unknown = [name for name in only if name not in valid]
@@ -444,7 +446,12 @@ def _select_checks(entries: list[tuple[str, str]], only: list[str] | None) -> li
                 f"unknown check name(s) for --only: {', '.join(unknown)}; "
                 f"valid names: {', '.join(valid) or '(none configured)'}"
             )
-    return [(name, cmd) for name, cmd in entries if cmd and (not only or name in only)]
+    skipped = set(exclude or [])
+    return [
+        (name, cmd)
+        for name, cmd in entries
+        if cmd and (not only or name in only) and name not in skipped
+    ]
 
 
 def _failed_check(name: str, cmd: str, exit_code: int, reason: str) -> dict[str, Any]:
@@ -512,10 +519,12 @@ def run_checks(
     extra_cmds: list[str] | None = None,
     spec: bool = False,
     named_cmds: list[tuple[str, str]] | None = None,
+    exclude: list[str] | None = None,
 ) -> dict[str, Any]:
     """Run the configured checks, then named_cmds, then extra_cmds, in a ticket or spec worktree.
 
-    Ticket mode runs in .bong/worktrees/ticket-<ticket_id>. spec=True (ticket_id None) runs in
+    exclude names configured checks to skip; named_cmds and extra_cmds always run. Ticket mode runs in
+    .bong/worktrees/ticket-<ticket_id>. spec=True (ticket_id None) runs in
     .bong/worktrees/spec-<parent_id>, created when missing. The evidence object is written under
     <repo_root>/.bong/handoffs and returned with its path in "evidence_path".
     """
@@ -527,7 +536,7 @@ def run_checks(
     tid = None if spec else validate_id(ticket_id)
 
     config = load_config(config_path, repo_root=repo_root)
-    configured = _select_checks(_check_entries(config), only)
+    configured = _select_checks(_check_entries(config), only, exclude)
     extras = [(_extra_check_name(i), cmd) for i, cmd in enumerate(extra_cmds or [])]
     selected = configured + list(named_cmds or []) + extras
 
@@ -586,6 +595,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_chk.add_argument("--spec", action="store_true", help="Run in the spec worktree instead of a ticket worktree")
     p_chk.add_argument("--only", nargs="+", default=None, metavar="NAME", help="Run only these configured checks")
     p_chk.add_argument(
+        "--exclude", nargs="+", default=None, metavar="NAME", help="Skip these configured checks (e.g. e2e)"
+    )
+    p_chk.add_argument(
         "--cmd", action="append", default=None, metavar="COMMAND",
         help="Extra command run after the checks (repeatable)",
     )
@@ -638,6 +650,7 @@ def main(argv: list[str] | None = None) -> int:
                 only=args.only,
                 extra_cmds=args.cmd,
                 spec=args.spec,
+                exclude=args.exclude,
             )
             emit(out, pretty=args.pretty)
             return 0 if out["status"] == "pass" else 1
