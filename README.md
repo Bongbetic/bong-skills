@@ -187,4 +187,4 @@ python3 skills/setup-bong-skills/scripts/bong_worktree.py --help
 
 ## License
 
-bong-skills is free software under the GNU General Public License, version 3 only (SPDX `GPL-3.0-only`); see `LICENSE`.
+bong-skills is free software under the GNU General Public License, version 3 or (at your option) any later version (SPDX `GPL-3.0-or-later`); see `LICENSE`.

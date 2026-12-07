@@ -107,6 +107,14 @@ class TestRepoSkillPackaging(unittest.TestCase):
         self.assertIn("GNU GENERAL PUBLIC LICENSE", lines[0])
         self.assertIn("Version 3", lines[1])
 
+    def test_readme_states_gpl_3_or_later(self) -> None:
+        readme = _read(REPO_ROOT / "README.md")
+        self.assertIn("\n## License\n", readme)
+        license_section = readme.split("\n## License\n", 1)[1]
+        self.assertIn("GPL-3.0-or-later", license_section)
+        self.assertIn("any later version", license_section)
+        self.assertNotIn("GPL-3.0-only", readme)
+
     def test_readme_installs_dependencies_before_install_and_has_no_prerequisites(self) -> None:
         readme = _read(REPO_ROOT / "README.md")
         self.assertNotIn("\n## Prerequisites\n", readme)

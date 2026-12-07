@@ -25,7 +25,7 @@ All notable changes to bong-skills are listed here. The format follows [Keep a C
 - `tests/check_skill.py` checks each SKILL.md for unknown subcommands and flags, removed config keys, invented labels, missing reference files, the size budget, the `Use when` description and the must-keep rules.
 - Continuous integration in `.github/workflows/test.yml` runs the unit tests, the CLI help commands and the skill checker self-test on Python 3.10 and the newest Python 3.
 - `tests/evals/triggers.md`, a manual checklist of prompts that should and should not start each skill.
-- `LICENSE`: the pack is licensed under GPL-3.0-only.
+- `LICENSE`: the pack is licensed under GPL-3.0-or-later.
 - `preflight` has a `tools` row that names each missing tool (Python 3.10 or later, git, the tracker CLI, Herdr in `herdr` mode) with its home page, and warns when Context7 is on but its command is not installed; when a tool is missing, the `remote`, `auth` or `herdr` row that needs it is `skipped` (a missing git skips `remote` and `auth` too).
 
 ### Changed

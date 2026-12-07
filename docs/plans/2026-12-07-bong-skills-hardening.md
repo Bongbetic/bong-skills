@@ -232,7 +232,7 @@ Then T23: one real run of setup, plan and orchestrate on a throwaway repository.
 - [x] T19 Rewrite `bong-prototype`
 - [x] T20 Templates, README, AGENTS, drift and budget tests
 - [x] T21 CI, changelog, trigger eval list
-- [x] T22 Owner: LICENSE and default model ids (decided 2026-12-08: GPL-3.0-only; the template names no model; the Advisor is opt-in at setup)
+- [x] T22 Owner: LICENSE and default model ids (decided 2026-12-08: GPL-3.0-or-later; the template names no model; the Advisor is opt-in at setup)
 - [ ] T23 Owner: end-to-end run and token measurement
 
 Order (tasks in one group can run in parallel): T1, T3, T26, T28 | T2, T13 | T4, T8, T10 | T5, T9, T11 | T6 | T7 | T12, T25 | T27 | T24 | T14 to T19 | T20 | T21 | T23. T22 can be decided at any time.
