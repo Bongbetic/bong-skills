@@ -1,52 +1,15 @@
 ---
 name: bong-triage
-description: >-
-  Triage incoming backlog issues and needs-grilling tickets. Researches the codebase
-  and Context7 docs, grills ambiguous decisions, defines Touches scope and testable
-  Acceptance Criteria, and classifies issues as ready-for-agent, needs-human, or
-  needs-grilling.
+description: Use when open issues have no workflow label or carry needs-triage or needs-grilling, or the user asks to sort, clarify or ready the issue queue.
 ---
 
-# `bong-triage` — Issue Readiness & Classification
-
-Keep the execution queue clean so Workers only ever receive unambiguous, conflict-free `ready-for-agent` tickets.
-
-## Step 1: Fetch Untriaged Queue
-
-```bash
-python3 .bong/scripts/bong_tracker.py verify
-python3 .bong/scripts/bong_tracker.py list-triage
-```
-
-## Step 2: Research Before Asking
-
-For each issue in the queue:
-1. Read `docs/context.md` and `docs/rules.md`.
-2. Dispatch the **Researcher** role (read-only) to find affected modules, callers, tests, and potential `Touches:` ownership.
-3. If external libraries or SDKs are involved and Context7 is enabled, query pinned docs via `npx ctx7@latest` (max 3 calls per topic).
-4. Inspect related open issues/PRs for duplicates or missing `Blocked by:` dependencies.
-
-## Step 3: Classify & Grill Ambiguities
-
-Classify each issue into one bucket:
-
-- **Duplicate / Obsolete:** Propose closing to the user with the duplicate issue/commit reference. Never close an unexecuted ticket without explicit user confirmation.
-- **Ambiguous (`needs-grilling`):** Walk unresolved product, UX, or architecture questions with the user one decision cluster at a time with a recommended default. Record settled choices in `docs/context.md`.
-- **Human-in-the-Loop (`needs-human`):** Tasks agents cannot execute (secrets, cloud provisioning, billing, OAuth apps, DNS, prod cutovers, visual prototype approval). Write numbered human instructions plus a concrete verification command (e.g., `test -n "$SECRET_NAME"`).
-- **Ready (`ready-for-agent`):** Promote ONLY when ALL 6 criteria hold:
-  1. Single focused goal with explicit `Scope` and `Out of Scope`.
-  2. Zero unresolved design or product forks.
-  3. External APIs verified against Context7 or installed source.
-  4. Explicit `Touches:` paths/globs declared for conflict-free scheduling.
-  5. All `Blocked by:` dependencies declared (`Parent: #N` if part of a spec).
-  6. Binary `Acceptance Criteria` (`- [ ]`) and exact `Verification` command(s) stated.
-
-## Step 4: Update Tracker Labels & Ticket Body
-
-Edit the issue body on the tracker (`gh issue edit`, `gt issue edit`, `glab issue update`) to follow the standard `Parent:`, `Blocked by:`, `Touches:`, `Scope`, `Out of Scope`, `Acceptance Criteria`, `Verification` format, then transition labels:
-
-```bash
-python3 .bong/scripts/bong_tracker.py ticket-label <id> \
-  --add ready-for-agent \
-  --remove needs-triage needs-grilling
-```
+1. Run `python3 .bong/scripts/bong_flow.py preflight --need 2`. On a missing script or `status` `fail`, stop; tell the user to run `setup-bong-skills`.
+2. Run `python3 .bong/scripts/bong_tracker.py list-triage`. An open issue with no workflow label is untriaged. People or the tracker apply `needs-triage`, not this pack; `ticket-state` clears it.
+3. Mirror the steps in the host task-list tool, else `.bong/handoffs/tasks.md`; one task per issue.
+4. Research first: read `python3 .bong/scripts/bong_tracker.py ticket-view <T> --full`, `docs/context.md`, `docs/rules.md`. Dispatch the read-only Researcher role for modules, callers, tests and likely `Touches:`. Libraries: `.bong/refs/context7.md`. Check open issues for duplicates and missing `Blocked by:`.
+5. Give each issue one outcome:
+   - Duplicate or obsolete: show the user the duplicate issue or commit and ask. Never close a ticket without the user's confirmation. After a yes: `python3 .bong/scripts/bong_tracker.py ticket-close <T> --verified --no-evidence "duplicate of #<M>"`.
+   - Ambiguous: `python3 .bong/scripts/bong_tracker.py ticket-state <T> needs-grilling`. Ask open decisions through the host question tool (`.bong/refs/protocol.md`), one cluster per call, recommended option first. Record settled decisions in `docs/context.md`; reclassify when answered.
+   - Needs a person (secrets, cloud accounts, billing, OAuth apps, DNS, production cutover, prototype approval): `python3 .bong/scripts/bong_tracker.py ticket-state <T> needs-human`. Write numbered steps and a check command to a `.bong/handoffs/` file, then post it: `python3 .bong/scripts/bong_tracker.py ticket-comment <T> --body-file <file>`.
+   - Ready, only when all six hold: one goal with `Scope` and `Out of Scope`; no open design or product decision; external APIs verified; `Touches:` declared; every `Blocked by:` declared (`Parent: #N` in a spec); binary `Acceptance Criteria` (`- [ ]`) and exact `Verification`. Rewrite the body (CLI: `remote.cli`, `.bong/config.json`) with `Parent:`, `Blocked by:`, `Touches:`, `Verification:` lines, then `**Scope**`, `**Out of Scope**`, `**Acceptance Criteria**`. Then `python3 .bong/scripts/bong_tracker.py ticket-state <T> ready-for-agent`.
+6. When every issue has an outcome, report each with its next action. Name the next skill: `bong-orchestrate` for ready tickets under a parent spec, `bong-plan` for work needing a spec first.
