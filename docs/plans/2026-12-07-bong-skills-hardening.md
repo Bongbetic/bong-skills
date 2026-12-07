@@ -199,7 +199,7 @@ Then T23: one real run of setup, plan and orchestrate on a throwaway repository.
 - [x] T4 Tracker: ticket states, `blocked`, paging, brief output
 - [x] T5 Tracker: `lint-plan`, marker anchors
 - [ ] T6 Tracker: evidence gate on `ticket-close`
-- [ ] T7 Tracker: `finish-spec`
+- [x] T7 Tracker: `finish-spec`
 - [x] T8 Herdr: locked state, escalation fixes
 - [x] T9 Herdr: timeouts and runtime modes
 - [x] T10 Worktree: merge, cleanup, Touches fixes

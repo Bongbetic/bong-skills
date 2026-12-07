@@ -1063,20 +1063,15 @@ def issue_lookup(config: dict[str, Any], repo_root: Path) -> BlockerLookup:
     return lookup
 
 
-def ticket_label(
-    config: dict[str, Any],
-    repo_root: Path,
-    ticket_id: str,
+def build_label_edit_cmd(
+    platform: str,
+    cli: str,
+    repo: str,
+    tid: str,
     add_labels: list[str],
     remove_labels: list[str],
-) -> dict[str, Any]:
-    """Add or remove labels on an issue."""
-    verify_remote_lock(config, repo_root)
-    platform, cli, repo, _ = get_remote_spec(config)
-    tid = ticket_id.lstrip("#")
-    if not add_labels and not remove_labels:
-        raise ValueError("Provide at least one --add or --remove label.")
-
+) -> list[str]:
+    """Build the one-call label edit on an issue for gh, gt, or glab."""
     if platform == "github":
         cmd = [cli, "issue", "edit", tid]
         for lbl in add_labels:
@@ -1097,7 +1092,24 @@ def ticket_label(
             cmd.extend(["--unlabel", ",".join(remove_labels)])
     if repo:
         cmd.extend(["-R", repo])
-    run_cmd(cmd, cwd=repo_root)
+    return cmd
+
+
+def ticket_label(
+    config: dict[str, Any],
+    repo_root: Path,
+    ticket_id: str,
+    add_labels: list[str],
+    remove_labels: list[str],
+) -> dict[str, Any]:
+    """Add or remove labels on an issue."""
+    verify_remote_lock(config, repo_root)
+    platform, cli, repo, _ = get_remote_spec(config)
+    tid = ticket_id.lstrip("#")
+    if not add_labels and not remove_labels:
+        raise ValueError("Provide at least one --add or --remove label.")
+
+    run_cmd(build_label_edit_cmd(platform, cli, repo, tid, add_labels, remove_labels), cwd=repo_root)
     return {"ticket": int(tid), "added": add_labels, "removed": remove_labels}
 
 
@@ -1171,6 +1183,195 @@ def ticket_close(
     return {"ticket": int(tid), "closed": True, "verified": True}
 
 
+def build_pr_create_cmd(
+    platform: str,
+    cli: str,
+    repo: str,
+    base: str,
+    head: str,
+    title: str,
+    body_file: str,
+    body_text: str,
+    draft: bool,
+) -> list[str]:
+    """Build the command that opens a pull request (gh, gt) or merge request (glab) from head into base.
+
+    gh and gt read the body from body_file. glab gets the text in --description, because no body-file
+    flag is known for it.
+    """
+    if platform == "github":
+        cmd = [cli, "pr", "create", "--base", base, "--head", head, "--title", title, "--body-file", body_file]
+    elif platform == "gitea":
+        cmd = [
+            cli, "pr", "create", "--base", base, "--head", head, "--title", title,
+            "--body-file", body_file, "--no-input",
+        ]
+    elif platform == "gitlab":
+        # Unverified: glab is not installed on the machine these flags were written on. They follow the glab
+        # documentation for `glab mr create`; check them against `glab mr create --help` before relying on them.
+        cmd = [
+            cli, "mr", "create", "--source-branch", head, "--target-branch", base, "--title", title,
+            "--description", body_text, "--yes",
+        ]
+    else:
+        raise ValueError(f"Unsupported platform: {platform}")
+    if draft:
+        cmd.append("--draft")
+    if repo:
+        cmd.extend(["-R", repo])
+    return cmd
+
+
+FINISH_SPEC_LABEL = "awaiting-merge"
+
+
+def _remote_base(config: dict[str, Any]) -> str:
+    base = str((config.get("remote") or {}).get("branch", "")).strip()
+    if not base:
+        raise ValueError("Config remote.branch is missing; finish-spec needs the base branch a spec merges into.")
+    return base
+
+
+def _ref_exists(repo_root: Path, ref: str) -> bool:
+    return run_cmd(["git", "show-ref", "--verify", "--quiet", ref], cwd=repo_root, check=False).returncode == 0
+
+
+def _base_ref(repo_root: Path, base: str) -> str:
+    """origin/<base> when that remote-tracking ref exists, else the local branch <base>."""
+    if _ref_exists(repo_root, f"refs/remotes/origin/{base}"):
+        return f"origin/{base}"
+    if _ref_exists(repo_root, f"refs/heads/{base}"):
+        return base
+    raise RuntimeError(f"Base branch {base!r} not found as origin/{base} or as a local branch.")
+
+
+def _spec_children(config: dict[str, Any], repo_root: Path, parent: int) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Return (open, closed) child issues of the parent, from one listing of every issue."""
+    children = [iss for iss in list_issues(config, repo_root, state="all") if _extract_parent_from_issue(iss) == parent]
+    closed = [iss for iss in children if _issue_state(iss) == "closed"]
+    still_open = [iss for iss in children if _issue_state(iss) != "closed"]
+    return still_open, closed
+
+
+def _pr_body(parent: int, closed_children: list[dict[str, Any]]) -> str:
+    lines = [f"Closes #{parent}", ""]
+    lines.extend(f"- #{_issue_num(iss)} {iss.get('title', '')}" for iss in sorted(closed_children, key=_issue_num))
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def _pr_title(config: dict[str, Any], repo_root: Path, parent: str, title: str | None) -> str:
+    if title is not None:
+        if not title.strip():
+            raise ValueError("--title must not be empty.")
+        return title.strip()
+    parent_title = str(ticket_view(config, repo_root, parent).get("title") or "").strip()
+    if not parent_title:
+        raise ValueError(f"Parent issue #{parent} has no title; pass --title.")
+    return parent_title
+
+
+def _last_url(stdout: str) -> str:
+    urls = [line.strip() for line in stdout.splitlines() if line.strip().startswith("http")]
+    return urls[-1] if urls else ""
+
+
+def _create_pr(
+    platform: str,
+    cli: str,
+    repo: str,
+    base: str,
+    head: str,
+    title: str,
+    body: str,
+    draft: bool,
+    repo_root: Path,
+) -> tuple[str, str]:
+    """Open the request. Return (pr, url): pr is the URL, "exists" when it was already open, or "created" when no URL was printed."""
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".md", delete=False) as handle:
+        handle.write(body)
+        body_path = handle.name
+    try:
+        cmd = build_pr_create_cmd(platform, cli, repo, base, head, title, body_path, body, draft)
+        proc = run_cmd(cmd, cwd=repo_root, check=False)
+    finally:
+        Path(body_path).unlink(missing_ok=True)
+    if proc.returncode != 0:
+        if "already exists" in f"{proc.stdout or ''}\n{proc.stderr or ''}".lower():
+            return "exists", ""
+        detail = (proc.stderr or proc.stdout or "").strip()
+        raise RuntimeError(f"Pull request create failed ({proc.returncode}): {' '.join(cmd)}\n{detail}")
+    url = _last_url(proc.stdout or "")
+    return (url or "created"), url
+
+
+def _finish_comment(branch: str, pr: str, url: str) -> str:
+    if pr == "skipped":
+        return f"Spec branch {branch} pushed; no pull request opened (--no-pr)."
+    if url:
+        return f"Spec branch {branch} pushed; pull request {url} waits for a person to merge."
+    return f"Spec branch {branch} pushed; its pull request waits for a person to merge."
+
+
+def finish_spec(
+    config: dict[str, Any],
+    repo_root: Path,
+    parent_id: str | int,
+    no_pr: bool = False,
+    dry_run: bool = False,
+    title: str | None = None,
+    draft: bool = False,
+) -> dict[str, Any]:
+    """Push bong/spec-<parent> and open a pull request into remote.branch; the parent gets awaiting-merge and stays open.
+
+    Nothing here closes the parent. The merge of the pull request closes it through the body's "Closes #<parent>".
+    A refusal (an open child, or no commits ahead of the base) pushes nothing. dry_run runs only the read-only steps.
+    """
+    parent = validate_id(parent_id)
+    base = _remote_base(config)
+    verify_remote_lock(config, repo_root)
+    platform, cli, repo, _ = get_remote_spec(config)
+    branch = f"bong/spec-{parent}"
+    if not _ref_exists(repo_root, f"refs/heads/{branch}"):
+        raise RuntimeError(f"Local branch {branch} not found; run the spec's ticket merges first, then finish spec #{parent}.")
+
+    open_children, closed_children = _spec_children(config, repo_root, int(parent))
+    if open_children:
+        return {"status": "refused", "open_children": sorted(_issue_num(iss) for iss in open_children)}
+
+    base_ref = _base_ref(repo_root, base)
+    ahead = int(run_cmd(["git", "rev-list", "--count", f"{base_ref}..{branch}"], cwd=repo_root).stdout.strip())
+    if ahead == 0:
+        return {"status": "refused", "reason": f"spec branch has no commits ahead of {base}"}
+
+    body = _pr_body(int(parent), closed_children)
+    push_cmd = ["git", "push", "-u", "origin", branch]
+    label_cmd = build_label_edit_cmd(platform, cli, repo, parent, [FINISH_SPEC_LABEL], [])
+    pr_title = None if no_pr else _pr_title(config, repo_root, parent, title)
+
+    if dry_run:
+        commands = [push_cmd]
+        if not no_pr:
+            commands.append(build_pr_create_cmd(platform, cli, repo, base, branch, pr_title, "<body-file>", body, draft))
+        commands.append(label_cmd)
+        return {"status": "dry-run", "commands": commands, "body": body}
+
+    run_cmd(push_cmd, cwd=repo_root)
+    pr, url = "skipped", ""
+    if not no_pr:
+        pr, url = _create_pr(platform, cli, repo, base, branch, pr_title, body, draft, repo_root)
+    ticket_label(config, repo_root, parent, [FINISH_SPEC_LABEL], [])
+    ticket_comment(config, repo_root, parent, _finish_comment(branch, pr, url))
+    return {
+        "status": "ok",
+        "parent": parent,
+        "branch": branch,
+        "base": base,
+        "pushed": True,
+        "pr": pr,
+        "label": FINISH_SPEC_LABEL,
+    }
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="bong-skills issue tracker CLI (gh / gt / glab)")
     parser.add_argument("--config", default=DEFAULT_CONFIG_PATH, help="Path to .bong/config.json")
@@ -1218,6 +1419,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_cls.add_argument("--verified", action="store_true", help="Confirm checks and bong-review passed")
     p_cls.add_argument("--comment", default=None, help="Optional closing comment")
     p_cls.add_argument("--comment-file", default=None, help="File containing closing comment")
+
+    p_fin = sub.add_parser(
+        "finish-spec",
+        help="Push bong/spec-<parent>, open a pull request into remote.branch, label the parent awaiting-merge",
+    )
+    p_fin.add_argument("parent", help="Parent spec issue number")
+    p_fin.add_argument("--no-pr", action="store_true", help="Push and label only; open no pull request")
+    p_fin.add_argument("--dry-run", action="store_true", help="Print the commands and the body without running them")
+    p_fin.add_argument("--title", default=None, help="Pull request title; default is the parent issue title")
+    p_fin.add_argument("--draft", action="store_true", help="Open the pull request as a draft")
 
     return parser
 
@@ -1293,6 +1504,18 @@ def main(argv: list[str] | None = None) -> int:
             tid = validate_id(args.ticket_id)
             text = _read_text_arg(args.comment, args.comment_file)
             out = ticket_close(config, repo_root, tid, args.verified, comment_text=text)
+        elif args.command == "finish-spec":
+            result = finish_spec(
+                config,
+                repo_root,
+                args.parent,
+                no_pr=args.no_pr,
+                dry_run=args.dry_run,
+                title=args.title,
+                draft=args.draft,
+            )
+            emit(result, pretty=args.pretty)
+            return 0 if result["status"] in ("ok", "dry-run") else 1
         else:
             parser.error(f"Unknown command: {args.command}")
             return 2

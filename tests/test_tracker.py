@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Tests for bong_tracker: plan parsing, publishing, ready wave and ticket close."""
+"""Tests for bong_tracker: plan parsing, publishing, ready wave, ticket close and finish-spec."""
 
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -11,8 +12,12 @@ from pathlib import Path
 from unittest import mock
 
 # helpers puts the scripts directory on sys.path; import it before bong_tracker.
-from helpers import run_cli
+from helpers import make_repo, run_cli
+import bong_common
 import bong_tracker
+
+# bong_tracker.run_cmd is replaced in tests; the real one stays here for read-only git in temporary repositories.
+REAL_RUN_CMD = bong_common.run_cmd
 
 
 SAMPLE_PLAN = """# Build Auth & Billing
@@ -894,6 +899,397 @@ class TestTrackerCli(unittest.TestCase):
     def test_cli_help_exits_zero(self) -> None:
         result = run_cli(bong_tracker, ["--help"])
         self.assertEqual(result.exit_code, 0)
+
+
+def _git(repo: Path, *args: str) -> None:
+    subprocess.run(
+        ["git", "-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", *args],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+
+PR_URL = "https://git.example.test/pulls/7"
+PARENT_VIEWS = {1: {"number": 1, "title": "Auth spec", "state": "OPEN", "labels": [{"name": "spec"}], "body": ""}}
+CLOSED_CHILDREN = make_spec(
+    [make_issue(2, ["ticket"], "src/a/**", state="CLOSED"), make_issue(3, ["ticket"], "src/b/**", state="CLOSED")]
+)
+PR_CREATE_STDOUT = f"Creating pull request\n{PR_URL}\n"
+
+
+class FinishFake(FakeTracker):
+    """FakeTracker that also answers git push, pull request create and comments.
+
+    git push is recorded and never run; it fails with check=True like run_cmd does. Other git commands
+    run for real in the temporary repository. pr create and mr create record the body they were given.
+    """
+
+    def __init__(
+        self,
+        issues: list[dict] | None = None,
+        views: dict[int, dict] | None = None,
+        *,
+        push_fails: bool = False,
+        create_rc: int = 0,
+        create_stdout: str = PR_CREATE_STDOUT,
+        create_stderr: str = "",
+    ) -> None:
+        super().__init__(issues, views)
+        self.push_fails = push_fails
+        self.create_rc = create_rc
+        self.create_stdout = create_stdout
+        self.create_stderr = create_stderr
+        self.bodies: list[str] = []
+        self.comments: list[str] = []
+
+    def __call__(self, cmd, cwd=None, input_text=None, check=True):
+        if cmd[:2] == ["git", "push"]:
+            return self._push(cmd, check)
+        if cmd[:1] == ["git"] and cmd[1:3] != ["remote", "get-url"]:
+            self.calls.append(list(cmd))
+            return REAL_RUN_CMD(cmd, cwd=cwd, check=check)
+        if cmd[1:3] in (["pr", "create"], ["mr", "create"]):
+            return self._create(cmd, check)
+        if cmd[1:3] in (["issue", "comment"], ["issue", "note"]):
+            self.calls.append(list(cmd))
+            self.comments.append(input_text if input_text is not None else _flag(cmd, "--message"))
+            return _done(cmd, "")
+        return super().__call__(cmd, cwd=cwd, input_text=input_text, check=check)
+
+    def _push(self, cmd: list[str], check: bool) -> subprocess.CompletedProcess:
+        self.calls.append(list(cmd))
+        if not self.push_fails:
+            return _done(cmd, "")
+        if check:
+            raise RuntimeError(f"Command failed (1): {' '.join(cmd)}\nrejected")
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="rejected")
+
+    def _create(self, cmd: list[str], check: bool) -> subprocess.CompletedProcess:
+        self.calls.append(list(cmd))
+        if "--body-file" in cmd:
+            self.bodies.append(Path(_flag(cmd, "--body-file")).read_text(encoding="utf-8"))
+        else:
+            self.bodies.append(_flag(cmd, "--description"))
+        if self.create_rc != 0 and check:
+            raise RuntimeError(f"Command failed ({self.create_rc}): {' '.join(cmd)}\n{self.create_stderr}")
+        return subprocess.CompletedProcess(cmd, self.create_rc, stdout=self.create_stdout, stderr=self.create_stderr)
+
+
+def _writes(calls: list[list[str]]) -> list[list[str]]:
+    """Commands that change the repository or the tracker: push, pull request create, label edit, comment, close."""
+    write_pairs = {
+        ("pr", "create"),
+        ("mr", "create"),
+        ("issue", "edit"),
+        ("issue", "update"),
+        ("issue", "comment"),
+        ("issue", "note"),
+        ("issue", "close"),
+    }
+    return [cmd for cmd in calls if cmd[:2] == ["git", "push"] or tuple(cmd[1:3]) in write_pairs]
+
+
+class TestBuildPrCreateCmd(unittest.TestCase):
+    def test_github_names_base_head_title_and_body_file(self) -> None:
+        cmd = bong_tracker.build_pr_create_cmd(
+            "github", "gh", "Bongbetic/demo", "main", "bong/spec-1", "Auth spec", "body.md", "Closes #1\n", False
+        )
+        self.assertEqual(
+            cmd,
+            ["gh", "pr", "create", "--base", "main", "--head", "bong/spec-1", "--title", "Auth spec", "--body-file", "body.md", "-R", "Bongbetic/demo"],
+        )
+
+    def test_gitea_names_base_head_title_and_body_file_and_no_input(self) -> None:
+        cmd = bong_tracker.build_pr_create_cmd(
+            "gitea", "gt", "Bongbetic/demo", "main", "bong/spec-1", "Auth spec", "body.md", "Closes #1\n", False
+        )
+        self.assertEqual(
+            cmd,
+            ["gt", "pr", "create", "--base", "main", "--head", "bong/spec-1", "--title", "Auth spec", "--body-file", "body.md", "--no-input", "-R", "Bongbetic/demo"],
+        )
+
+    def test_gitlab_passes_the_text_as_description_with_no_body_file(self) -> None:
+        cmd = bong_tracker.build_pr_create_cmd(
+            "gitlab", "glab", "Bongbetic/demo", "main", "bong/spec-1", "Auth spec", "body.md", "Closes #1\n", False
+        )
+        self.assertEqual(
+            cmd,
+            ["glab", "mr", "create", "--source-branch", "bong/spec-1", "--target-branch", "main", "--title", "Auth spec", "--description", "Closes #1\n", "--yes", "-R", "Bongbetic/demo"],
+        )
+        self.assertNotIn("--body-file", cmd)
+
+    def test_draft_is_added_only_when_asked_on_every_platform(self) -> None:
+        for platform, cli in (("github", "gh"), ("gitea", "gt"), ("gitlab", "glab")):
+            with self.subTest(platform=platform):
+                args = (platform, cli, "Bongbetic/demo", "main", "bong/spec-1", "Auth spec", "body.md", "Closes #1\n")
+                self.assertIn("--draft", bong_tracker.build_pr_create_cmd(*args, True))
+                self.assertNotIn("--draft", bong_tracker.build_pr_create_cmd(*args, False))
+
+    def test_repo_flag_is_left_out_when_the_config_has_no_repo(self) -> None:
+        cmd = bong_tracker.build_pr_create_cmd("github", "gh", "", "main", "bong/spec-1", "t", "body.md", "x", False)
+        self.assertNotIn("-R", cmd)
+
+    def test_unsupported_platform_is_rejected(self) -> None:
+        with self.assertRaises(ValueError):
+            bong_tracker.build_pr_create_cmd("bitbucket", "bb", "", "main", "h", "t", "b.md", "x", False)
+
+
+class TestFinishSpec(unittest.TestCase):
+    def _repo(self, ahead: int = 1) -> Path:
+        """Temporary repository on main with local bong/spec-1 holding `ahead` commits on top; no origin."""
+        repo = make_repo()
+        self.addCleanup(shutil.rmtree, repo, ignore_errors=True)
+        _git(repo, "checkout", "-q", "-b", "bong/spec-1")
+        for n in range(ahead):
+            (repo / f"ticket-{n}.txt").write_text("done\n", encoding="utf-8")
+            _git(repo, "add", f"ticket-{n}.txt")
+            _git(repo, "commit", "-q", "-m", f"ticket {n}")
+        return repo
+
+    def _finish(
+        self,
+        fake: FinishFake,
+        repo: Path | None = None,
+        platform: str = "github",
+        ahead: int = 1,
+        **kwargs,
+    ) -> dict:
+        if repo is None:
+            repo = self._repo(ahead)
+        with mock.patch.object(bong_tracker, "run_cmd", new=fake):
+            return bong_tracker.finish_spec(tracker_config(platform), repo, "1", **kwargs)
+
+    def _finish_cli(self, fake: FinishFake, argv: list[str], ahead: int = 1):
+        repo = self._repo(ahead)
+        with mock.patch.object(bong_tracker, "find_repo_root", return_value=repo):
+            return run_tracker(tracker_config("github"), fake, ["finish-spec", *argv])
+
+    def test_github_dry_run_shows_push_create_and_label_and_writes_nothing(self) -> None:
+        fake = FinishFake(CLOSED_CHILDREN, PARENT_VIEWS)
+        result = self._finish(fake, dry_run=True)
+        self.assertEqual(
+            result,
+            {
+                "status": "dry-run",
+                "commands": [
+                    ["git", "push", "-u", "origin", "bong/spec-1"],
+                    ["gh", "pr", "create", "--base", "main", "--head", "bong/spec-1", "--title", "Auth spec", "--body-file", "<body-file>", "-R", "Bongbetic/demo"],
+                    ["gh", "issue", "edit", "1", "--add-label", "awaiting-merge", "-R", "Bongbetic/demo"],
+                ],
+                "body": "Closes #1\n\n- #2 Ticket 2\n- #3 Ticket 3\n",
+            },
+        )
+        self.assertEqual(_writes(fake.calls), [])
+        self.assertEqual(fake.bodies, [])
+
+    def test_gitea_dry_run_shows_gt_create_with_base_head_title_and_body_file(self) -> None:
+        fake = FinishFake(CLOSED_CHILDREN, PARENT_VIEWS)
+        result = self._finish(fake, platform="gitea", dry_run=True)
+        self.assertEqual(
+            result["commands"],
+            [
+                ["git", "push", "-u", "origin", "bong/spec-1"],
+                ["gt", "pr", "create", "--base", "main", "--head", "bong/spec-1", "--title", "Auth spec", "--body-file", "<body-file>", "--no-input", "-R", "Bongbetic/demo"],
+                ["gt", "issue", "edit", "1", "--no-input", "--add-label", "awaiting-merge", "-R", "Bongbetic/demo"],
+            ],
+        )
+        self.assertEqual(_writes(fake.calls), [])
+
+    def test_no_pr_dry_run_has_no_create_command(self) -> None:
+        result = self._finish(FinishFake(CLOSED_CHILDREN, PARENT_VIEWS), dry_run=True, no_pr=True)
+        self.assertEqual(
+            result["commands"],
+            [
+                ["git", "push", "-u", "origin", "bong/spec-1"],
+                ["gh", "issue", "edit", "1", "--add-label", "awaiting-merge", "-R", "Bongbetic/demo"],
+            ],
+        )
+
+    def test_open_child_refuses_for_real_and_dry_run_and_pushes_nothing(self) -> None:
+        issues = make_spec([make_issue(2, READY, "src/a/**"), make_issue(3, ["ticket"], "src/b/**", state="CLOSED")])
+        for dry_run in (False, True):
+            with self.subTest(dry_run=dry_run):
+                fake = FinishFake(issues, PARENT_VIEWS)
+                result = self._finish(fake, dry_run=dry_run)
+                self.assertEqual(result, {"status": "refused", "open_children": [2]})
+                self.assertEqual(_writes(fake.calls), [])
+
+    def test_spec_branch_with_no_commits_ahead_is_refused(self) -> None:
+        fake = FinishFake(CLOSED_CHILDREN, PARENT_VIEWS)
+        result = self._finish(fake, ahead=0)
+        self.assertEqual(result, {"status": "refused", "reason": "spec branch has no commits ahead of main"})
+        self.assertEqual(_writes(fake.calls), [])
+
+    def test_missing_local_spec_branch_is_an_error(self) -> None:
+        repo = make_repo()
+        self.addCleanup(shutil.rmtree, repo, ignore_errors=True)
+        fake = FinishFake(CLOSED_CHILDREN, PARENT_VIEWS)
+        with self.assertRaisesRegex(RuntimeError, "bong/spec-1 not found"):
+            self._finish(fake, repo=repo)
+        self.assertEqual(_writes(fake.calls), [])
+
+    def test_missing_base_branch_is_an_error(self) -> None:
+        repo = self._repo(1)
+        _git(repo, "branch", "-m", "main", "trunk")
+        fake = FinishFake(CLOSED_CHILDREN, PARENT_VIEWS)
+        with self.assertRaisesRegex(RuntimeError, "Base branch 'main' not found"):
+            self._finish(fake, repo=repo)
+        self.assertEqual(_writes(fake.calls), [])
+
+    def test_config_without_remote_branch_names_the_key(self) -> None:
+        config = tracker_config("github")
+        del config["remote"]["branch"]
+        with self.assertRaisesRegex(ValueError, "remote.branch"):
+            bong_tracker.finish_spec(config, self._repo(1), "1")
+
+    def test_failed_push_stops_before_pull_request_and_label(self) -> None:
+        fake = FinishFake(CLOSED_CHILDREN, PARENT_VIEWS, push_fails=True)
+        with self.assertRaisesRegex(RuntimeError, "git push"):
+            self._finish(fake)
+        self.assertEqual(_writes(fake.calls), [["git", "push", "-u", "origin", "bong/spec-1"]])
+        self.assertEqual(fake.bodies, [])
+
+    def test_happy_path_pushes_creates_labels_then_comments(self) -> None:
+        fake = FinishFake(CLOSED_CHILDREN, PARENT_VIEWS)
+        result = self._finish(fake)
+        self.assertEqual(
+            result,
+            {
+                "status": "ok",
+                "parent": "1",
+                "branch": "bong/spec-1",
+                "base": "main",
+                "pushed": True,
+                "pr": PR_URL,
+                "label": "awaiting-merge",
+            },
+        )
+        writes = _writes(fake.calls)
+        self.assertEqual(len(writes), 4)
+        body_path = _flag(writes[1], "--body-file")
+        self.assertEqual(
+            writes,
+            [
+                ["git", "push", "-u", "origin", "bong/spec-1"],
+                ["gh", "pr", "create", "--base", "main", "--head", "bong/spec-1", "--title", "Auth spec", "--body-file", body_path, "-R", "Bongbetic/demo"],
+                ["gh", "issue", "edit", "1", "--add-label", "awaiting-merge", "-R", "Bongbetic/demo"],
+                ["gh", "issue", "comment", "1", "--body-file", "-", "-R", "Bongbetic/demo"],
+            ],
+        )
+        self.assertEqual(fake.bodies, ["Closes #1\n\n- #2 Ticket 2\n- #3 Ticket 3\n"])
+        self.assertFalse(Path(body_path).exists())
+        self.assertEqual(
+            fake.comments,
+            [f"Spec branch bong/spec-1 pushed; pull request {PR_URL} waits for a person to merge."],
+        )
+
+    def test_already_existing_pull_request_counts_as_success(self) -> None:
+        for message in ('a pull request already exists for "bong/spec-1"', "Pull request ALREADY EXISTS"):
+            with self.subTest(message=message):
+                fake = FinishFake(CLOSED_CHILDREN, PARENT_VIEWS, create_rc=1, create_stdout="", create_stderr=message)
+                result = self._finish(fake)
+                self.assertEqual(result["status"], "ok")
+                self.assertEqual(result["pr"], "exists")
+                self.assertIn(["gh", "issue", "edit", "1", "--add-label", "awaiting-merge", "-R", "Bongbetic/demo"], fake.calls)
+                self.assertEqual(
+                    fake.comments,
+                    ["Spec branch bong/spec-1 pushed; its pull request waits for a person to merge."],
+                )
+
+    def test_other_create_failure_stops_before_label_and_comment(self) -> None:
+        fake = FinishFake(CLOSED_CHILDREN, PARENT_VIEWS, create_rc=1, create_stdout="", create_stderr="HTTP 422: no commits")
+        with self.assertRaisesRegex(RuntimeError, "HTTP 422"):
+            self._finish(fake)
+        self.assertEqual([cmd[1:3] for cmd in _writes(fake.calls)], [["push", "-u"], ["pr", "create"]])
+        self.assertEqual(fake.comments, [])
+
+    def test_create_that_prints_no_url_reports_created(self) -> None:
+        fake = FinishFake(CLOSED_CHILDREN, PARENT_VIEWS, create_stdout="")
+        result = self._finish(fake)
+        self.assertEqual(result["pr"], "created")
+        self.assertEqual(fake.comments, ["Spec branch bong/spec-1 pushed; its pull request waits for a person to merge."])
+
+    def test_last_url_line_of_create_output_is_the_pull_request(self) -> None:
+        fake = FinishFake(
+            CLOSED_CHILDREN,
+            PARENT_VIEWS,
+            create_stdout="https://old.example.test/pulls/1\nCreating pull request\nhttps://git.example.test/pulls/9\n",
+        )
+        self.assertEqual(self._finish(fake)["pr"], "https://git.example.test/pulls/9")
+
+    def test_no_pr_pushes_and_labels_but_opens_no_pull_request(self) -> None:
+        fake = FinishFake(CLOSED_CHILDREN, PARENT_VIEWS)
+        result = self._finish(fake, no_pr=True)
+        self.assertEqual(
+            result,
+            {"status": "ok", "parent": "1", "branch": "bong/spec-1", "base": "main", "pushed": True, "pr": "skipped", "label": "awaiting-merge"},
+        )
+        self.assertEqual(
+            _writes(fake.calls),
+            [
+                ["git", "push", "-u", "origin", "bong/spec-1"],
+                ["gh", "issue", "edit", "1", "--add-label", "awaiting-merge", "-R", "Bongbetic/demo"],
+                ["gh", "issue", "comment", "1", "--body-file", "-", "-R", "Bongbetic/demo"],
+            ],
+        )
+        self.assertEqual(fake.comments, ["Spec branch bong/spec-1 pushed; no pull request opened (--no-pr)."])
+
+    def test_title_and_draft_reach_the_create_command(self) -> None:
+        fake = FinishFake(CLOSED_CHILDREN, PARENT_VIEWS)
+        self._finish(fake, title="Release auth", draft=True)
+        create = [cmd for cmd in _writes(fake.calls) if cmd[1:3] == ["pr", "create"]][0]
+        self.assertEqual(create[create.index("--title") + 1], "Release auth")
+        self.assertIn("--draft", create)
+
+    def test_parent_without_children_gets_only_the_closes_line(self) -> None:
+        result = self._finish(FinishFake(make_spec([]), PARENT_VIEWS), dry_run=True)
+        self.assertEqual(result["body"], "Closes #1\n")
+
+    def test_gitlab_run_opens_merge_request_with_the_body_as_description(self) -> None:
+        fake = FinishFake(CLOSED_CHILDREN, PARENT_VIEWS)
+        result = self._finish(fake, platform="gitlab")
+        self.assertEqual(result["pr"], PR_URL)
+        creates = [cmd for cmd in _writes(fake.calls) if cmd[1:3] == ["mr", "create"]]
+        self.assertEqual(
+            creates,
+            [
+                [
+                    "glab", "mr", "create", "--source-branch", "bong/spec-1", "--target-branch", "main",
+                    "--title", "Auth spec", "--description", "Closes #1\n\n- #2 Ticket 2\n- #3 Ticket 3\n",
+                    "--yes", "-R", "Bongbetic/demo",
+                ]
+            ],
+        )
+
+    def test_no_recorded_command_closes_the_parent(self) -> None:
+        runs = {
+            "happy path": {},
+            "no pull request": {"no_pr": True},
+            "gitlab": {"platform": "gitlab"},
+        }
+        for label, kwargs in runs.items():
+            with self.subTest(run=label):
+                fake = FinishFake(CLOSED_CHILDREN, PARENT_VIEWS)
+                self._finish(fake, **kwargs)
+                for cmd in fake.calls:
+                    self.assertNotIn("close", cmd, cmd)
+                    self.assertFalse(any(pair == ("issue", "close") for pair in zip(cmd, cmd[1:])), cmd)
+
+    def test_cli_dry_run_exits_zero_with_the_plan_on_stdout(self) -> None:
+        result = self._finish_cli(FinishFake(CLOSED_CHILDREN, PARENT_VIEWS), ["1", "--dry-run"])
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["status"], "dry-run")
+
+    def test_cli_refusal_exits_one_with_the_result_on_stdout(self) -> None:
+        issues = make_spec([make_issue(2, READY, "src/a/**")])
+        result = self._finish_cli(FinishFake(issues, PARENT_VIEWS), ["1"])
+        self.assertEqual(result.exit_code, 1, result.stderr)
+        self.assertEqual(json.loads(result.stdout), {"status": "refused", "open_children": [2]})
+
+    def test_finish_spec_help_exits_zero(self) -> None:
+        self.assertEqual(run_cli(bong_tracker, ["finish-spec", "--help"]).exit_code, 0)
 
 
 if __name__ == "__main__":
