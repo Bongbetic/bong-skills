@@ -30,6 +30,7 @@ from bong_common import (
     resolve_repo_path,
     run_cmd,
     update_state,
+    validate_id,
 )
 
 FAILURE_HISTORY_LIMIT = 5
@@ -165,6 +166,8 @@ def runtime_mode(config: dict[str, Any]) -> str:
 def worker_timeout_ms(config: dict[str, Any], timeout_ms: int | None = None) -> int:
     """Wait for a worker reply: the --timeout value when given, else runtime.worker_timeout_ms, else the default."""
     if timeout_ms is not None:
+        if isinstance(timeout_ms, bool) or not isinstance(timeout_ms, int) or timeout_ms < 1:
+            raise ValueError(f"--timeout must be an integer >= 1 (got {timeout_ms!r})")
         return timeout_ms
     runtime = config.get("runtime") or {}
     if "worker_timeout_ms" not in runtime:
@@ -239,6 +242,16 @@ def spawn_agent_pane(
                     "cwd": existing.get("cwd", str(target_cwd)),
                 }
 
+    kind = str(role_cfg.get("agent", "")).strip()
+    if not kind:
+        raise ValueError(f"Role '{role}' missing 'agent' kind in config.roles.")
+    agent_flags = build_agent_args(
+        kind=kind,
+        model=role_cfg.get("model"),
+        effort=role_cfg.get("effort"),
+        extra_args=role_cfg.get("extra_args"),
+    )
+
     caller_pane = os.environ.get("HERDR_PANE_ID", "")
     layout_cmd = ["herdr", "pane", "layout"]
     if caller_pane:
@@ -264,16 +277,6 @@ def spawn_agent_pane(
         cwd=root,
     )
     pane_id = _extract_pane_id(_parse_json_output(split_proc.stdout))
-
-    kind = str(role_cfg.get("agent", "")).strip()
-    if not kind:
-        raise ValueError(f"Role '{role}' missing 'agent' kind in config.roles.")
-    agent_flags = build_agent_args(
-        kind=kind,
-        model=role_cfg.get("model"),
-        effort=role_cfg.get("effort"),
-        extra_args=role_cfg.get("extra_args"),
-    )
 
     start_cmd = ["herdr", "agent", "start", agent_name, "--kind", kind, "--pane", pane_id]
     if agent_flags:
@@ -396,14 +399,14 @@ def ask_agent_pane(
 
 def record_failure(
     config: dict[str, Any],
-    ticket_id: str,
+    ticket_id: str | int,
     reason: str,
     state_path: str = DEFAULT_STATE_PATH,
     repo_root: Path | None = None,
 ) -> dict[str, Any]:
     """Record a failed attempt on ticket_id and return Advisor / Human escalation flags."""
     root = repo_root or find_repo_root()
-    key = str(ticket_id).lstrip("#")
+    key = validate_id(ticket_id)
 
     advisor_cfg = _advisor_cfg(config)
     enabled = advisor_enabled(config)
@@ -450,13 +453,13 @@ def record_failure(
 
 
 def reset_failures(
-    ticket_id: str,
+    ticket_id: str | int,
     state_path: str = DEFAULT_STATE_PATH,
     repo_root: Path | None = None,
 ) -> dict[str, Any]:
     """Clear failure tracking state for a passed ticket."""
     root = repo_root or find_repo_root()
-    key = str(ticket_id).lstrip("#")
+    key = validate_id(ticket_id)
     existed = False
 
     def forget(locked: dict[str, Any]) -> None:
@@ -470,7 +473,7 @@ def reset_failures(
 
 def escalate_to_advisor(
     config: dict[str, Any],
-    ticket_id: str,
+    ticket_id: str | int,
     log_file: Path,
     handoff_path: Path | None = None,
     timeout_ms: int | None = None,
@@ -480,7 +483,7 @@ def escalate_to_advisor(
 ) -> dict[str, Any]:
     """Consult Advisor role after >3 failures (lazy Herdr spawn or handoff brief)."""
     root = repo_root or find_repo_root()
-    key = str(ticket_id).lstrip("#")
+    key = validate_id(ticket_id)
     if not advisor_enabled(config):
         raise RuntimeError("Advisor role is disabled in .bong/config.json.")
     mode = runtime_mode(config)
@@ -521,6 +524,7 @@ def escalate_to_advisor(
 
     if mode in HERDR_FREE_MODES:
         brief_path = root / ".bong" / "handoffs" / f"ticket-{key}-advisor-brief.md"
+        brief_path.parent.mkdir(parents=True, exist_ok=True)
         brief_path.write_text(prompt, encoding="utf-8")
         # subagents and single need no Herdr pane. The brief is the consultation itself: the orchestrator hands it to the Advisor.
         answered = True
@@ -663,6 +667,8 @@ def main(argv: list[str] | None = None) -> int:
             out = reset_failures(args.ticket_id, state_path=args.state, repo_root=repo_root)
         elif args.command == "stop":
             out = stop_panes(name=args.name, stop_all=args.all, state_path=args.state, repo_root=repo_root)
+            emit(out, pretty=args.pretty)
+            return 1 if out["failed"] else 0
         else:
             config = load_config(args.config, repo_root=repo_root)
             if args.command == "spawn":

@@ -798,5 +798,18 @@ class TestWorktreeSubcommands(_RepoTestCase):
         self.assertFalse(self._spec_wt().exists())
 
 
+class TestStatusListsOnlyBongWorktrees(_RepoTestCase):
+    def test_worktree_under_a_sibling_prefix_is_not_listed(self) -> None:
+        ticket_wt = self._ticket_wt("501")
+        old = self.repo / ".bong" / "worktrees-old" / "x"
+        old.parent.mkdir(parents=True)
+        self._git(self.repo, "worktree", "add", "--detach", str(old), "main")
+        result = self._cli(["status"])
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        printed = json.loads(result.stdout)
+        self.assertEqual([entry["worktree"] for entry in printed["worktrees"]], [str(ticket_wt.resolve())])
+        self.assertEqual(printed["all_worktree_count"], 3)
+
+
 if __name__ == "__main__":
     unittest.main()

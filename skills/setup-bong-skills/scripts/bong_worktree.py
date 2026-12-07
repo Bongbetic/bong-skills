@@ -399,9 +399,9 @@ def list_worktree_status(repo_root: Path) -> dict[str, Any]:
     if cur:
         entries.append(cur)
 
-    wt_prefix = str((repo_root / ".bong" / "worktrees").resolve())
+    wt_dir = (repo_root / ".bong" / "worktrees").resolve()
     bong_worktrees = [
-        e for e in entries if str(Path(e.get("worktree", "")).resolve()).startswith(wt_prefix)
+        e for e in entries if wt_dir in Path(e.get("worktree", "")).resolve().parents
     ]
     return {"worktrees": bong_worktrees, "all_worktree_count": len(entries)}
 

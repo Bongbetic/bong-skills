@@ -208,6 +208,7 @@ Then T23: one real run of setup, plan and orchestrate on a throwaway repository.
 - [ ] T25 CLI coverage tests for untested commands
 - [x] T26 Rules template and format
 - [x] T27 Flow: deliver and check project rules
+- [x] T29 Herdr and worktree fixes found by the coverage tests (added during implementation): no pane split before the role is validated; brief directory created; `--timeout` and ticket ids validated; `stop` exits 1 on a failed close; `status` matches worktree paths by component
 - [x] T28 Principles template rewrite
 - [x] T13 Shared reference files
 - [ ] T24 Skill checker: drift, budget, must-keep rules

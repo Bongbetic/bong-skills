@@ -221,6 +221,14 @@ class TestFailureHistory(_HerdrRepo):
         self.assertEqual(result["consecutive_failures"], 3)
         self.assertEqual([item["reason"] for item in self.state()["tickets"]["21"]["history"]], ["fail 3"])
 
+    def test_integer_ticket_id_shares_the_digit_string_record(self) -> None:
+        cfg = self.config(mode="subagents")
+        bong_herdr.record_failure(cfg, 21, "fail 1", repo_root=self.root)
+        result = bong_herdr.record_failure(cfg, "21", "fail 2", repo_root=self.root)
+        self.assertEqual(result["ticket_id"], "21")
+        self.assertEqual(result["consecutive_failures"], 2)
+        self.assertEqual(sorted(self.state()["tickets"]), ["21"])
+
 
 class TestAdvisorEnabledDefault(_HerdrRepo):
     def test_missing_enabled_key_is_disabled_at_every_call_site(self) -> None:
@@ -691,7 +699,7 @@ class TestHerdrSubcommands(_HerdrCliRepo):
         self.seed_panes({"worker-1": "w1:p2"})
         self.herdr["close_fails"] = True
         result = self.run_main(self.config(), "stop", "--name", "worker-1")
-        # Exit code not asserted: stop exits 0 after a failed close. Reported as a bug, not pinned here.
+        # Exit code not asserted: stop exits 1 after a failed close; pinned in the stop exit-code test.
         out = json.loads(result.stdout)
         self.assertEqual(out["closed"], [])
         self.assertEqual(out["failed"], [{"agent": "worker-1", "pane_id": "w1:p2", "error": "exit 1: close boom"}])
@@ -751,6 +759,94 @@ class TestHerdrSubcommands(_HerdrCliRepo):
         prompt_cmds = [cmd for cmd in self.calls if cmd[:3] == ["herdr", "agent", "prompt"]]
         self.assertEqual(prompt_cmds[0][-2:], ["--timeout", "1000"])
         self.assertEqual(self.state()["tickets"]["21"]["advisor_consultations"], 1)
+
+    def test_spawn_role_without_agent_kind_splits_no_pane(self) -> None:
+        cfg = self.config()
+        cfg["roles"]["worker"] = {}
+        result = self.run_main(cfg, "spawn", "worker", "--name", "worker-1")
+        self.assertEqual(self.assert_json_error(result), "Role 'worker' missing 'agent' kind in config.roles.")
+        self.assertEqual([cmd for cmd in self.calls if cmd[:3] == ["herdr", "pane", "split"]], [])
+        self.assertEqual(self.calls, [["herdr", "status"]])
+        self.assertNotIn("worker-1", self.state()["panes"])
+
+    def test_escalate_creates_brief_directory_for_a_handoff_outside_handoffs(self) -> None:
+        cfg = self.config(mode="subagents")
+        self.record_failures(cfg, 4)
+        handoff = self.root / "x" / "plan.md"
+        result = self.run_main(cfg, "escalate", "21", "--log-file", str(self.log_file), "--handoff", str(handoff))
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        out = json.loads(result.stdout)
+        self.assertEqual(out["status"], "brief_ready")
+        self.assertEqual(out["handoff_path"], str(handoff))
+        brief = Path(out["brief_path"])
+        self.assertEqual(brief, self.root / ".bong" / "handoffs" / "ticket-21-advisor-brief.md")
+        self.assertIn("--- FAILURE LOG ---\npytest assertion failed", brief.read_text(encoding="utf-8"))
+
+    def test_ask_timeout_below_one_is_a_json_error_and_sends_no_prompt(self) -> None:
+        result = self.run_main(self.config(), "ask", "worker-1", "--prompt", "hi", "--timeout", "0")
+        self.assertEqual(self.assert_json_error(result), "--timeout must be an integer >= 1 (got 0)")
+        self.assertEqual(self.calls, [])
+
+    def test_escalate_timeout_below_one_is_a_json_error_and_writes_nothing(self) -> None:
+        cfg = self.config()
+        self.record_failures(cfg, 4)
+        result = self.run_main(cfg, "escalate", "21", "--log-file", str(self.log_file), "--timeout", "0")
+        self.assertEqual(self.assert_json_error(result), "--timeout must be an integer >= 1 (got 0)")
+        self.assertEqual(self.calls, [])
+        self.assertFalse((self.root / ".bong" / "handoffs").exists())
+
+    def test_record_failure_rejects_path_like_ticket_id_and_writes_no_state(self) -> None:
+        result = self.run_main(self.config(mode="subagents"), "record-failure", "../x", "--reason", "r")
+        self.assertEqual(
+            self.assert_json_error(result), "invalid id '../x': expected digits with an optional leading '#'"
+        )
+        self.assertFalse((self.root / ".bong" / "state.json").exists())
+
+    def test_escalate_rejects_path_like_ticket_id_and_creates_no_file(self) -> None:
+        result = self.run_main(
+            self.config(mode="subagents"), "escalate", "../x", "--log-file", str(self.log_file), "--force"
+        )
+        self.assertEqual(
+            self.assert_json_error(result), "invalid id '../x': expected digits with an optional leading '#'"
+        )
+        self.assertFalse((self.root / ".bong" / "handoffs").exists())
+
+    def test_reset_failures_rejects_path_like_ticket_id_and_writes_no_state(self) -> None:
+        result = self.run_main(self.config(mode="subagents"), "reset-failures", "../x")
+        self.assertEqual(
+            self.assert_json_error(result), "invalid id '../x': expected digits with an optional leading '#'"
+        )
+        self.assertFalse((self.root / ".bong" / "state.json").exists())
+
+    def test_hash_and_plain_ticket_ids_share_one_failure_counter(self) -> None:
+        cfg = self.config(mode="subagents")
+        first = self.run_main(cfg, "record-failure", "#7", "--reason", "a")
+        second = self.run_main(cfg, "record-failure", "7", "--reason", "b")
+        self.assertEqual(first.exit_code, 0, first.stderr)
+        self.assertEqual(second.exit_code, 0, second.stderr)
+        self.assertEqual(json.loads(second.stdout)["ticket_id"], "7")
+        self.assertEqual(json.loads(second.stdout)["consecutive_failures"], 2)
+        self.assertEqual(sorted(self.state()["tickets"]), ["7"])
+
+    def test_stop_exits_one_when_a_pane_close_fails_and_still_prints_the_result(self) -> None:
+        self.seed_panes({"worker-1": "w1:p2"})
+        self.herdr["close_fails"] = True
+        result = self.run_main(self.config(), "stop", "--name", "worker-1")
+        self.assertEqual(result.exit_code, 1, result.stdout)
+        self.assertEqual(result.stderr, "")
+        self.assertEqual(
+            json.loads(result.stdout),
+            {"closed": [], "failed": [{"agent": "worker-1", "pane_id": "w1:p2", "error": "exit 1: close boom"}]},
+        )
+        self.assertEqual(self.state()["panes"]["worker-1"]["pane_id"], "w1:p2")
+
+    def test_stop_unknown_name_is_idempotent_and_exits_zero(self) -> None:
+        self.seed_panes({"worker-1": "w1:p2"})
+        result = self.run_main(self.config(), "stop", "--name", "nobody")
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), {"closed": [], "failed": []})
+        self.assertEqual(self.calls, [])
+        self.assertEqual(sorted(self.state()["panes"]), ["worker-1"])
 
 
 if __name__ == "__main__":
