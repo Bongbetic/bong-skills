@@ -600,6 +600,15 @@ def _review_problems(path: Path, head_sha: str, required_rules: tuple[str, ...] 
     return problems
 
 
+def checks_problems(repo_root: Path, ticket_id: str | int, head_sha: str) -> list[str]:
+    """Reasons the checks evidence file for a ticket is not valid at head_sha; the review file is not read.
+
+    An empty list means the checks evidence is valid. Only the gate writes this file, so these reasons are
+    fixed by running gate-ticket again.
+    """
+    return _checks_problems(checks_evidence_path(repo_root, validate_id(ticket_id)), head_sha)
+
+
 def evidence_problems(
     repo_root: Path,
     ticket_id: str | int,

@@ -343,6 +343,7 @@ ACTION_TABLE: list[tuple[str, dict[str, Any], str]] = [
     ("in-review", {}, "review"),
     ("in-review", {"checks_stale": True}, "gate"),
     ("in-review", {"checks_stale": True, "review_blocked": True}, "gate"),
+    ("in-review", {"evidence_ok": True, "checks_stale": True}, "land"),
     ("in-progress", {"worktree_exists": False}, "release"),
     ("in-progress", {"worktree_exists": True, "ahead": 2}, "gate"),
     ("in-progress", {"worktree_exists": True, "ahead": 2, "review_blocked": True}, "dispatch"),
@@ -490,6 +491,51 @@ class TestResume(FlowRepoTestCase):
         self.assertEqual(self._cli(["gate-ticket", "42", "116"]).exit_code, 0)
         self.assertEqual(self._checks_record(116)["head_sha"], head2)
         self.assertEqual(self._row(116)["action"], "land")
+
+    def _gated_in_review(self, ticket: int) -> Path:
+        """An in-review ticket whose checks file was written by a passing gate at its head."""
+        self.tracker.add(make_issue(ticket, ["ticket", "in-review"], issue_body(touches="src/**")))
+        return self._ready(ticket)
+
+    def _edit_checks(self, ticket: int, **changes: Any) -> None:
+        path = bong_common.checks_evidence_path(self.repo, ticket)
+        record = json.loads(path.read_text(encoding="utf-8"))
+        record.update(changes)
+        path.write_text(json.dumps(record), encoding="utf-8")
+
+    def _assert_gate_then_land(self, ticket: int, rules: str = "Rules: none") -> None:
+        """resume says gate; after the gate and a PASS review at the new head, resume says land."""
+        self.assertEqual(self._row(ticket)["action"], "gate")
+        self.assertEqual(self._cli(["gate-ticket", "42", str(ticket)]).exit_code, 0)
+        self.assertEqual(self._row(ticket)["action"], "review")
+        self._write_review(ticket, "PASS", self._head(self.repo / ".bong" / "worktrees" / f"ticket-{ticket}"), rules)
+        self.assertEqual(self._row(ticket)["action"], "land")
+
+    def test_checks_failed_at_head_sends_in_review_to_gate(self) -> None:
+        self._gated_in_review(118)
+        self._edit_checks(118, status="fail")
+        self._assert_gate_then_land(118)
+
+    def test_checks_dirty_at_head_sends_in_review_to_gate(self) -> None:
+        self._gated_in_review(119)
+        self._edit_checks(119, dirty=True)
+        self._assert_gate_then_land(119)
+
+    def test_checks_not_written_by_gate_at_head_sends_in_review_to_gate(self) -> None:
+        self._gated_in_review(122)
+        self._edit_checks(122, gate=False)
+        self._assert_gate_then_land(122)
+
+    def test_blocked_review_with_failed_checks_at_head_still_sends_to_gate(self) -> None:
+        wt = self._gated_in_review(120)
+        self._write_review(120, "BLOCKED", self._head(wt))
+        self._edit_checks(120, status="fail")
+        self.assertEqual(self._row(120)["action"], "gate")
+
+    def test_rule_added_after_the_gate_sends_in_review_to_gate(self) -> None:
+        self._gated_in_review(123)
+        self._write_rules(rules_doc(RULE_FORBIDDEN))
+        self._assert_gate_then_land(123, rules="Rules: R3 ok")
 
     def test_unknown_blocker_counts_as_open(self) -> None:
         self.tracker.add(make_issue(108, ["ticket", "ready-for-agent"], issue_body(), blocked_by=(999,)))

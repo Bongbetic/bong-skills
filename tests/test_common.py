@@ -589,6 +589,23 @@ class TestEvidenceProblems(unittest.TestCase):
         self.write_review(REVIEW_PASS)
         self.assertEqual(self.problems(), [])
 
+    def test_checks_problems_reports_only_the_checks_file(self) -> None:
+        self.write_checks(CHECKS_PASS)
+        self.assertEqual(bong_common.checks_problems(self.root, "7", HEAD), [])
+        self.assertEqual(self.problems(), ["review file .bong/handoffs/ticket-7-review.md is missing"])
+        self.assertEqual(
+            bong_common.checks_problems(self.root, "7", OLD_HEAD),
+            ["checks file .bong/handoffs/ticket-7-checks.json is stale: head 0123456789ab is not fedcba987654"],
+        )
+        self.write_checks(json.dumps({"head_sha": HEAD, "status": "pass", "gate": True, "dirty": True}))
+        self.assertEqual(
+            bong_common.checks_problems(self.root, "7", HEAD),
+            [
+                "checks file .bong/handoffs/ticket-7-checks.json ran on uncommitted changes; "
+                "commit, then rerun gate-ticket"
+            ],
+        )
+
     def test_missing_checks_file(self) -> None:
         self.write_review(REVIEW_PASS)
         self.assertEqual(self.problems(), ["checks file .bong/handoffs/ticket-7-checks.json is missing"])

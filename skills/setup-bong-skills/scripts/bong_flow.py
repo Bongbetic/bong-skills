@@ -29,6 +29,7 @@ from bong_common import (
     HANDOFFS_DIR,
     add_common_args,
     checks_evidence_path,
+    checks_problems,
     emit,
     evidence_problems,
     find_repo_root,
@@ -359,6 +360,13 @@ def _rule_result_problems(repo_root: Path, ticket: int, applied: list[dict[str, 
     ]
 
 
+def _checks_need_gate(repo_root: Path, ticket: int, head: str | None, applied: list[dict[str, Any]]) -> bool:
+    """True when the checks evidence is missing, stale or not valid at head: only running the gate again fixes it."""
+    if head is None:
+        return True
+    return bool(checks_problems(repo_root, ticket, head) or _rule_result_problems(repo_root, ticket, applied))
+
+
 def _ticket_evidence_problems(
     repo_root: Path, ticket: int, head: str, parsed: dict[str, Any], applied: list[dict[str, Any]]
 ) -> list[str]:
@@ -616,7 +624,7 @@ def _ticket_facts(
             facts["evidence_ok"] = head is not None and not _ticket_evidence_problems(
                 repo_root, number, head, parsed, applied
             )
-            facts["checks_stale"] = head is None or _evidence_head(repo_root, number) != head
+            facts["checks_stale"] = _checks_need_gate(repo_root, number, head, applied)
     if state == "ready-for-agent":
         facts["blockers_closed"] = _blockers_closed(issue, by_num, config, repo_root)
     return facts
