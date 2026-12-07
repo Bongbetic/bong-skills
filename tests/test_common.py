@@ -8,6 +8,7 @@ import contextlib
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -347,6 +348,236 @@ class TestStateLockProbe(_StateTempDir):
         finally:
             fcntl.flock(holder, fcntl.LOCK_UN)
             os.close(holder)
+
+
+HEAD = "0123456789abcdef0123456789abcdef01234567"
+OLD_HEAD = "fedcba9876543210fedcba9876543210fedcba98"
+CHECKS_PASS = json.dumps(
+    {"ticket": "7", "head_sha": HEAD, "status": "pass", "results": [], "dirty": False},
+    indent=2,
+)
+REVIEW_PASS = f"Verdict: PASS\nHead: {HEAD}\nRules: none\n"
+
+
+class TestCheckTimeoutConfig(unittest.TestCase):
+    def example(self) -> dict[str, Any]:
+        return json.loads(helpers.CONFIG_TEMPLATE.read_text(encoding="utf-8"))
+
+    def test_example_declares_check_timeout(self) -> None:
+        self.assertEqual(self.example()["runtime"]["check_timeout_s"], 1800)
+
+    def test_positive_int_is_accepted_and_absent_is_fine(self) -> None:
+        config = self.example()
+        config["runtime"]["check_timeout_s"] = 1
+        bong_common.validate_config(config)
+        del config["runtime"]["check_timeout_s"]
+        bong_common.validate_config(config)
+
+    def test_zero_string_and_bool_are_rejected(self) -> None:
+        for bad in (0, "1800", True):
+            with self.subTest(value=bad):
+                config = self.example()
+                config["runtime"]["check_timeout_s"] = bad
+                with self.assertRaisesRegex(ValueError, r"runtime\.check_timeout_s must be an integer >= 1"):
+                    bong_common.validate_config(config)
+
+
+class TestEvidencePaths(unittest.TestCase):
+    def test_paths_under_handoffs_with_validated_id(self) -> None:
+        root = Path("/repo")
+        self.assertEqual(bong_common.HANDOFFS_DIR, ".bong/handoffs")
+        self.assertEqual(
+            bong_common.checks_evidence_path(root, "#7"),
+            Path("/repo/.bong/handoffs/ticket-7-checks.json"),
+        )
+        self.assertEqual(
+            bong_common.review_evidence_path(root, 7),
+            Path("/repo/.bong/handoffs/ticket-7-review.md"),
+        )
+
+    def test_bad_ticket_id_is_rejected(self) -> None:
+        with self.assertRaisesRegex(ValueError, "invalid id"):
+            bong_common.checks_evidence_path(Path("/repo"), "../7")
+
+
+class TestParseReviewEvidence(unittest.TestCase):
+    def test_pass_with_no_rules(self) -> None:
+        parsed = bong_common.parse_review_evidence(REVIEW_PASS)
+        self.assertEqual(parsed["verdict"], "PASS")
+        self.assertEqual(parsed["head"], HEAD)
+        self.assertEqual(parsed["rules"], {})
+        self.assertEqual(parsed["problems"], [])
+
+    def test_blocked_with_rule_results(self) -> None:
+        text = f"Verdict: BLOCKED\nHead: {HEAD}\nRules: R1 ok, R4 fail\n\n### Blockers\n- none\n"
+        parsed = bong_common.parse_review_evidence(text)
+        self.assertEqual(parsed["verdict"], "BLOCKED")
+        self.assertEqual(parsed["rules"], {"R1": "ok", "R4": "fail"})
+        self.assertEqual(parsed["problems"], [])
+
+    def test_blank_lines_before_the_three_lines_are_skipped(self) -> None:
+        parsed = bong_common.parse_review_evidence(f"\n\nVerdict: PASS\n\nHead: {HEAD}\n\nRules: none\n")
+        self.assertEqual(parsed["verdict"], "PASS")
+        self.assertEqual(parsed["problems"], [])
+
+    def test_missing_rules_line_is_a_problem(self) -> None:
+        parsed = bong_common.parse_review_evidence(f"Verdict: PASS\nHead: {HEAD}\n")
+        self.assertIsNone(parsed["rules"])
+        self.assertEqual(parsed["problems"], ["no 'Rules:' line"])
+
+    def test_malformed_rules_line_is_a_problem(self) -> None:
+        parsed = bong_common.parse_review_evidence(f"Verdict: PASS\nHead: {HEAD}\nRules: R1 maybe\n")
+        self.assertIsNone(parsed["rules"])
+        self.assertEqual(len(parsed["problems"]), 1)
+        self.assertIn("malformed", parsed["problems"][0])
+
+    def test_wrong_verdict_and_head_lines_are_named(self) -> None:
+        parsed = bong_common.parse_review_evidence("Verdict: pass\nHead: xyz\nRules: none\n")
+        self.assertIsNone(parsed["verdict"])
+        self.assertIsNone(parsed["head"])
+        self.assertEqual(
+            parsed["problems"],
+            ["line 1 is not 'Verdict: PASS' or 'Verdict: BLOCKED'", "line 2 is not 'Head: <sha>'"],
+        )
+
+    def test_empty_text_reports_every_line(self) -> None:
+        parsed = bong_common.parse_review_evidence("")
+        self.assertEqual(len(parsed["problems"]), 3)
+        self.assertEqual(parsed["rules"], None)
+
+
+class TestReviewHeadMatches(unittest.TestCase):
+    def test_equal_and_prefix_of_seven_or_more(self) -> None:
+        self.assertTrue(bong_common.review_head_matches(HEAD, HEAD))
+        self.assertTrue(bong_common.review_head_matches(HEAD[:7], HEAD))
+
+    def test_short_prefix_other_sha_and_missing_are_refused(self) -> None:
+        self.assertFalse(bong_common.review_head_matches(HEAD[:6], HEAD))
+        self.assertFalse(bong_common.review_head_matches(OLD_HEAD, HEAD))
+        self.assertFalse(bong_common.review_head_matches(None, HEAD))
+
+
+class TestEvidenceProblems(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.handoffs = self.root / ".bong" / "handoffs"
+        self.handoffs.mkdir(parents=True)
+
+    def write_checks(self, text: str) -> None:
+        (self.handoffs / "ticket-7-checks.json").write_text(text, encoding="utf-8")
+
+    def write_review(self, text: str) -> None:
+        (self.handoffs / "ticket-7-review.md").write_text(text, encoding="utf-8")
+
+    def problems(self, head: str = HEAD, required: tuple[str, ...] = ()) -> list[str]:
+        return bong_common.evidence_problems(self.root, "7", head, required_rules=required)
+
+    def test_passing_checks_and_pass_review_are_acceptable(self) -> None:
+        self.write_checks(CHECKS_PASS)
+        self.write_review(REVIEW_PASS)
+        self.assertEqual(self.problems(), [])
+
+    def test_missing_checks_file(self) -> None:
+        self.write_review(REVIEW_PASS)
+        self.assertEqual(self.problems(), ["checks file .bong/handoffs/ticket-7-checks.json is missing"])
+
+    def test_checks_file_not_json(self) -> None:
+        self.write_checks("{not json")
+        self.write_review(REVIEW_PASS)
+        self.assertIn(
+            "checks file .bong/handoffs/ticket-7-checks.json is not valid JSON",
+            self.problems(),
+        )
+
+    def test_checks_status_fail(self) -> None:
+        self.write_checks(json.dumps({"head_sha": HEAD, "status": "fail"}))
+        self.write_review(REVIEW_PASS)
+        self.assertEqual(
+            self.problems(),
+            ["checks file .bong/handoffs/ticket-7-checks.json has status 'fail', not 'pass'"],
+        )
+
+    def test_stale_checks_names_both_short_shas(self) -> None:
+        self.write_checks(json.dumps({"head_sha": OLD_HEAD, "status": "pass"}))
+        self.write_review(REVIEW_PASS)
+        problems = self.problems()
+        self.assertEqual(len(problems), 1)
+        self.assertIn("stale", problems[0])
+        self.assertIn(OLD_HEAD[:12], problems[0])
+        self.assertIn(HEAD[:12], problems[0])
+
+    def test_review_missing(self) -> None:
+        self.write_checks(CHECKS_PASS)
+        self.assertEqual(self.problems(), ["review file .bong/handoffs/ticket-7-review.md is missing"])
+
+    def test_blocked_review_is_refused(self) -> None:
+        self.write_checks(CHECKS_PASS)
+        self.write_review(f"Verdict: BLOCKED\nHead: {HEAD}\nRules: none\n")
+        self.assertEqual(
+            self.problems(),
+            ["review file .bong/handoffs/ticket-7-review.md verdict is BLOCKED, not PASS"],
+        )
+
+    def test_pass_review_for_old_head_is_stale(self) -> None:
+        self.write_checks(CHECKS_PASS)
+        self.write_review(f"Verdict: PASS\nHead: {OLD_HEAD}\nRules: none\n")
+        problems = self.problems()
+        self.assertEqual(len(problems), 1)
+        self.assertIn("review file .bong/handoffs/ticket-7-review.md is stale", problems[0])
+
+    def test_review_head_prefix_of_seven_is_accepted(self) -> None:
+        self.write_checks(CHECKS_PASS)
+        self.write_review(f"Verdict: PASS\nHead: {HEAD[:7]}\nRules: none\n")
+        self.assertEqual(self.problems(), [])
+
+    def test_failed_rule_is_named(self) -> None:
+        self.write_checks(CHECKS_PASS)
+        self.write_review(f"Verdict: PASS\nHead: {HEAD}\nRules: R1 ok, R4 fail\n")
+        self.assertEqual(
+            self.problems(),
+            ["review file .bong/handoffs/ticket-7-review.md marks rule R4 as fail"],
+        )
+
+    def test_required_rule_absent_from_line_is_named(self) -> None:
+        self.write_checks(CHECKS_PASS)
+        self.write_review(f"Verdict: PASS\nHead: {HEAD}\nRules: R1 ok\n")
+        self.assertEqual(self.problems(), [])
+        self.assertEqual(
+            self.problems(required=("R1", "R7")),
+            ["review file .bong/handoffs/ticket-7-review.md does not list required rule R7"],
+        )
+
+    def test_rules_none_with_required_rule_is_missing_it(self) -> None:
+        self.write_checks(CHECKS_PASS)
+        self.write_review(REVIEW_PASS)
+        self.assertEqual(
+            self.problems(required=("R7",)),
+            ["review file .bong/handoffs/ticket-7-review.md does not list required rule R7"],
+        )
+
+    def test_missing_rules_line_names_the_file(self) -> None:
+        self.write_checks(CHECKS_PASS)
+        self.write_review(f"Verdict: PASS\nHead: {HEAD}\n")
+        self.assertEqual(
+            self.problems(),
+            [
+                "review file .bong/handoffs/ticket-7-review.md: no 'Rules:' line",
+                "review file .bong/handoffs/ticket-7-review.md has no usable Rules: line",
+            ],
+        )
+
+
+class TestTicketHeadSha(unittest.TestCase):
+    def test_returns_branch_head_and_fails_for_missing_branch(self) -> None:
+        repo = helpers.make_repo()
+        self.addCleanup(shutil.rmtree, repo, ignore_errors=True)
+        head = bong_common.run_cmd(["git", "rev-parse", "HEAD"], cwd=repo).stdout.strip()
+        bong_common.run_cmd(["git", "branch", "bong/ticket-7", "HEAD"], cwd=repo)
+        self.assertEqual(bong_common.ticket_head_sha(repo, "#7"), head)
+        with self.assertRaises(RuntimeError):
+            bong_common.ticket_head_sha(repo, "8")
 
 
 if __name__ == "__main__":

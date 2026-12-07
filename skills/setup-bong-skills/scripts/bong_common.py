@@ -391,6 +391,7 @@ def validate_config(config: Any) -> None:
             )
     _check_min_int(runtime, "runtime.max_parallel_workers", 1, problems)
     _check_min_int(runtime, "runtime.worker_timeout_ms", 1, problems)
+    _check_min_int(runtime, "runtime.check_timeout_s", 1, problems)
 
     roles = _optional_object(config, "roles", problems)
     for name, role in roles.items():
@@ -424,6 +425,148 @@ def validate_id(value: Any) -> str:
     if not _ID_PATTERN.fullmatch(text):
         raise ValueError(f"invalid id {value!r}: expected digits with an optional leading '#'")
     return text.removeprefix("#")
+
+
+HANDOFFS_DIR = ".bong/handoffs"
+_VERDICT_LINES = {"Verdict: PASS": "PASS", "Verdict: BLOCKED": "BLOCKED"}
+_HEAD_LINE = re.compile(r"Head: ([0-9a-fA-F]{7,64})")
+_RULE_ITEM = re.compile(r"(R[0-9]+) (ok|fail)")
+_REVIEW_HEAD_MIN_CHARS = 7
+
+
+def checks_evidence_path(repo_root: Path, ticket_id: str | int) -> Path:
+    """Path of the checks evidence file for a ticket (written by run-checks)."""
+    return repo_root / HANDOFFS_DIR / f"ticket-{validate_id(ticket_id)}-checks.json"
+
+
+def review_evidence_path(repo_root: Path, ticket_id: str | int) -> Path:
+    """Path of the review verdict file a reviewer writes for a ticket."""
+    return repo_root / HANDOFFS_DIR / f"ticket-{validate_id(ticket_id)}-review.md"
+
+
+def _parse_rules_line(line: str, problems: list[str]) -> dict[str, str] | None:
+    """Rule id to ok/fail from a 'Rules:' line; None and a problem when the line is missing or malformed."""
+    if line == "Rules: none":
+        return {}
+    if not line.startswith("Rules:"):
+        problems.append("no 'Rules:' line")
+        return None
+    rules: dict[str, str] = {}
+    for item in line[len("Rules:"):].split(","):
+        match = _RULE_ITEM.fullmatch(item.strip())
+        if match is None:
+            problems.append("the 'Rules:' line is malformed; expected 'Rules: none' or 'Rules: R1 ok, R4 fail'")
+            return None
+        rules[match.group(1)] = match.group(2)
+    return rules
+
+
+def parse_review_evidence(text: str) -> dict[str, Any]:
+    """Read the first three non-empty lines of a review file: verdict, head sha and rules.
+
+    Returns verdict ("PASS", "BLOCKED" or None), head (lower-case sha or None), rules (rule id to
+    "ok"/"fail", {} for 'Rules: none', None when the line is missing or malformed) and problems, one
+    plain sentence per format problem.
+    """
+    lines = [line.strip() for line in text.splitlines() if line.strip()][:3]
+    lines += [""] * (3 - len(lines))
+    problems: list[str] = []
+
+    verdict = _VERDICT_LINES.get(lines[0])
+    if verdict is None:
+        problems.append("line 1 is not 'Verdict: PASS' or 'Verdict: BLOCKED'")
+
+    head_match = _HEAD_LINE.fullmatch(lines[1])
+    head = head_match.group(1).lower() if head_match else None
+    if head is None:
+        problems.append("line 2 is not 'Head: <sha>'")
+
+    rules = _parse_rules_line(lines[2], problems)
+    return {"verdict": verdict, "head": head, "rules": rules, "problems": problems}
+
+
+def review_head_matches(review_head: str | None, head_sha: str) -> bool:
+    """True when the review's Head equals head_sha, or is a prefix of it of at least 7 characters."""
+    if not review_head or not head_sha:
+        return False
+    if review_head == head_sha:
+        return True
+    return len(review_head) >= _REVIEW_HEAD_MIN_CHARS and head_sha.startswith(review_head)
+
+
+def _short_sha(sha: Any) -> str:
+    return str(sha)[:12] if sha else "none"
+
+
+def _evidence_name(path: Path) -> str:
+    return f"{HANDOFFS_DIR}/{path.name}"
+
+
+def _checks_problems(path: Path, head_sha: str) -> list[str]:
+    name = _evidence_name(path)
+    if not path.is_file():
+        return [f"checks file {name} is missing"]
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return [f"checks file {name} is not valid JSON"]
+    if not isinstance(record, dict):
+        return [f"checks file {name} is not a JSON object"]
+
+    problems: list[str] = []
+    if record.get("status") != "pass":
+        problems.append(f"checks file {name} has status {record.get('status')!r}, not 'pass'")
+    checks_head = record.get("head_sha")
+    if checks_head != head_sha:
+        problems.append(
+            f"checks file {name} is stale: head {_short_sha(checks_head)} is not {_short_sha(head_sha)}"
+        )
+    return problems
+
+
+def _review_problems(path: Path, head_sha: str, required_rules: tuple[str, ...] | list[str]) -> list[str]:
+    name = _evidence_name(path)
+    if not path.is_file():
+        return [f"review file {name} is missing"]
+    parsed = parse_review_evidence(path.read_text(encoding="utf-8", errors="replace"))
+    problems = [f"review file {name}: {problem}" for problem in parsed["problems"]]
+    if parsed["verdict"] is not None and parsed["verdict"] != "PASS":
+        problems.append(f"review file {name} verdict is {parsed['verdict']}, not PASS")
+    if parsed["head"] is not None and not review_head_matches(parsed["head"], head_sha):
+        problems.append(
+            f"review file {name} is stale: Head {_short_sha(parsed['head'])} is not {_short_sha(head_sha)}"
+        )
+
+    rules = parsed["rules"]
+    if rules is None:
+        problems.append(f"review file {name} has no usable Rules: line")
+        return problems
+    for rule_id, outcome in sorted(rules.items()):
+        if outcome == "fail":
+            problems.append(f"review file {name} marks rule {rule_id} as fail")
+    for rule_id in required_rules:
+        if rule_id not in rules:
+            problems.append(f"review file {name} does not list required rule {rule_id}")
+    return problems
+
+
+def evidence_problems(
+    repo_root: Path,
+    ticket_id: str | int,
+    head_sha: str,
+    required_rules: tuple[str, ...] | list[str] = (),
+) -> list[str]:
+    """Reasons the evidence for a ticket is not acceptable at head_sha. An empty list means acceptable."""
+    tid = validate_id(ticket_id)
+    return _checks_problems(checks_evidence_path(repo_root, tid), head_sha) + _review_problems(
+        review_evidence_path(repo_root, tid), head_sha, required_rules
+    )
+
+
+def ticket_head_sha(repo_root: Path, ticket_id: str | int) -> str:
+    """Commit at the head of bong/ticket-<id>. Raises RuntimeError when the branch is missing."""
+    tid = validate_id(ticket_id)
+    return run_cmd(["git", "rev-parse", f"bong/ticket-{tid}"], cwd=repo_root).stdout.strip()
 
 
 def emit(obj: Any, pretty: bool = False) -> None:

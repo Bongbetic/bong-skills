@@ -13,7 +13,8 @@
   "runtime": {
     "mode": "herdr",
     "max_parallel_workers": 3,
-    "worker_timeout_ms": 1800000
+    "worker_timeout_ms": 1800000,
+    "check_timeout_s": 1800
   },
   "roles": {
     "orchestrator": {
