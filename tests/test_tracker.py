@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import errno
 import json
+import os
 import shutil
 import subprocess
 import tempfile
@@ -12,7 +14,7 @@ from pathlib import Path
 from unittest import mock
 
 # helpers puts the scripts directory on sys.path; import it before bong_tracker.
-from helpers import make_repo, run_cli
+from helpers import CliResult, make_repo, run_cli
 import bong_common
 import bong_tracker
 
@@ -1565,6 +1567,592 @@ class TestTicketCloseEvidence(unittest.TestCase):
         self.assertEqual(result.exit_code, 1)
         self.assertIn("--no-evidence needs a non-empty reason", result.stderr)
         self.assertEqual(fake.calls, [])
+
+
+PLATFORMS = ("github", "gitea", "gitlab")
+PLATFORM_CLIS = {"github": "gh", "gitea": "gt", "gitlab": "glab"}
+PLATFORM_URLS = {
+    "github": "https://github.com/Bongbetic/demo.git",
+    "gitea": "https://git.example.test/Bongbetic/demo.git",
+    "gitlab": "https://gitlab.example.test/Bongbetic/demo.git",
+}
+NORMALIZED_URLS = {
+    "github": "github.com/bongbetic/demo",
+    "gitea": "git.example.test/bongbetic/demo",
+    "gitlab": "gitlab.example.test/bongbetic/demo",
+}
+TRIAGE_ISSUE = {"number": 4, "title": "Needs a look", "state": "OPEN", "labels": [], "url": "https://git.example.test/4"}
+READY_ISSUE = {
+    "number": 5,
+    "title": "Ready",
+    "state": "OPEN",
+    "labels": [{"name": "ready-for-agent"}],
+    "url": "https://git.example.test/5",
+}
+VIEW_5 = {
+    5: {
+        "number": 5,
+        "title": "Auth",
+        "state": "OPEN",
+        "labels": [{"name": "ticket"}],
+        "body": "Parent: #1\nBlocked by: #3\nTouches: src/a/**",
+        "comments": [],
+        "url": "https://git.example.test/5",
+    }
+}
+# Expected commands per platform. gh and gt flags match their --help text; glab flags are unverified (glab is not installed).
+ENSURE_FIRST = {
+    "github": ["gh", "label", "create", "spec", "--color", "1d76db", "--description", "Parent specification issue", "--force", "-R", "Bongbetic/demo"],
+    "gitea": ["gt", "label", "create", "spec", "--no-input", "-c", "1d76db", "-d", "Parent specification issue", "-f", "-R", "Bongbetic/demo"],
+    "gitlab": ["glab", "label", "create", "-n", "spec", "-c", "#1d76db", "-d", "Parent specification issue", "-R", "Bongbetic/demo"],
+}
+LIST_OPEN = {
+    "github": ["gh", "issue", "list", "--state", "open", "--limit", "5000", "--json", "number,title,body,state,labels,blockedBy,parent,url", "-R", "Bongbetic/demo"],
+    "gitea": ["gt", "issue", "list", "--no-input", "--state", "open", "--limit", "200", "--page", "1", "--json", "number,title,body,state,labels,url", "-R", "Bongbetic/demo"],
+    "gitlab": ["glab", "issue", "list", "--output", "json", "--per-page", "100", "--page", "1", "-R", "Bongbetic/demo"],
+}
+LIST_ALL = {
+    "github": ["gh", "issue", "list", "--state", "all", "--limit", "5000", "--json", "number,title,body,state,labels,blockedBy,parent,url", "-R", "Bongbetic/demo"],
+    "gitea": ["gt", "issue", "list", "--no-input", "--state", "all", "--limit", "200", "--page", "1", "--json", "number,title,body,state,labels,url", "-R", "Bongbetic/demo"],
+    "gitlab": ["glab", "issue", "list", "--output", "json", "--per-page", "100", "--page", "1", "--all", "-R", "Bongbetic/demo"],
+}
+VIEW_COMMAND = {
+    "github": ["gh", "issue", "view", "5", "--comments", "--json", "number,title,body,state,labels,blockedBy,parent,comments,url", "-R", "Bongbetic/demo"],
+    "gitea": ["gt", "issue", "view", "5", "--no-input", "--comments", "--json", "number,title,body,state,labels,blocked_by,comments,url", "-R", "Bongbetic/demo"],
+    "gitlab": ["glab", "issue", "view", "5", "--comments", "--output", "json", "-R", "Bongbetic/demo"],
+}
+LABEL_COMMAND = {
+    "github": ["gh", "issue", "edit", "5", "--add-label", "ready-for-agent", "--remove-label", "in-progress", "-R", "Bongbetic/demo"],
+    "gitea": ["gt", "issue", "edit", "5", "--no-input", "--add-label", "ready-for-agent", "--remove-label", "in-progress", "-R", "Bongbetic/demo"],
+    "gitlab": ["glab", "issue", "update", "5", "--label", "ready-for-agent", "--unlabel", "in-progress", "-R", "Bongbetic/demo"],
+}
+COMMENT_COMMAND = {
+    "github": ["gh", "issue", "comment", "5", "--body-file", "-", "-R", "Bongbetic/demo"],
+    "gitea": ["gt", "issue", "comment", "5", "--no-input", "--body-file", "-", "-R", "Bongbetic/demo"],
+    "gitlab": ["glab", "issue", "note", "5", "--message", "Looks good", "-R", "Bongbetic/demo"],
+}
+# (close, closing comment) per platform, for ticket-close --no-evidence "prototype approved".
+CLOSE_COMMANDS = {
+    "github": (
+        ["gh", "issue", "close", "7", "-R", "Bongbetic/demo"],
+        ["gh", "issue", "comment", "7", "--body-file", "-", "-R", "Bongbetic/demo"],
+    ),
+    "gitea": (
+        ["gt", "issue", "close", "7", "--no-input", "-R", "Bongbetic/demo"],
+        ["gt", "issue", "comment", "7", "--no-input", "--body-file", "-", "-R", "Bongbetic/demo"],
+    ),
+    "gitlab": (
+        ["glab", "issue", "close", "7", "-R", "Bongbetic/demo"],
+        ["glab", "issue", "note", "7", "--message", "Closed without evidence files: prototype approved", "-R", "Bongbetic/demo"],
+    ),
+}
+# The two child issues of LINKED_PLAN as publish-plan creates them. The gitlab description is masked as <text>.
+CREATE_COMMANDS = {
+    "github": (
+        ["gh", "issue", "create", "--title", "[T1] Title T1", "--body-file", "-", "-R", "Bongbetic/demo", "--label", "ticket", "--label", "ready-for-agent", "--parent", "1"],
+        ["gh", "issue", "create", "--title", "[T2] Title T2", "--body-file", "-", "-R", "Bongbetic/demo", "--label", "ticket", "--label", "ready-for-agent", "--parent", "1", "--blocked-by", "101"],
+    ),
+    "gitea": (
+        ["gt", "issue", "create", "--no-input", "--title", "[T1] Title T1", "--body-file", "-", "--json", "number,url", "-R", "Bongbetic/demo", "--label", "ticket", "--label", "ready-for-agent"],
+        ["gt", "issue", "create", "--no-input", "--title", "[T2] Title T2", "--body-file", "-", "--json", "number,url", "-R", "Bongbetic/demo", "--label", "ticket", "--label", "ready-for-agent", "--blocked-by", "101"],
+    ),
+    "gitlab": (
+        ["glab", "issue", "create", "--title", "[T1] Title T1", "--description", "<text>", "--yes", "-R", "Bongbetic/demo", "--label", "ticket,ready-for-agent"],
+        ["glab", "issue", "create", "--title", "[T2] Title T2", "--description", "<text>", "--yes", "-R", "Bongbetic/demo", "--label", "ticket,ready-for-agent"],
+    ),
+}
+# gitlab blockers are linked by a separate API call made after the child is created (publish_plan does this).
+GITLAB_LINK_COMMAND = [
+    "glab", "api", "--method", "POST", "projects/Bongbetic%2Fdemo/issues/102/links",
+    "-f", "target_project_id=Bongbetic/demo", "-f", "target_issue_iid=101", "-f", "link_type=is_blocked_by",
+]
+LINKED_PLAN = "# Linked Plan\n<!-- bong-parent: #1 -->\n\n## Tickets\n\n" + ticket_block("T1") + ticket_block("T2", blocked_by="T1")
+
+
+def _tracker_calls(fake: CloseFake, sub: list[str]) -> list[list[str]]:
+    """Recorded tracker commands whose subcommand words start with sub, for example ["issue", "list"]; git is left out."""
+    return [cmd for cmd in fake.calls if cmd[1 : 1 + len(sub)] == sub]
+
+
+def _without_description(cmd: list[str]) -> list[str]:
+    """The command with the value after --description replaced by <text>, so the body can be checked on its own."""
+    if "--description" not in cmd:
+        return cmd
+    i = cmd.index("--description") + 1
+    return [*cmd[:i], "<text>", *cmd[i + 1 :]]
+
+
+class CliFake(CloseFake):
+    """CloseFake for the CLI tests: git runs for real in the temporary repository (push is only recorded).
+
+    issues and views answer issue list and issue view as FakeTracker does. missing_cli is a program that is not
+    installed, so every command for it raises what subprocess raises. raw_stdout replaces the output of every issue
+    list and issue view. auth_fails makes `<cli> auth status` exit 1. label_error makes every label create exit 1.
+    """
+
+    def __init__(
+        self,
+        *,
+        issues: list[dict] | None = None,
+        views: dict[int, dict] | None = None,
+        missing_cli: str | None = None,
+        raw_stdout: str | None = None,
+        auth_fails: bool = False,
+        label_error: str | None = None,
+    ) -> None:
+        super().__init__()
+        self.issues = list(issues or [])
+        self.views = dict(views or {})
+        self.missing_cli = missing_cli
+        self.raw_stdout = raw_stdout
+        self.auth_fails = auth_fails
+        self.label_error = label_error
+
+    def __call__(self, cmd, cwd=None, input_text=None, check=True):
+        if cmd[0] == self.missing_cli:
+            self.calls.append(list(cmd))
+            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), cmd[0])
+        if cmd[0] == "git" and cmd[1] != "push":
+            self.calls.append(list(cmd))
+            return REAL_RUN_CMD(cmd, cwd=cwd, check=check)
+        if cmd[1:3] == ["auth", "status"]:
+            self.calls.append(list(cmd))
+            if self.auth_fails:
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="not logged in")
+            return _done(cmd, "")
+        if cmd[1] == "api":
+            self.calls.append(list(cmd))
+            return _done(cmd, "")
+        if self.label_error is not None and cmd[1:3] == ["label", "create"]:
+            self.calls.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr=self.label_error)
+        if self.raw_stdout is not None and cmd[1:3] in (["issue", "list"], ["issue", "view"]):
+            self.calls.append(list(cmd))
+            return _done(cmd, self.raw_stdout)
+        return super().__call__(cmd, cwd=cwd, input_text=input_text, check=check)
+
+
+class CliTestCase(unittest.TestCase):
+    """Base for CLI tests: a temporary repository whose .bong/config.json and origin name one platform."""
+
+    def repo_for(self, platform: str) -> Path:
+        repo = make_repo()
+        self.addCleanup(shutil.rmtree, repo, ignore_errors=True)
+        config = tracker_config(platform)
+        config["remote"]["url"] = PLATFORM_URLS[platform]
+        (repo / ".bong" / "config.json").write_text(json.dumps(config), encoding="utf-8")
+        _git(repo, "add", ".bong/config.json")
+        _git(repo, "commit", "-q", "-m", "platform config")
+        _git(repo, "remote", "add", "origin", PLATFORM_URLS[platform])
+        return repo
+
+    def cli(self, repo: Path, fake: CloseFake, argv: list[str]) -> CliResult:
+        """Run the CLI as if it ran inside repo, with run_cmd replaced by fake."""
+        with mock.patch.object(bong_tracker, "find_repo_root", return_value=repo), mock.patch.object(
+            bong_tracker, "run_cmd", new=fake
+        ):
+            return run_cli(bong_tracker, argv)
+
+    def assertJsonError(self, result: CliResult, message: str) -> None:
+        """Exit 1, nothing on stdout, and one stderr line that is a JSON object holding only the error key."""
+        self.assertEqual(result.exit_code, 1, result.stderr)
+        self.assertEqual(result.stdout, "")
+        lines = result.stderr.splitlines()
+        self.assertEqual(len(lines), 1, result.stderr)
+        self.assertEqual(json.loads(lines[0]), {"error": message})
+
+
+class TestTrackerCliPerPlatform(CliTestCase):
+    def test_verify_checks_origin_then_tracker_login(self) -> None:
+        for platform in PLATFORMS:
+            with self.subTest(platform=platform):
+                fake = CliFake()
+                result = self.cli(self.repo_for(platform), fake, ["verify"])
+                self.assertEqual(result.exit_code, 0, result.stderr)
+                self.assertEqual(
+                    json.loads(result.stdout),
+                    {
+                        "status": "ok",
+                        "platform": platform,
+                        "cli": PLATFORM_CLIS[platform],
+                        "repo": "Bongbetic/demo",
+                        "origin": PLATFORM_URLS[platform],
+                        "normalized_origin": NORMALIZED_URLS[platform],
+                    },
+                )
+                self.assertEqual(
+                    fake.calls,
+                    [["git", "remote", "get-url", "origin"], [PLATFORM_CLIS[platform], "auth", "status"]],
+                )
+
+    def test_ensure_labels_creates_the_standard_set_per_platform(self) -> None:
+        for platform in PLATFORMS:
+            with self.subTest(platform=platform):
+                fake = CliFake()
+                result = self.cli(self.repo_for(platform), fake, ["ensure-labels"])
+                self.assertEqual(result.exit_code, 0, result.stderr)
+                creates = _tracker_calls(fake, ["label", "create"])
+                self.assertEqual(len(creates), 12)
+                self.assertEqual(creates[0], ENSURE_FIRST[platform])
+                self.assertIn("awaiting-merge", creates[-1])
+                self.assertEqual(
+                    json.loads(result.stdout),
+                    {"ensured_labels": [name for name, _, _ in bong_tracker.STANDARD_LABELS]},
+                )
+
+    def test_ensure_labels_tolerates_existing_labels_and_stops_on_other_errors(self) -> None:
+        repo = self.repo_for("github")
+        fake = CliFake(label_error='label "spec" already exists')
+        result = self.cli(repo, fake, ["ensure-labels"])
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        self.assertEqual(len(_tracker_calls(fake, ["label", "create"])), 12)
+
+        fake = CliFake(label_error="HTTP 500: server error")
+        result = self.cli(repo, fake, ["ensure-labels"])
+        self.assertJsonError(result, "Failed creating label 'spec': HTTP 500: server error")
+        self.assertEqual(len(_tracker_calls(fake, ["label", "create"])), 1)
+
+    def test_list_command_per_platform_for_open_and_all_issues(self) -> None:
+        cases = (
+            (["list-triage"], LIST_OPEN),
+            (["ready-wave", "--parent", "1"], LIST_ALL),
+        )
+        for argv, expected in cases:
+            for platform in PLATFORMS:
+                with self.subTest(command=argv[0], platform=platform):
+                    fake = CliFake(issues=[TRIAGE_ISSUE])
+                    result = self.cli(self.repo_for(platform), fake, argv)
+                    self.assertEqual(result.exit_code, 0, result.stderr)
+                    self.assertEqual(_tracker_calls(fake, ["issue", "list"])[0], expected[platform])
+
+    def test_list_triage_names_open_issues_without_a_workflow_label(self) -> None:
+        fake = CliFake(issues=[TRIAGE_ISSUE, READY_ISSUE])
+        result = self.cli(self.repo_for("gitea"), fake, ["list-triage"])
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        self.assertEqual(
+            json.loads(result.stdout),
+            {"triage": [{"number": 4, "title": "Needs a look", "labels": [], "url": "https://git.example.test/4"}]},
+        )
+
+    def test_ticket_view_command_and_brief_per_platform(self) -> None:
+        for platform in PLATFORMS:
+            with self.subTest(platform=platform):
+                fake = CliFake(views=VIEW_5)
+                result = self.cli(self.repo_for(platform), fake, ["ticket-view", "5"])
+                self.assertEqual(result.exit_code, 0, result.stderr)
+                self.assertEqual(
+                    json.loads(result.stdout),
+                    {"number": 5, "title": "Auth", "labels": ["ticket"], "touches": ["src/a/**"], "blockers": [3], "state": "OPEN"},
+                )
+                self.assertEqual(_tracker_calls(fake, ["issue", "view"]), [VIEW_COMMAND[platform]])
+
+    def test_ticket_label_edit_command_per_platform(self) -> None:
+        for platform in PLATFORMS:
+            with self.subTest(platform=platform):
+                fake = CliFake()
+                result = self.cli(
+                    self.repo_for(platform),
+                    fake,
+                    ["ticket-label", "5", "--add", "ready-for-agent", "--remove", "in-progress"],
+                )
+                self.assertEqual(result.exit_code, 0, result.stderr)
+                self.assertEqual(
+                    json.loads(result.stdout),
+                    {"ticket": 5, "added": ["ready-for-agent"], "removed": ["in-progress"]},
+                )
+                self.assertEqual([cmd for cmd in fake.calls if cmd[0] != "git"], [LABEL_COMMAND[platform]])
+
+    def test_ticket_comment_per_platform_with_body_and_with_body_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            body_file = Path(tmp) / "comment.md"
+            body_file.write_text("Looks good", encoding="utf-8")
+            for platform in PLATFORMS:
+                for flag in (["--body", "Looks good"], ["--body-file", str(body_file)]):
+                    with self.subTest(platform=platform, flag=flag[0]):
+                        fake = CliFake()
+                        result = self.cli(self.repo_for(platform), fake, ["ticket-comment", "5", *flag])
+                        self.assertEqual(result.exit_code, 0, result.stderr)
+                        self.assertEqual(json.loads(result.stdout), {"ticket": 5, "commented": True})
+                        self.assertEqual(_writes(fake.calls), [COMMENT_COMMAND[platform]])
+                        self.assertEqual(fake.comments, ["Looks good"])
+
+    def test_ticket_close_without_evidence_per_platform(self) -> None:
+        for platform in PLATFORMS:
+            with self.subTest(platform=platform):
+                fake = CliFake()
+                result = self.cli(
+                    self.repo_for(platform),
+                    fake,
+                    ["ticket-close", "7", "--verified", "--no-evidence", "prototype approved"],
+                )
+                self.assertEqual(result.exit_code, 0, result.stderr)
+                self.assertEqual(
+                    json.loads(result.stdout),
+                    {"ticket": 7, "closed": True, "verified": True, "evidence": "skipped", "comment": "posted"},
+                )
+                self.assertEqual(_writes(fake.calls), list(CLOSE_COMMANDS[platform]))
+                self.assertEqual(fake.comments, ["Closed without evidence files: prototype approved"])
+
+    def _repo_with_passing_evidence(self) -> tuple[Path, str]:
+        """GitHub repository with bong/ticket-7 one commit ahead of main, and passing checks and review for its head."""
+        repo = self.repo_for("github")
+        _git(repo, "checkout", "-q", "-b", "bong/ticket-7")
+        (repo / "feature.txt").write_text("done\n", encoding="utf-8")
+        _git(repo, "add", "feature.txt")
+        _git(repo, "commit", "-q", "-m", "ticket 7")
+        head = _rev(repo, "bong/ticket-7")
+        _git(repo, "checkout", "-q", "main")
+        (repo / ".bong" / "handoffs").mkdir()
+        (repo / CHECKS_FILE).write_text(checks_text(head), encoding="utf-8")
+        (repo / REVIEW_FILE).write_text(review_text(head), encoding="utf-8")
+        return repo, head
+
+    def test_ticket_close_with_passing_evidence_through_the_cli(self) -> None:
+        repo, head = self._repo_with_passing_evidence()
+        fake = CliFake()
+        result = self.cli(repo, fake, ["ticket-close", "7", "--verified", "--comment", "Done"])
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        self.assertEqual(
+            json.loads(result.stdout),
+            {"ticket": 7, "closed": True, "verified": True, "evidence": "checked", "head_sha": head, "comment": "posted"},
+        )
+        self.assertEqual(
+            _writes(fake.calls),
+            [CLOSE_CMD, ["gh", "issue", "comment", "7", "--body-file", "-", "-R", "Bongbetic/demo"]],
+        )
+        self.assertEqual(fake.comments, ["Done"])
+
+    def test_ticket_close_comment_file_becomes_the_closing_comment(self) -> None:
+        repo, _ = self._repo_with_passing_evidence()
+        with tempfile.TemporaryDirectory() as tmp:
+            comment = Path(tmp) / "close.md"
+            comment.write_text("Closed by CI\n", encoding="utf-8")
+            fake = CliFake()
+            result = self.cli(repo, fake, ["ticket-close", "7", "--verified", "--comment-file", str(comment)])
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["comment"], "posted")
+        self.assertEqual(fake.comments, ["Closed by CI\n"])
+
+    def test_publish_plan_creates_each_child_with_its_parent_and_blocker_per_platform(self) -> None:
+        for platform in PLATFORMS:
+            with self.subTest(platform=platform):
+                repo = self.repo_for(platform)
+                with tempfile.TemporaryDirectory() as tmp:
+                    plan = Path(tmp) / "plan.md"
+                    plan.write_text(LINKED_PLAN, encoding="utf-8")
+                    fake = CliFake()
+                    result = self.cli(repo, fake, ["publish-plan", str(plan)])
+                self.assertEqual(result.exit_code, 0, result.stderr)
+                creates = _tracker_calls(fake, ["issue", "create"])
+                self.assertEqual([_without_description(cmd) for cmd in creates], list(CREATE_COMMANDS[platform]))
+                if platform == "gitlab":
+                    self.assertTrue(_flag(creates[0], "--description").startswith("Parent: #1\n"))
+                    self.assertEqual(_tracker_calls(fake, ["api"]), [GITLAB_LINK_COMMAND])
+                else:
+                    self.assertEqual(_tracker_calls(fake, ["api"]), [])
+                self.assertEqual(
+                    json.loads(result.stdout),
+                    {
+                        "parent_issue": 1,
+                        "parent_created": False,
+                        "tickets": [
+                            {"id": "T1", "issue_number": 101, "blocked_by": [], "status": "created"},
+                            {"id": "T2", "issue_number": 102, "blocked_by": [101], "status": "created"},
+                        ],
+                    },
+                )
+
+    def test_publish_plan_dry_run_prints_the_commands_and_runs_none(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            plan = Path(tmp) / "plan.md"
+            plan.write_text(LINKED_PLAN, encoding="utf-8")
+            fake = CliFake()
+            result = self.cli(self.repo_for("github"), fake, ["publish-plan", str(plan), "--dry-run"])
+            self.assertEqual(plan.read_text(encoding="utf-8"), LINKED_PLAN)
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        self.assertEqual(fake.calls, [["git", "remote", "get-url", "origin"]])
+        out = json.loads(result.stdout)
+        self.assertEqual(out["parent_issue"], 1)
+        self.assertEqual(out["tickets"][0], {"id": "T1", "cmd": CREATE_COMMANDS["github"][0], "blocked_by": [], "status": "dry-run"})
+        # T2's blocker number is a simulated stand-in for T1, not a real issue; its value is not asserted here.
+        self.assertEqual(out["tickets"][1]["id"], "T2")
+        self.assertEqual(out["tickets"][1]["cmd"][:-2], CREATE_COMMANDS["github"][1][:-2])
+        self.assertEqual(out["tickets"][1]["status"], "dry-run")
+
+
+class TestTrackerCliErrors(CliTestCase):
+    def test_verify_refuses_an_origin_that_is_not_the_locked_remote(self) -> None:
+        repo = self.repo_for("github")
+        _git(repo, "remote", "set-url", "origin", "https://github.com/Bongbetic/other.git")
+        fake = CliFake()
+        result = self.cli(repo, fake, ["verify"])
+        self.assertJsonError(
+            result,
+            "Remote lock mismatch: origin is 'https://github.com/Bongbetic/other.git' (github.com/bongbetic/other), "
+            "expected 'https://github.com/Bongbetic/demo.git' (github.com/bongbetic/demo).",
+        )
+        self.assertEqual(fake.calls, [["git", "remote", "get-url", "origin"]])
+
+    def test_verify_without_an_origin_remote_says_so(self) -> None:
+        repo = self.repo_for("gitlab")
+        _git(repo, "remote", "remove", "origin")
+        result = self.cli(repo, CliFake(), ["verify"])
+        self.assertJsonError(result, "Missing git 'origin' remote; cannot verify remote lock.")
+
+    def test_verify_reports_a_failed_tracker_login(self) -> None:
+        result = self.cli(self.repo_for("github"), CliFake(auth_fails=True), ["verify"])
+        self.assertJsonError(result, "Tracker CLI 'gh auth status' failed:\nnot logged in")
+
+    def test_missing_tracker_binary_is_a_json_error_per_platform(self) -> None:
+        for platform in PLATFORMS:
+            for argv in (["verify"], ["list-triage"]):
+                with self.subTest(platform=platform, argv=argv[0]):
+                    cli = PLATFORM_CLIS[platform]
+                    result = self.cli(self.repo_for(platform), CliFake(missing_cli=cli), argv)
+                    self.assertJsonError(result, f"[Errno 2] No such file or directory: '{cli}'")
+
+    def test_non_json_output_from_list_or_view_is_a_json_error(self) -> None:
+        for platform in PLATFORMS:
+            for argv in (["list-triage"], ["ticket-view", "5"]):
+                with self.subTest(platform=platform, argv=argv[0]):
+                    fake = CliFake(raw_stdout="<html>502 Bad Gateway</html>\n")
+                    result = self.cli(self.repo_for(platform), fake, argv)
+                    # The decoder's own message is not pinned: it does not name the command that failed.
+                    self.assertEqual(result.exit_code, 1, result.stderr)
+                    self.assertEqual(result.stdout, "")
+                    lines = result.stderr.splitlines()
+                    self.assertEqual(len(lines), 1, result.stderr)
+                    self.assertEqual(list(json.loads(lines[0])), ["error"])
+
+    def test_missing_config_file_is_a_json_error_and_runs_no_command(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp) / "no-such-dir" / "config.json"
+            fake = CliFake()
+            result = self.cli(self.repo_for("github"), fake, ["--config", str(missing), "list-triage"])
+        self.assertJsonError(
+            result,
+            f"Config not found at {missing}. Run setup-bong-skills first to create .bong/config.json.",
+        )
+        self.assertEqual(fake.calls, [])
+
+    def test_missing_plan_file_is_a_json_error_and_runs_no_command(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp) / "plan.md"
+            fake = CliFake()
+            result = self.cli(self.repo_for("github"), fake, ["publish-plan", str(missing)])
+        self.assertJsonError(result, f"[Errno 2] No such file or directory: '{missing}'")
+        self.assertEqual(fake.calls, [])
+
+    def test_ticket_close_without_verified_closes_nothing(self) -> None:
+        fake = CliFake()
+        result = self.cli(self.repo_for("github"), fake, ["ticket-close", "7", "--no-evidence", "prototype approved"])
+        self.assertJsonError(
+            result,
+            "Refusing to close ticket without --verified flag after passing checks and bong-review.",
+        )
+        self.assertEqual(fake.calls, [])
+
+    def test_ticket_comment_needs_non_empty_text(self) -> None:
+        for argv in (["ticket-comment", "5"], ["ticket-comment", "5", "--body", "   "]):
+            with self.subTest(argv=argv):
+                fake = CliFake()
+                result = self.cli(self.repo_for("github"), fake, argv)
+                self.assertJsonError(result, "Provide --body or --body-file with non-empty text.")
+                self.assertEqual(fake.calls, [])
+
+    def test_ticket_comment_missing_body_file_is_a_json_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp) / "comment.md"
+            fake = CliFake()
+            result = self.cli(self.repo_for("github"), fake, ["ticket-comment", "5", "--body-file", str(missing)])
+        self.assertJsonError(result, f"[Errno 2] No such file or directory: '{missing}'")
+        self.assertEqual(fake.calls, [])
+
+    def test_ticket_label_needs_an_add_or_remove_label(self) -> None:
+        fake = CliFake()
+        result = self.cli(self.repo_for("github"), fake, ["ticket-label", "5"])
+        self.assertJsonError(result, "Provide at least one --add or --remove label.")
+        self.assertEqual([cmd for cmd in fake.calls if cmd[0] != "git"], [])
+
+
+class TestTrackerCliOutput(CliTestCase):
+    def test_default_output_is_one_compact_line_and_pretty_indents_it(self) -> None:
+        repo = self.repo_for("github")
+        argv = ["ticket-label", "5", "--add", "ready-for-agent", "--remove", "in-progress"]
+        compact = self.cli(repo, CliFake(), argv)
+        self.assertEqual(compact.stdout, '{"ticket":5,"added":["ready-for-agent"],"removed":["in-progress"]}\n')
+        pretty = self.cli(repo, CliFake(), ["--pretty", *argv])
+        self.assertEqual(
+            pretty.stdout,
+            '{\n  "ticket": 5,\n  "added": [\n    "ready-for-agent"\n  ],\n  "removed": [\n    "in-progress"\n  ]\n}\n',
+        )
+
+
+class TestPlatformBuilders(unittest.TestCase):
+    def test_build_label_create_cmd_per_platform(self) -> None:
+        for platform in PLATFORMS:
+            with self.subTest(platform=platform):
+                cmd = bong_tracker.build_label_create_cmd(
+                    platform, PLATFORM_CLIS[platform], "Bongbetic/demo", "spec", "1d76db", "Parent specification issue"
+                )
+                self.assertEqual(cmd, ENSURE_FIRST[platform])
+
+    def test_build_label_create_cmd_leaves_out_repo_without_one_and_rejects_unknown_platform(self) -> None:
+        cmd = bong_tracker.build_label_create_cmd("github", "gh", "", "spec", "1d76db", "x")
+        self.assertNotIn("-R", cmd)
+        with self.assertRaisesRegex(ValueError, "Unsupported platform: bitbucket"):
+            bong_tracker.build_label_create_cmd("bitbucket", "bb", "Bongbetic/demo", "spec", "1d76db", "x")
+
+    def test_build_label_edit_cmd_per_platform_with_add_and_remove(self) -> None:
+        expected = {
+            "github": ["gh", "issue", "edit", "5", "--add-label", "in-review", "--remove-label", "blocked", "-R", "Bongbetic/demo"],
+            "gitea": ["gt", "issue", "edit", "5", "--no-input", "--add-label", "in-review", "--remove-label", "blocked", "-R", "Bongbetic/demo"],
+            "gitlab": ["glab", "issue", "update", "5", "--label", "in-review", "--unlabel", "blocked", "-R", "Bongbetic/demo"],
+        }
+        for platform, command in expected.items():
+            with self.subTest(platform=platform):
+                cmd = bong_tracker.build_label_edit_cmd(
+                    platform, PLATFORM_CLIS[platform], "Bongbetic/demo", "5", ["in-review"], ["blocked"]
+                )
+                self.assertEqual(cmd, command)
+
+    def test_gitlab_label_edit_sends_only_the_side_given(self) -> None:
+        add_only = bong_tracker.build_label_edit_cmd("gitlab", "glab", "", "5", ["in-review"], [])
+        remove_only = bong_tracker.build_label_edit_cmd("gitlab", "glab", "", "5", [], ["blocked"])
+        self.assertEqual(add_only, ["glab", "issue", "update", "5", "--label", "in-review"])
+        self.assertEqual(remove_only, ["glab", "issue", "update", "5", "--unlabel", "blocked"])
+
+    def test_build_create_issue_cmd_sends_the_body_on_stdin_except_on_gitlab(self) -> None:
+        for platform in PLATFORMS:
+            with self.subTest(platform=platform):
+                _, stdin = bong_tracker.build_create_issue_cmd(
+                    platform, PLATFORM_CLIS[platform], "Bongbetic/demo", "[T1] t", ["ticket"], body_text="Parent: #1\n"
+                )
+                self.assertEqual(stdin, None if platform == "gitlab" else "Parent: #1\n")
+
+    def test_build_create_issue_cmd_per_platform_with_parent_and_two_blockers(self) -> None:
+        # gitea and gitlab have no parent flag (the body carries Parent:); gitlab has no blocker flag either.
+        expected = {
+            "github": ["gh", "issue", "create", "--title", "[T1] t", "--body-file", "-", "-R", "Bongbetic/demo", "--label", "ticket", "--label", "ready-for-agent", "--parent", "9", "--blocked-by", "10,11"],
+            "gitea": ["gt", "issue", "create", "--no-input", "--title", "[T1] t", "--body-file", "-", "--json", "number,url", "-R", "Bongbetic/demo", "--label", "ticket", "--label", "ready-for-agent", "--blocked-by", "10,11"],
+            "gitlab": ["glab", "issue", "create", "--title", "[T1] t", "--description", "x", "--yes", "-R", "Bongbetic/demo", "--label", "ticket,ready-for-agent"],
+        }
+        for platform, command in expected.items():
+            with self.subTest(platform=platform):
+                cmd, _ = bong_tracker.build_create_issue_cmd(
+                    platform, PLATFORM_CLIS[platform], "Bongbetic/demo", "[T1] t", ["ticket", "ready-for-agent"],
+                    parent_num=9, blocked_by_nums=[10, 11], body_text="x",
+                )
+                self.assertEqual(cmd, command)
+
+    def test_build_create_issue_cmd_without_repo_or_links(self) -> None:
+        cmd, stdin = bong_tracker.build_create_issue_cmd("github", "gh", "", "t", [], body_text="x")
+        self.assertEqual(cmd, ["gh", "issue", "create", "--title", "t", "--body-file", "-"])
+        self.assertEqual(stdin, "x")
+
+    def test_build_create_issue_cmd_rejects_unknown_platform(self) -> None:
+        with self.assertRaisesRegex(ValueError, "Unsupported platform: bitbucket"):
+            bong_tracker.build_create_issue_cmd("bitbucket", "bb", "", "t", [])
 
 
 if __name__ == "__main__":

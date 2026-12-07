@@ -205,7 +205,7 @@ Then T23: one real run of setup, plan and orchestrate on a throwaway repository.
 - [x] T10 Worktree: merge, cleanup, Touches fixes
 - [x] T11 Worktree: `run-checks`
 - [x] T12 Flow: `preflight`, `resume`, `start-ticket`, `gate-ticket`, `land-ticket`, `close-wave`
-- [ ] T25 CLI coverage tests for untested commands
+- [x] T25 CLI coverage tests for untested commands
 - [x] T26 Rules template and format
 - [x] T27 Flow: deliver and check project rules
 - [x] T29 Herdr and worktree fixes found by the coverage tests (added during implementation): no pane split before the role is validated; brief directory created; `--timeout` and ticket ids validated; `stop` exits 1 on a failed close; `status` matches worktree paths by component
