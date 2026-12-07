@@ -44,8 +44,19 @@ STANDARD_LABELS: list[tuple[str, str, str]] = [
     ("in-review", "bfd4f2", "Pending independent bong-review"),
     ("blocked", "b60205", "Blocked on dependency or failure cap"),
     ("advisor-consulted", "c2e0c6", "Advisor consulted after >3 failures"),
-    ("awaiting-merge", "c5def5", "Parent spec waiting for its tickets to merge"),
+    ("awaiting-merge", "c5def5", "Spec branch pushed; pull request waits for a person to merge"),
 ]
+STANDARD_LABEL_NAMES = frozenset(name for name, _, _ in STANDARD_LABELS)
+
+# Ticket heading as parse_plan_markdown and the marker code read it; group 1 is the ticket id.
+TICKET_HEADING_RE = re.compile(r"^###\s+Ticket\s+([A-Za-z0-9._-]+):\s+(.+?)\s*$")
+# Plan title heading; group 1 is the title. Anchors the parent marker.
+PARENT_HEADING_RE = re.compile(r"^#\s+(.+?)\s*$")
+# Looser than TICKET_HEADING_RE: a level-2 to level-6 heading that starts like a ticket. Group 1 or 2 holds
+# the id when the heading names one. _near_miss_indexes decides which candidates are reported.
+LOOSE_TICKET_HEADING_RE = re.compile(r"^\s*#{2,6}\s*(?:ticket\b(?:\s+(T\d+)\b)?|(T\d+)\b)", re.IGNORECASE)
+# Field values that mean "no value" for Verification (Touches is already filtered by the parser).
+EMPTY_FIELD_VALUES = frozenset({"", "none", "-", "n/a"})
 
 WORKFLOW_STATE_LABELS = frozenset(
     {
@@ -199,10 +210,9 @@ def parse_plan_markdown(text: str) -> dict[str, Any]:
     if not title:
         raise ValueError("Plan markdown must start with a '# <Title>' heading.")
 
-    ticket_pattern = re.compile(r"^###\s+Ticket\s+([A-Za-z0-9._-]+):\s+(.+?)\s*$")
     ticket_indices: list[tuple[int, str, str]] = []
     for idx, line in enumerate(lines):
-        m = ticket_pattern.match(line)
+        m = TICKET_HEADING_RE.match(line)
         if m:
             ticket_indices.append((idx, m.group(1).strip(), m.group(2).strip()))
 
@@ -227,25 +237,31 @@ def parse_plan_markdown(text: str) -> dict[str, Any]:
         blocked_by: list[str] = []
         touches: list[str] = []
         verification = ""
+        field_lines: dict[str, int] = {}  # 1-based file line of each field that is present
 
-        for bl in block_lines:
+        for lineno, bl in enumerate(block_lines, start=start_idx + 2):
             stripped = bl.strip()
             m_lbl = re.match(r"^(?:-\s*)?Labels:\s*(.+)$", stripped, re.IGNORECASE)
             if m_lbl:
                 labels = parse_csv_items(m_lbl.group(1))
+                field_lines["labels"] = lineno
                 continue
             m_blk = re.match(r"^(?:-\s*)?Blocked\s*by:\s*(.+)$", stripped, re.IGNORECASE)
             if m_blk:
                 blocked_by = parse_csv_items(m_blk.group(1))
+                field_lines["blocked_by"] = lineno
                 continue
             m_tch = re.match(r"^(?:-\s*)?Touches:\s*(.+)$", stripped, re.IGNORECASE)
             if m_tch:
                 touches = [p.strip().strip("`") for p in m_tch.group(1).split(",") if p.strip() and p.strip().lower() not in {"none", "-"}]
+                field_lines["touches"] = lineno
                 continue
             m_ver = re.match(r"^(?:-\s*)?Verification:\s*(.+)$", stripped, re.IGNORECASE)
             if m_ver:
                 verification = m_ver.group(1).strip()
+                field_lines["verification"] = lineno
 
+        explicit_labels = list(labels)
         if "ticket" not in labels:
             labels.append("ticket")
 
@@ -256,9 +272,11 @@ def parse_plan_markdown(text: str) -> dict[str, Any]:
                 "header_line": start_idx,
                 "issue_number": issue_num,
                 "labels": labels,
+                "explicit_labels": explicit_labels,
                 "blocked_by": blocked_by,
                 "touches": touches,
                 "verification": verification,
+                "field_lines": field_lines,
                 "raw_body": block_text,
             }
         )
@@ -399,18 +417,22 @@ def _link_gitlab_blockers(cli: str, repo: str, issue_num: int, blocker_nums: lis
         )
 
 
-def _insert_marker_in_plan(plan_path: Path, anchor_line_prefix: str, marker: str) -> None:
-    """Insert marker line immediately after the matching line if not already present."""
+def _insert_marker_after_heading(plan_path: Path, heading_re: re.Pattern[str], key: str, marker: str) -> None:
+    """Insert marker on the line after the heading whose heading_re group 1 equals key, unless marker is present.
+
+    The file is re-read and scanned on every call, so earlier inserts do not shift the search.
+    """
     text = plan_path.read_text(encoding="utf-8")
     if marker in text:
         return
     lines = text.splitlines()
     for i, line in enumerate(lines):
-        if line.strip() == anchor_line_prefix.strip():
+        m = heading_re.match(line)
+        if m and m.group(1) == key:
             lines.insert(i + 1, marker)
             plan_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
             return
-    raise ValueError(f"Could not find anchor line {anchor_line_prefix!r} in {plan_path}")
+    raise ValueError(f"Could not find the heading for {key!r} in {plan_path}")
 
 
 def format_ticket_issue_body(
@@ -444,13 +466,195 @@ def format_ticket_issue_body(
     return "\n".join(lines).strip() + "\n"
 
 
+def _finding(ticket_id: str | None, line: int | None, code: str, message: str) -> dict[str, Any]:
+    return {"ticket": ticket_id, "line": line, "code": code, "message": message}
+
+
+def _plan_has_title(lines: list[str]) -> bool:
+    """Same rule as parse_plan_markdown: the first '# ' line with text after it."""
+    return any(line.startswith("# ") and line[2:].strip() for line in lines)
+
+
+def _near_miss_indexes(lines: list[str]) -> list[int]:
+    """0-based indexes of ticket-looking headings that TICKET_HEADING_RE rejects; fenced lines are skipped.
+
+    A candidate is reported when it names a ticket id (anywhere), or when it sits at or after the first
+    heading that parses, or when no heading parses. Above that point, an id-less heading such as
+    '### Ticket state' is spec text, so it is not reported.
+    """
+    first_ticket = next((idx for idx, line in enumerate(lines) if TICKET_HEADING_RE.match(line)), None)
+    found: list[int] = []
+    fence: str | None = None
+    for idx, line in enumerate(lines):
+        stripped = line.strip()
+        if fence is not None:
+            if stripped == fence:
+                fence = None
+            continue
+        fence_open = re.match(r"(`{3,}|~{3,})", stripped)
+        if fence_open:
+            fence = fence_open.group(1)
+            continue
+        m = LOOSE_TICKET_HEADING_RE.match(line)
+        if not m or TICKET_HEADING_RE.match(line):
+            continue
+        names_id = m.group(1) or m.group(2)
+        if names_id or first_ticket is None or idx >= first_ticket:
+            found.append(idx)
+    return found
+
+
+def _duplicate_id_errors(tickets: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    first_line: dict[str, int] = {}
+    out: list[dict[str, Any]] = []
+    for ticket in tickets:
+        tid = ticket["id"]
+        line = ticket["header_line"] + 1
+        if tid in first_line:
+            out.append(
+                _finding(tid, line, "duplicate-id", f"duplicate ticket id {tid}; first defined on line {first_line[tid]}")
+            )
+        else:
+            first_line[tid] = line
+    return out
+
+
+def _ticket_errors(ticket: dict[str, Any], ids: set[str]) -> list[dict[str, Any]]:
+    """Errors for one ticket. Blocker rule mirrors topological_sort_tickets, so a lint-clean plan cannot fail publish on it."""
+    tid = ticket["id"]
+    header = ticket["header_line"] + 1
+    field_lines = ticket["field_lines"]
+    out: list[dict[str, Any]] = []
+    for label in ticket["labels"]:
+        if label not in STANDARD_LABEL_NAMES:
+            out.append(
+                _finding(tid, field_lines.get("labels", header), "unknown-label", f"unknown label '{label}'; not a standard label")
+            )
+    for ref in ticket["blocked_by"]:
+        if ref in ids or ref.lstrip("#").isdigit():
+            continue
+        out.append(
+            _finding(
+                tid,
+                field_lines.get("blocked_by", header),
+                "unknown-blocker",
+                f"blocked by '{ref}', which is not a ticket in this plan and not an issue number",
+            )
+        )
+    for entry in ticket["touches"]:
+        if re.search(r"\s", entry):
+            out.append(
+                _finding(
+                    tid,
+                    field_lines.get("touches", header),
+                    "touches-spaces",
+                    f"Touches entry '{entry}' contains spaces; separate Touches entries with commas",
+                )
+            )
+    if "ready-for-agent" not in ticket["labels"]:
+        return out
+    if not ticket["touches"]:
+        out.append(
+            _finding(tid, field_lines.get("touches", header), "missing-touches", "ready-for-agent ticket has no Touches entry")
+        )
+    if not re.search(r"^\s*-\s*\[ \]", ticket["raw_body"], re.MULTILINE):
+        out.append(
+            _finding(tid, header, "missing-acceptance", "ready-for-agent ticket has no '- [ ]' acceptance criterion")
+        )
+    if ticket["verification"].strip().lower() in EMPTY_FIELD_VALUES:
+        out.append(
+            _finding(tid, field_lines.get("verification", header), "missing-verification", "ready-for-agent ticket has no Verification command")
+        )
+    return out
+
+
+def _ticket_warnings(ticket: dict[str, Any]) -> list[dict[str, Any]]:
+    tid = ticket["id"]
+    header = ticket["header_line"] + 1
+    field_lines = ticket["field_lines"]
+    out: list[dict[str, Any]] = []
+    if ticket["explicit_labels"] and "ticket" not in ticket["explicit_labels"]:
+        out.append(
+            _finding(tid, field_lines.get("labels", header), "missing-ticket-label", "labels given without the 'ticket' label")
+        )
+    if any(entry in {"**", "."} for entry in ticket["touches"]):
+        out.append(
+            _finding(
+                tid,
+                field_lines.get("touches", header),
+                "broad-touches",
+                "Touches is '**' or '.', which covers the whole repository; name the paths",
+            )
+        )
+    return out
+
+
+def lint_plan(source: Path | str) -> dict[str, Any]:
+    """Check a plan before publishing. A Path is read from disk; a str is the plan text.
+
+    Returns {"status": "ok" | "fail", "tickets": count, "errors": [...], "warnings": [...]}.
+    Each finding is {"ticket", "line", "code", "message"}; warnings never change the status.
+    """
+    text = source.read_text(encoding="utf-8") if isinstance(source, Path) else source
+    lines = text.splitlines()
+    errors: list[dict[str, Any]] = []
+    warnings: list[dict[str, Any]] = []
+
+    has_title = _plan_has_title(lines)
+    if not has_title:
+        errors.append(_finding(None, None, "no-title", "plan has no '# <Title>' heading"))
+    tickets: list[dict[str, Any]] = []
+    if has_title and any(TICKET_HEADING_RE.match(line) for line in lines):
+        tickets = parse_plan_markdown(text)["tickets"]
+    elif has_title:
+        errors.append(_finding(None, None, "no-tickets", "plan has no '### Ticket <ID>: <Title>' section"))
+
+    errors.extend(_duplicate_id_errors(tickets))
+    ids = {t["id"] for t in tickets}
+    for ticket in tickets:
+        errors.extend(_ticket_errors(ticket, ids))
+        warnings.extend(_ticket_warnings(ticket))
+    for idx in _near_miss_indexes(lines):
+        errors.append(
+            _finding(
+                None,
+                idx + 1,
+                "near-miss-heading",
+                f"'{lines[idx].strip()}' looks like a ticket heading but does not parse as "
+                "'### Ticket <ID>: <Title>', so the ticket would be skipped",
+            )
+        )
+    return {
+        "status": "fail" if errors else "ok",
+        "tickets": len(tickets),
+        "errors": errors,
+        "warnings": warnings,
+    }
+
+
+class PlanLintError(ValueError):
+    """publish_plan refused a plan with lint errors; result is the lint_plan object. Nothing was created."""
+
+    def __init__(self, result: dict[str, Any]) -> None:
+        super().__init__(f"plan lint failed with {len(result['errors'])} error(s)")
+        self.result = result
+
+
 def publish_plan(
     plan_path: Path,
     config: dict[str, Any],
     repo_root: Path,
     dry_run: bool = False,
+    lint: bool = True,
 ) -> dict[str, Any]:
-    """Publish a structured plan markdown file as parent spec + child tickets."""
+    """Publish a structured plan markdown file as parent spec + child tickets.
+
+    With lint (the default), lint_plan runs first and any error raises PlanLintError before a command runs.
+    """
+    if lint:
+        result = lint_plan(plan_path)
+        if result["status"] == "fail":
+            raise PlanLintError(result)
     verify_remote_lock(config, repo_root)
     platform, cli, repo, _ = get_remote_spec(config)
     parsed = parse_plan_markdown(plan_path.read_text(encoding="utf-8"))
@@ -476,7 +680,9 @@ def publish_plan(
         else:
             proc = run_cmd(cmd, cwd=repo_root, input_text=stdin_text)
             parent_num = parse_created_issue_number(platform, proc.stdout)
-            _insert_marker_in_plan(plan_path, f"# {parsed['title']}", f"<!-- bong-parent: #{parent_num} -->")
+            _insert_marker_after_heading(
+                plan_path, PARENT_HEADING_RE, parsed["title"], f"<!-- bong-parent: #{parent_num} -->"
+            )
             created_parent = True
 
     results: list[dict[str, Any]] = []
@@ -518,11 +724,7 @@ def publish_plan(
         if platform == "gitlab" and blocker_nums:
             _link_gitlab_blockers(cli, repo, issue_num, blocker_nums, repo_root)
         id_to_num[tid] = issue_num
-        _insert_marker_in_plan(
-            plan_path,
-            f"### Ticket {tid}: {ticket['title']}",
-            f"<!-- bong-issue: #{issue_num} -->",
-        )
+        _insert_marker_after_heading(plan_path, TICKET_HEADING_RE, tid, f"<!-- bong-issue: #{issue_num} -->")
         results.append({"id": tid, "issue_number": issue_num, "blocked_by": blocker_nums, "status": "created"})
 
     return {
@@ -734,22 +936,22 @@ def compute_ready_wave(
 
 def _collect_issue_pages(
     fetch_page: Callable[[int], list[dict[str, Any]]],
-    page_size: int,
     limit: int | None,
 ) -> list[dict[str, Any]]:
-    """Fetch pages 1, 2, ... until a page is short or adds no new issue; keep at most limit issues.
+    """Fetch pages 1, 2, ... until a page adds no new issue or limit is reached; keep at most limit issues.
 
-    The no-new-issue stop covers a CLI whose --all flag already returns every issue on each call.
+    A page shorter than the requested size does not stop the walk, because a server may cap the page size
+    below the one asked for. The no-new-issue stop also covers a CLI whose --all flag returns every issue
+    on each call.
     """
     seen: dict[int, dict[str, Any]] = {}
     page = 1
     while limit is None or len(seen) < limit:
-        items = fetch_page(page)
-        fresh = [iss for iss in items if _issue_num(iss) not in seen]
+        fresh = [iss for iss in fetch_page(page) if _issue_num(iss) not in seen]
+        if not fresh:
+            break
         for iss in fresh:
             seen[_issue_num(iss)] = iss
-        if len(items) < page_size or not fresh:
-            break
         page += 1
     return list(seen.values())[:limit]
 
@@ -781,7 +983,7 @@ def list_issues(config: dict[str, Any], repo_root: Path, state: str = "all", lim
                 cmd.extend(["-R", repo])
             return json.loads(run_cmd(cmd, cwd=repo_root).stdout or "[]")
 
-        return _collect_issue_pages(fetch_gitea, GITEA_PAGE_SIZE, limit)
+        return _collect_issue_pages(fetch_gitea, limit)
 
     if platform == "gitlab":
 
@@ -795,7 +997,7 @@ def list_issues(config: dict[str, Any], repo_root: Path, state: str = "all", lim
                 cmd.extend(["-R", repo])
             return json.loads(run_cmd(cmd, cwd=repo_root).stdout or "[]")
 
-        return _collect_issue_pages(fetch_gitlab, GITLAB_PAGE_SIZE, limit)
+        return _collect_issue_pages(fetch_gitlab, limit)
 
     raise ValueError(f"Unsupported platform: {platform}")
 
@@ -981,6 +1183,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_pub = sub.add_parser("publish-plan", help="Publish a spec plan markdown file as parent + child issues")
     p_pub.add_argument("plan_path", help="Path to docs/plans/YYYY-MM-DD-topic.md")
     p_pub.add_argument("--dry-run", action="store_true", help="Print commands without creating issues")
+    p_pub.add_argument("--no-lint", action="store_true", help="Skip the plan lint that stops publishing on errors")
+
+    p_lint = sub.add_parser("lint-plan", help="Check a spec plan markdown file for publish errors; runs no tracker command")
+    p_lint.add_argument("plan_path", help="Path to docs/plans/YYYY-MM-DD-topic.md")
 
     p_wave = sub.add_parser("ready-wave", help="Compute next conflict-free parallel ticket wave for a parent spec")
     p_wave.add_argument("--parent", type=int, required=True, help="Parent spec issue number")
@@ -1016,11 +1222,21 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _plan_file_arg(raw: str, repo_root: Path) -> Path:
+    plan_file = Path(raw)
+    return plan_file if plan_file.is_absolute() else (repo_root / plan_file).resolve()
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     repo_root = find_repo_root()
     try:
+        if args.command == "lint-plan":
+            # Local check only: no config and no tracker command are needed.
+            result = lint_plan(_plan_file_arg(args.plan_path, repo_root))
+            emit(result, pretty=args.pretty)
+            return 0 if result["status"] == "ok" else 1
         config = load_config(args.config, repo_root=repo_root)
         validate_config(config)
         if args.command == "verify":
@@ -1028,10 +1244,17 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "ensure-labels":
             out = {"ensured_labels": ensure_labels(config, repo_root)}
         elif args.command == "publish-plan":
-            plan_file = Path(args.plan_path)
-            if not plan_file.is_absolute():
-                plan_file = (repo_root / plan_file).resolve()
-            out = publish_plan(plan_file, config, repo_root, dry_run=args.dry_run)
+            try:
+                out = publish_plan(
+                    _plan_file_arg(args.plan_path, repo_root),
+                    config,
+                    repo_root,
+                    dry_run=args.dry_run,
+                    lint=not args.no_lint,
+                )
+            except PlanLintError as exc:
+                emit(exc.result, pretty=args.pretty)
+                return 1
         elif args.command == "ready-wave":
             parent = int(validate_id(args.parent))
             verify_remote_lock(config, repo_root)

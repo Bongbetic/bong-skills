@@ -60,6 +60,25 @@ Ship auth and billing vertical slices.
 """
 
 
+SPACED_HEADINGS_PLAN = """# Spaced Plan
+
+## Tickets
+
+### Ticket  T1: Title With Two Spaces
+- Labels: ticket, ready-for-agent
+- Blocked by: none
+- Touches: src/a.py
+- Verification: pytest tests/test_a.py
+
+**Acceptance Criteria**
+- [ ] Works
+"""
+
+SPACED_PARENT_PLAN = SPACED_HEADINGS_PLAN.replace("# Spaced Plan", "#  Spaced Plan", 1).replace(
+    "### Ticket  T1", "### Ticket T1"
+)
+
+
 class TestTrackerLogic(unittest.TestCase):
     def _config(self, platform: str = "github") -> dict:
         cli = {"github": "gh", "gitea": "gt", "gitlab": "glab"}[platform]
@@ -260,6 +279,7 @@ class FakeTracker:
         self.issues = list(issues or [])
         self.views = dict(views or {})
         self.calls: list[list[str]] = []
+        self.created = 0
 
     def __call__(self, cmd, cwd=None, input_text=None, check=True):
         self.calls.append(list(cmd))
@@ -269,6 +289,9 @@ class FakeTracker:
             return _done(cmd, json.dumps(self._page(cmd)))
         if cmd[1:3] == ["issue", "view"]:
             return self._view(cmd, check)
+        if cmd[1:3] == ["issue", "create"]:
+            self.created += 1
+            return _done(cmd, json.dumps({"number": 100 + self.created, "url": f"https://git.example.test/i/{self.created}"}))
         if cmd[1:3] in (["issue", "edit"], ["issue", "update"], ["label", "create"]):
             return _done(cmd, "")
         raise AssertionError(f"unexpected command: {cmd}")
@@ -298,7 +321,37 @@ def run_tracker(config: dict, fake: FakeTracker, argv: list[str]):
             return run_cli(bong_tracker, ["--config", str(path), *argv])
 
 
+class CappedFakeTracker(FakeTracker):
+    """A server that returns at most cap issues per page, whatever --limit asks for."""
+
+    def __init__(self, issues: list[dict], cap: int) -> None:
+        super().__init__(issues)
+        self.cap = cap
+
+    def _page(self, cmd: list[str]) -> list[dict]:
+        page = int(_flag(cmd, "--page", "1"))
+        return self.issues[(page - 1) * self.cap : page * self.cap]
+
+
 class TestTrackerPaging(unittest.TestCase):
+    def test_gitea_walk_continues_when_server_caps_pages_below_the_request(self) -> None:
+        issues = [make_issue(n, READY, f"src/mod{n}/**") for n in range(1, 151)]
+        fake = CappedFakeTracker(issues, cap=50)
+        with mock.patch.object(bong_tracker, "run_cmd", new=fake):
+            listed = bong_tracker.list_issues(tracker_config("gitea"), Path("."), state="open")
+        self.assertEqual(sorted(iss["number"] for iss in listed), list(range(1, 151)))
+        list_calls = [cmd for cmd in fake.calls if cmd[1:3] == ["issue", "list"]]
+        self.assertEqual([_flag(cmd, "--limit") for cmd in list_calls], ["200"] * 4)
+        self.assertEqual([_flag(cmd, "--page") for cmd in list_calls], ["1", "2", "3", "4"])
+
+    def test_gitlab_all_flag_stops_after_the_first_repeated_page(self) -> None:
+        issues = make_spec([make_issue(n, READY, f"src/mod{n}/**") for n in range(2, 252)])
+        fake = FakeTracker(issues)
+        with mock.patch.object(bong_tracker, "run_cmd", new=fake):
+            bong_tracker.list_issues(tracker_config("gitlab"), Path("."), state="all")
+        list_calls = [cmd for cmd in fake.calls if cmd[1:3] == ["issue", "list"]]
+        self.assertEqual(len(list_calls), 2)
+
     def test_ready_wave_keeps_child_past_200_on_github(self) -> None:
         issues = make_spec([make_issue(n, READY, f"src/mod{n}/**") for n in range(2, 252)])
         result = run_tracker(tracker_config("github"), FakeTracker(issues), ["ready-wave", "--parent", "1"])
@@ -328,6 +381,39 @@ class TestTrackerPaging(unittest.TestCase):
         with mock.patch.object(bong_tracker, "run_cmd", new=FakeTracker(issues)):
             with self.assertRaisesRegex(RuntimeError, "may be truncated"):
                 bong_tracker.list_issues(tracker_config("github"), Path("."))
+
+
+def _create_count(fake: FakeTracker) -> int:
+    return sum(1 for cmd in fake.calls if cmd[1:3] == ["issue", "create"])
+
+
+class TestPublishMarkers(unittest.TestCase):
+    def _publish_twice(self, plan_text: str) -> tuple[Path, FakeTracker, dict, int]:
+        """Run publish_plan, then again on the marked file; return the file, fake, second result and creates after the first run."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        plan_file = root / "plan.md"
+        plan_file.write_text(plan_text, encoding="utf-8")
+        fake = FakeTracker()
+        with mock.patch.object(bong_tracker, "run_cmd", new=fake):
+            bong_tracker.publish_plan(plan_file, tracker_config("gitea"), root)
+            creates_after_first = _create_count(fake)
+            second = bong_tracker.publish_plan(plan_file, tracker_config("gitea"), root)
+        return plan_file, fake, second, creates_after_first
+
+    def test_marker_is_written_for_ticket_heading_with_two_spaces(self) -> None:
+        plan_file, fake, second, creates_after_first = self._publish_twice(SPACED_HEADINGS_PLAN)
+        self.assertEqual(creates_after_first, 2)
+        self.assertIn("### Ticket  T1: Title With Two Spaces\n<!-- bong-issue: #102 -->", plan_file.read_text(encoding="utf-8"))
+        self.assertEqual([t["status"] for t in second["tickets"]], ["existing"])
+        self.assertEqual(_create_count(fake), creates_after_first)
+
+    def test_parent_marker_is_written_for_title_with_two_spaces(self) -> None:
+        plan_file, fake, second, creates_after_first = self._publish_twice(SPACED_PARENT_PLAN)
+        self.assertIn("#  Spaced Plan\n<!-- bong-parent: #101 -->", plan_file.read_text(encoding="utf-8"))
+        self.assertFalse(second["parent_created"])
+        self.assertEqual(_create_count(fake), creates_after_first)
 
 
 class TestReadyWaveBuckets(unittest.TestCase):
@@ -516,6 +602,12 @@ class TestTrackerCommands(unittest.TestCase):
         self.assertIn("awaiting-merge", names)
         self.assertIn("in-review", names)
 
+    def test_awaiting_merge_label_says_a_person_merges(self) -> None:
+        self.assertIn(
+            ("awaiting-merge", "c5def5", "Spec branch pushed; pull request waits for a person to merge"),
+            bong_tracker.STANDARD_LABELS,
+        )
+
     def test_default_ready_wave_has_no_body_and_full_adds_it(self) -> None:
         issues = make_spec([make_issue(2, READY, "src/a/**", body="SECRET BODY TEXT")])
         fake = FakeTracker(issues)
@@ -572,6 +664,230 @@ class TestTrackerCommands(unittest.TestCase):
         self.assertEqual(result.exit_code, 1)
         self.assertIn("runtime.mode", result.stderr)
         self.assertEqual(fake.calls, [])
+
+
+def plan_with(*blocks: str, title: str = "Lint Plan") -> str:
+    return f"# {title}\n\n## Tickets\n\n" + "\n".join(blocks)
+
+
+def ticket_block(
+    tid: str = "T1",
+    labels: str | None = "ticket, ready-for-agent",
+    blocked_by: str | None = "none",
+    touches: str | None = "src/a.py",
+    verification: str | None = "pytest tests/test_a.py",
+    acceptance: str | None = "- [ ] Works",
+) -> str:
+    """One ticket block; a None field is left out of the block, an empty string is written empty."""
+    lines = [f"### Ticket {tid}: Title {tid}"]
+    for key, value in (("Labels", labels), ("Blocked by", blocked_by), ("Touches", touches), ("Verification", verification)):
+        if value is not None:
+            lines.append(f"- {key}: {value}")
+    lines.append("")
+    if acceptance is not None:
+        lines += ["**Acceptance Criteria**", acceptance, ""]
+    return "\n".join(lines) + "\n"
+
+
+def _codes(entries: list[dict]) -> list[str]:
+    return [entry["code"] for entry in entries]
+
+
+# Headings that look like a ticket and do not parse; each carries a ticket id.
+NEAR_MISS_FORMS = ["## Ticket T1: x", "### T1: x", "#### Ticket T1: x", "### Ticket T1 x", "### ticket T1: x"]
+
+
+class TestPlanLint(unittest.TestCase):
+    def test_each_error_code_is_reported_alone(self) -> None:
+        cases = [
+            ("duplicate-id", plan_with(ticket_block("T1"), ticket_block("T1"))),
+            ("unknown-label", plan_with(ticket_block("T1", labels="ticket, ready-for-agent, bogus-label"))),
+            ("missing-touches", plan_with(ticket_block("T1", touches=None))),
+            ("missing-touches", plan_with(ticket_block("T1", touches="none"))),
+            ("missing-acceptance", plan_with(ticket_block("T1", acceptance=None))),
+            ("missing-verification", plan_with(ticket_block("T1", verification=None))),
+            ("missing-verification", plan_with(ticket_block("T1", verification=""))),
+            ("touches-spaces", plan_with(ticket_block("T1", touches="src/a.py src/b.py"))),
+            ("unknown-blocker", plan_with(ticket_block("T1", blocked_by="T9"))),
+            ("no-tickets", "# Lint Plan\n\n## Goal\nNothing yet.\n"),
+            ("no-title", "## Tickets\n\n" + ticket_block("T1")),
+        ]
+        for code, text in cases:
+            with self.subTest(code=code, text=text[:60]):
+                result = bong_tracker.lint_plan(text)
+                self.assertEqual(result["status"], "fail")
+                self.assertEqual(_codes(result["errors"]), [code])
+                self.assertEqual(result["warnings"], [])
+
+    def test_error_entries_name_the_ticket_and_line(self) -> None:
+        text = plan_with(ticket_block("T1", touches="src/a.py src/b.py"))
+        result = bong_tracker.lint_plan(text)
+        touch_line = text.splitlines().index("- Touches: src/a.py src/b.py") + 1
+        self.assertEqual(
+            result["errors"],
+            [
+                {
+                    "ticket": "T1",
+                    "line": touch_line,
+                    "code": "touches-spaces",
+                    "message": "Touches entry 'src/a.py src/b.py' contains spaces; separate Touches entries with commas",
+                }
+            ],
+        )
+
+    def test_near_miss_headings_are_reported_on_their_line(self) -> None:
+        for heading in NEAR_MISS_FORMS:
+            with self.subTest(heading=heading):
+                text = plan_with(ticket_block("T2"), heading)
+                result = bong_tracker.lint_plan(text)
+                self.assertEqual(result["status"], "fail")
+                self.assertEqual(_codes(result["errors"]), ["near-miss-heading"])
+                self.assertIsNone(result["errors"][0]["ticket"])
+                self.assertEqual(result["errors"][0]["line"], text.splitlines().index(heading) + 1)
+                self.assertEqual(result["tickets"], 1)
+
+    def test_near_miss_heading_above_the_first_ticket_is_still_reported(self) -> None:
+        for heading in NEAR_MISS_FORMS:
+            with self.subTest(heading=heading):
+                text = f"# Lint Plan\n\n{heading}\n\n## Tickets\n\n" + ticket_block("T2")
+                result = bong_tracker.lint_plan(text)
+                self.assertEqual(_codes(result["errors"]), ["near-miss-heading"])
+                self.assertEqual(result["errors"][0]["line"], text.splitlines().index(heading) + 1)
+                self.assertEqual(result["tickets"], 1)
+
+    def test_id_less_spec_heading_above_the_first_ticket_is_not_reported(self) -> None:
+        text = (
+            "# Lint Plan\n\n## Architecture\n\n### Ticket state (one workflow label at a time)\nText.\n\n"
+            "## Tickets\n\n" + ticket_block("T1")
+        )
+        self.assertEqual(bong_tracker.lint_plan(text), {"status": "ok", "tickets": 1, "errors": [], "warnings": []})
+
+    def test_near_miss_inside_code_fence_is_not_reported(self) -> None:
+        fenced = plan_with(ticket_block("T2"), "```markdown", "### T9: example", "## Ticket example", "```")
+        result = bong_tracker.lint_plan(fenced)
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["errors"], [])
+        unfenced = plan_with(ticket_block("T2"), "### T9: example", "## Ticket example")
+        self.assertEqual(_codes(bong_tracker.lint_plan(unfenced)["errors"]), ["near-miss-heading"] * 2)
+
+    def test_duplicate_id_is_reported_before_the_cycle_it_causes(self) -> None:
+        text = plan_with(
+            ticket_block("T1", blocked_by="T2"),
+            ticket_block("T2", blocked_by="T1"),
+            ticket_block("T1", blocked_by="none"),
+        )
+        # Without the lint, the parsed plan reads as a dependency cycle.
+        with self.assertRaisesRegex(ValueError, "cycle"):
+            bong_tracker.topological_sort_tickets(bong_tracker.parse_plan_markdown(text)["tickets"])
+        result = bong_tracker.lint_plan(text)
+        self.assertEqual(_codes(result["errors"]), ["duplicate-id"])
+        self.assertEqual(result["errors"][0]["ticket"], "T1")
+        self.assertIn("duplicate ticket id T1", result["errors"][0]["message"])
+        self.assertNotIn("cycle", json.dumps(result))
+
+    def test_sample_plan_lints_clean(self) -> None:
+        self.assertEqual(
+            bong_tracker.lint_plan(SAMPLE_PLAN),
+            {"status": "ok", "tickets": 3, "errors": [], "warnings": []},
+        )
+
+    def test_ticket_like_titles_headings_and_marker_comments_are_not_defects(self) -> None:
+        text = (
+            "# Ticket Lifecycle\n\n## Goal\nText.\n\n## Tickets\n\n"
+            + ticket_block("T1", blocked_by="#12")
+            + ticket_block("T2", blocked_by="T1")
+            + "<!-- bong-parent: #4 -->\n"
+        )
+        result = bong_tracker.lint_plan(text)
+        self.assertEqual(result, {"status": "ok", "tickets": 2, "errors": [], "warnings": []})
+
+    def test_touches_spaces_is_reported_for_a_ticket_that_is_not_ready(self) -> None:
+        text = plan_with(ticket_block("T1", labels="ticket, needs-human", touches="src/a.py src/b.py"))
+        self.assertEqual(_codes(bong_tracker.lint_plan(text)["errors"]), ["touches-spaces"])
+
+    def test_warnings_are_reported_and_keep_the_status_ok(self) -> None:
+        cases = [
+            ("missing-ticket-label", plan_with(ticket_block("T1", labels="ready-for-agent"))),
+            ("broad-touches", plan_with(ticket_block("T1", touches="**"))),
+            ("broad-touches", plan_with(ticket_block("T1", touches="."))),
+        ]
+        for code, text in cases:
+            with self.subTest(code=code, text=text[:60]):
+                result = bong_tracker.lint_plan(text)
+                self.assertEqual(result["status"], "ok")
+                self.assertEqual(result["errors"], [])
+                self.assertEqual(_codes(result["warnings"]), [code])
+
+
+class TestPublishLint(unittest.TestCase):
+    def test_lint_error_stops_publish_before_any_command_with_or_without_dry_run(self) -> None:
+        plan = plan_with(ticket_block("T1", touches=None))
+        for extra in ([], ["--dry-run"]):
+            with self.subTest(extra=extra):
+                with tempfile.TemporaryDirectory() as tmp:
+                    path = Path(tmp) / "plan.md"
+                    path.write_text(plan, encoding="utf-8")
+                    fake = FakeTracker()
+                    result = run_tracker(tracker_config("gitea"), fake, ["publish-plan", str(path), *extra])
+                    self.assertEqual(result.exit_code, 1, result.stderr)
+                    self.assertEqual(fake.calls, [])
+                    self.assertEqual(path.read_text(encoding="utf-8"), plan)
+                out = json.loads(result.stdout)
+                self.assertEqual(out["status"], "fail")
+                self.assertEqual(_codes(out["errors"]), ["missing-touches"])
+
+    def test_duplicate_id_stops_publish_with_duplicate_message_not_cycle(self) -> None:
+        plan = plan_with(
+            ticket_block("T1", blocked_by="T2"),
+            ticket_block("T2", blocked_by="T1"),
+            ticket_block("T1", blocked_by="none"),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "plan.md"
+            path.write_text(plan, encoding="utf-8")
+            fake = FakeTracker()
+            with mock.patch.object(bong_tracker, "run_cmd", new=fake):
+                with self.assertRaises(bong_tracker.PlanLintError) as ctx:
+                    bong_tracker.publish_plan(path, tracker_config("gitea"), root)
+            self.assertEqual(fake.calls, [])
+            self.assertEqual(_codes(ctx.exception.result["errors"]), ["duplicate-id"])
+            fake_cli = FakeTracker()
+            result = run_tracker(tracker_config("gitea"), fake_cli, ["publish-plan", str(path)])
+        self.assertEqual(result.exit_code, 1)
+        self.assertEqual(fake_cli.calls, [])
+        self.assertIn("duplicate ticket id T1", json.loads(result.stdout)["errors"][0]["message"])
+        self.assertNotIn("cycle", result.stdout + result.stderr)
+
+    def test_no_lint_flag_lets_a_plan_with_lint_errors_publish(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "plan.md"
+            path.write_text(plan_with(ticket_block("T1", touches=None)), encoding="utf-8")
+            fake = FakeTracker()
+            result = run_tracker(tracker_config("gitea"), fake, ["publish-plan", str(path), "--no-lint"])
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        self.assertEqual(_create_count(fake), 2)
+        self.assertEqual([t["status"] for t in json.loads(result.stdout)["tickets"]], ["created"])
+
+
+class TestLintPlanCli(unittest.TestCase):
+    def test_exit_code_and_json_result_on_stdout(self) -> None:
+        cases = [
+            (SAMPLE_PLAN, 0, "ok"),
+            (plan_with(ticket_block("T1", touches=None)), 1, "fail"),
+        ]
+        for text, exit_code, status in cases:
+            with self.subTest(status=status):
+                with tempfile.TemporaryDirectory() as tmp:
+                    path = Path(tmp) / "plan.md"
+                    path.write_text(text, encoding="utf-8")
+                    fake = FakeTracker()
+                    with mock.patch.object(bong_tracker, "run_cmd", new=fake):
+                        result = run_cli(bong_tracker, ["lint-plan", str(path)])
+                self.assertEqual(result.exit_code, exit_code, result.stderr)
+                self.assertEqual(result.stderr, "")
+                self.assertEqual(json.loads(result.stdout)["status"], status)
+                self.assertEqual(fake.calls, [])
 
 
 class TestTrackerCli(unittest.TestCase):

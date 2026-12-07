@@ -197,7 +197,7 @@ Then T23: one real run of setup, plan and orchestrate on a throwaway repository.
 - [x] T2 Common: state lock, config validation, id validation, compact output
 - [x] T3 Confirm host tool names, write host-tools reference
 - [x] T4 Tracker: ticket states, `blocked`, paging, brief output
-- [ ] T5 Tracker: `lint-plan`, marker anchors
+- [x] T5 Tracker: `lint-plan`, marker anchors
 - [ ] T6 Tracker: evidence gate on `ticket-close`
 - [ ] T7 Tracker: `finish-spec`
 - [x] T8 Herdr: locked state, escalation fixes
