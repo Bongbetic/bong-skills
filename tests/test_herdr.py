@@ -16,8 +16,13 @@ from pathlib import Path
 from unittest import mock
 
 # helpers puts the scripts directory on sys.path; import it before bong_herdr.
-from helpers import SCRIPTS_DIR, run_cli
+from helpers import SCRIPTS_DIR, CliResult, run_cli
 import bong_herdr
+
+# Shape assumed from the help text ("A caller timeout that expires first returns timeout"); not verified against a live agent.
+PROMPT_TIMEOUT_STDERR = "Error: timeout: agent did not settle within the requested time"
+PROMPT_STALLED_STDERR = "Error: agent_prompt_stalled: no working state observed within 5000ms"
+READ_TAIL_CALL = ["herdr", "agent", "read", "worker-1", "--source", "recent-unwrapped", "--lines", "40"]
 
 # Each child records one failure. slow_write widens the load-to-save window so a missing lock loses updates.
 CHILD_CODE = textwrap.dedent(
@@ -56,6 +61,8 @@ def _herdr_fake(calls: list[list[str]], options: dict) -> Callable[..., subproce
         stderr, code = "", 0
         if cmd[:3] == ["herdr", "agent", "start"] and options["start_fails"]:
             code, stderr = 1, "start boom"
+        elif cmd[:3] == ["herdr", "agent", "prompt"] and options["prompt_fail"]:
+            code, stderr = options["prompt_fail"]
         elif cmd[:3] == ["herdr", "pane", "close"] and options["close_fails"]:
             code, stderr = 1, "close boom"
         elif cmd[:3] == ["herdr", "agent", "read"]:
@@ -78,7 +85,7 @@ class _HerdrRepo(unittest.TestCase):
         self.log_file = self.root / "fail.log"
         self.log_file.write_text("pytest assertion failed", encoding="utf-8")
         self.calls: list[list[str]] = []
-        self.herdr = {"agent_state": "idle", "start_fails": False, "close_fails": False}
+        self.herdr = {"agent_state": "idle", "start_fails": False, "close_fails": False, "prompt_fail": None}
         patchers = [
             mock.patch.dict(os.environ, {"HERDR_ENV": "1", "HERDR_PANE_ID": "w1:p1"}),
             mock.patch.object(bong_herdr, "run_cmd", side_effect=_herdr_fake(self.calls, self.herdr)),
@@ -113,6 +120,16 @@ class _HerdrRepo(unittest.TestCase):
 
     def write_state(self, data: dict) -> None:
         (self.root / ".bong" / "state.json").write_text(json.dumps(data), encoding="utf-8")
+
+    def run_main(self, cfg: dict, *args: str) -> CliResult:
+        """Run the CLI with cfg written as the config file and state kept in the temporary repo."""
+        config_path = self.root / ".bong" / "config.json"
+        config_path.write_text(json.dumps(cfg), encoding="utf-8")
+        common = ["--config", str(config_path), "--state", str(self.root / ".bong" / "state.json")]
+        return run_cli(bong_herdr, [*common, *args])
+
+    def without_herdr_env(self) -> None:
+        os.environ.pop("HERDR_ENV", None)  # Undone by the patch.dict in setUp.
 
 
 class TestEscalateKeepsAdvisorPane(_HerdrRepo):
@@ -372,6 +389,143 @@ class TestHerdrCli(unittest.TestCase):
     def test_cli_help_exits_zero(self) -> None:
         result = run_cli(bong_herdr, ["--help"])
         self.assertEqual(result.exit_code, 0)
+
+
+class TestAskTimeout(_HerdrRepo):
+    def test_prompt_timeout_gives_timeout_status_with_tail_and_exit_zero(self) -> None:
+        self.herdr["prompt_fail"] = (1, PROMPT_TIMEOUT_STDERR)
+        result = self.run_main(self.config(), "ask", "worker-1", "--prompt", "hi", "--timeout", "1000")
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        out = json.loads(result.stdout)
+        self.assertEqual(out["status"], "timeout")
+        self.assertEqual(out["tail"], "advisor reply")
+        self.assertEqual(out["timeout_ms_used"], 1000)
+        self.assertIn(READ_TAIL_CALL, self.calls)
+
+    def test_other_prompt_failure_stays_an_error(self) -> None:
+        self.herdr["prompt_fail"] = (1, PROMPT_STALLED_STDERR)
+        result = self.run_main(self.config(), "ask", "worker-1", "--prompt", "hi")
+        self.assertEqual(result.exit_code, 1)
+        self.assertIn("agent_prompt_stalled", json.loads(result.stderr)["error"])
+        self.assertNotIn(READ_TAIL_CALL, self.calls)
+
+
+class TestWorkerTimeoutDefault(_HerdrRepo):
+    def test_ask_without_timeout_passes_configured_worker_timeout(self) -> None:
+        cfg = self.config()
+        cfg["runtime"]["worker_timeout_ms"] = 900000
+        result = self.run_main(cfg, "ask", "worker-1", "--prompt", "hi")
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        self.assertIn(["herdr", "agent", "prompt", "worker-1", "hi", "--wait", "--timeout", "900000"], self.calls)
+
+    def test_ask_timeout_flag_overrides_configured_value(self) -> None:
+        cfg = self.config()
+        cfg["runtime"]["worker_timeout_ms"] = 900000
+        self.run_main(cfg, "ask", "worker-1", "--prompt", "hi", "--timeout", "1000")
+        self.assertIn(["herdr", "agent", "prompt", "worker-1", "hi", "--wait", "--timeout", "1000"], self.calls)
+
+    def test_ask_without_configured_value_passes_default(self) -> None:
+        result = self.run_main(self.config(), "ask", "worker-1", "--prompt", "hi")
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        self.assertIn(["herdr", "agent", "prompt", "worker-1", "hi", "--wait", "--timeout", "1800000"], self.calls)
+
+    def test_escalate_without_timeout_passes_configured_worker_timeout(self) -> None:
+        cfg = self.config()
+        cfg["runtime"]["worker_timeout_ms"] = 900000
+        self.record_failures(cfg, 4)
+        bong_herdr.escalate_to_advisor(cfg, "21", self.log_file, repo_root=self.root)
+        prompt_cmds = [c for c in self.calls if c[:3] == ["herdr", "agent", "prompt"]]
+        self.assertEqual(prompt_cmds[0][-2:], ["--timeout", "900000"])
+
+    def test_invalid_worker_timeout_names_the_key_and_value(self) -> None:
+        with self.assertRaisesRegex(ValueError, r"runtime\.worker_timeout_ms must be an integer >= 1 \(got 'soon'\)"):
+            bong_herdr.worker_timeout_ms({"runtime": {"worker_timeout_ms": "soon"}})
+
+
+class TestEscalateTimeout(_HerdrRepo):
+    def test_timeout_during_escalate_returns_timeout_and_keeps_counter(self) -> None:
+        cfg = self.config()
+        self.record_failures(cfg, 4)
+        self.herdr["prompt_fail"] = (1, PROMPT_TIMEOUT_STDERR)
+        result = bong_herdr.escalate_to_advisor(cfg, "21", self.log_file, repo_root=self.root)
+        self.assertEqual(result["status"], "timeout")
+        self.assertEqual(result["response"]["tail"], "advisor reply")
+        self.assertEqual(self.state()["tickets"]["21"]["advisor_consultations"], 0)
+
+
+class TestCheckRuntimeMode(_HerdrRepo):
+    def test_check_in_subagents_mode_needs_no_herdr(self) -> None:
+        self.without_herdr_env()
+        result = self.run_main(self.config(mode="subagents"), "check")
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), {"status": "ok", "herdr": "not required", "mode": "subagents"})
+        self.assertEqual(self.calls, [])
+
+    def test_check_in_single_mode_needs_no_herdr(self) -> None:
+        self.without_herdr_env()
+        result = self.run_main(self.config(mode="single"), "check")
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), {"status": "ok", "herdr": "not required", "mode": "single"})
+        self.assertEqual(self.calls, [])
+
+    def test_check_in_herdr_mode_still_requires_herdr_env(self) -> None:
+        self.without_herdr_env()
+        result = self.run_main(self.config(mode="herdr"), "check")
+        self.assertEqual(result.exit_code, 1)
+        self.assertIn("HERDR_ENV", json.loads(result.stderr)["error"])
+        self.assertEqual(self.calls, [])
+
+    def test_unknown_runtime_mode_is_a_clear_error(self) -> None:
+        result = self.run_main(self.config(mode="bogus"), "check")
+        self.assertEqual(result.exit_code, 1)
+        self.assertEqual(
+            json.loads(result.stderr)["error"],
+            "runtime.mode must be one of herdr, subagents, single (got 'bogus')",
+        )
+        self.assertEqual(self.calls, [])
+
+
+class TestRuntimeModeNames(_HerdrRepo):
+    def test_missing_mode_means_subagents_and_case_is_ignored(self) -> None:
+        self.assertEqual(bong_herdr.runtime_mode({}), "subagents")
+        self.assertEqual(bong_herdr.runtime_mode({"runtime": {"mode": "Single"}}), "single")
+
+    def test_unknown_mode_raises_naming_the_value(self) -> None:
+        with self.assertRaisesRegex(ValueError, "got 'bogus'"):
+            bong_herdr.runtime_mode({"runtime": {"mode": "bogus"}})
+
+    def test_unknown_mode_stops_escalation_before_writing_anything(self) -> None:
+        self.record_failures(self.config(), 4)
+        with self.assertRaisesRegex(ValueError, "got 'bogus'"):
+            bong_herdr.escalate_to_advisor(self.config(mode="bogus"), "21", self.log_file, repo_root=self.root)
+        self.assertFalse((self.root / ".bong" / "handoffs").exists())
+        self.assertEqual(self.calls, [])
+
+    def test_single_mode_escalation_is_a_brief_and_runs_no_herdr_command(self) -> None:
+        cfg = self.config(mode="single")
+        self.record_failures(cfg, 4)
+        result = bong_herdr.escalate_to_advisor(cfg, "21", self.log_file, repo_root=self.root)
+        self.assertEqual(result["status"], "brief_ready")
+        self.assertEqual(result["mode"], "single")
+        self.assertEqual(self.calls, [])
+
+
+class TestSpawnAndAskNameTheMode(_HerdrRepo):
+    def test_spawn_without_herdr_env_names_the_mode(self) -> None:
+        self.without_herdr_env()
+        with self.assertRaisesRegex(RuntimeError, "runtime.mode 'subagents'"):
+            bong_herdr.spawn_agent_pane(self.config(mode="subagents"), "worker", name="worker-1", repo_root=self.root)
+        self.assertEqual(self.calls, [])
+
+    def test_spawn_result_names_the_mode(self) -> None:
+        result = bong_herdr.spawn_agent_pane(self.config(mode="subagents"), "worker", name="worker-1", repo_root=self.root)
+        self.assertEqual(result["status"], "spawned")
+        self.assertEqual(result["mode"], "subagents")
+
+    def test_ask_result_names_the_mode(self) -> None:
+        result = self.run_main(self.config(mode="single"), "ask", "worker-1", "--prompt", "hi")
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["mode"], "single")
 
 
 if __name__ == "__main__":

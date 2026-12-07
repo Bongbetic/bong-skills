@@ -6,6 +6,8 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
+import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -16,18 +18,24 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from bong_common import (
+    CONFIG_RUNTIME_MODES,
     DEFAULT_CONFIG_PATH,
     DEFAULT_STATE_PATH,
+    DEFAULT_WORKER_TIMEOUT_MS,
     add_common_args,
     emit,
     find_repo_root,
     load_config,
     load_state,
+    resolve_repo_path,
     run_cmd,
     update_state,
 )
 
 FAILURE_HISTORY_LIMIT = 5
+HERDR_FREE_MODES = ("subagents", "single")  # Modes in which no Herdr pane is needed.
+TAIL_LINES = 40
+_TIMEOUT_WORD = re.compile(r"\btimeout\b|timed out", re.IGNORECASE)
 
 
 def build_agent_args(
@@ -104,11 +112,11 @@ def _choose_split_direction(layout_payload: dict[str, Any]) -> str:
     return "right"
 
 
-def check_herdr_env(repo_root: Path) -> dict[str, Any]:
-    """Verify running inside Herdr (HERDR_ENV=1) and query herdr status."""
+def check_herdr_env(repo_root: Path, mode: str = "herdr") -> dict[str, Any]:
+    """Verify running inside Herdr (HERDR_ENV=1) and query herdr status. The error names the runtime mode."""
     if os.environ.get("HERDR_ENV", "") != "1":
         raise RuntimeError(
-            "Not running inside a Herdr-managed pane (HERDR_ENV != 1). "
+            f"Not running inside a Herdr-managed pane (HERDR_ENV != 1) with runtime.mode '{mode}'. "
             "Launch inside Herdr or set runtime.mode to 'subagents' or 'single'."
         )
     proc = run_cmd(["herdr", "status"], cwd=repo_root)
@@ -119,6 +127,14 @@ def check_herdr_env(repo_root: Path) -> dict[str, Any]:
         "pane_id": os.environ.get("HERDR_PANE_ID", ""),
         "status_output": proc.stdout.strip(),
     }
+
+
+def check_runtime(config: dict[str, Any] | None, repo_root: Path) -> dict[str, Any]:
+    """check: Herdr is needed only in herdr mode. With no config file, the Herdr check runs as before."""
+    mode = runtime_mode(config) if config is not None else "herdr"
+    if mode in HERDR_FREE_MODES:
+        return {"status": "ok", "herdr": "not required", "mode": mode}
+    return check_herdr_env(repo_root, mode)
 
 
 def _resolve_role_config(config: dict[str, Any], role: str) -> dict[str, Any]:
@@ -135,6 +151,28 @@ def _advisor_cfg(config: dict[str, Any]) -> dict[str, Any]:
 def advisor_enabled(config: dict[str, Any]) -> bool:
     """The only reader of roles.advisor.enabled. A missing key means disabled."""
     return bool(_advisor_cfg(config).get("enabled", False))
+
+
+def runtime_mode(config: dict[str, Any]) -> str:
+    """Normalised runtime.mode: herdr, subagents or single. A missing mode means subagents, as in validate_config."""
+    raw = (config.get("runtime") or {}).get("mode", "subagents")
+    mode = raw.lower() if isinstance(raw, str) else None
+    if mode not in CONFIG_RUNTIME_MODES:
+        raise ValueError(f"runtime.mode must be one of {', '.join(CONFIG_RUNTIME_MODES)} (got {raw!r})")
+    return mode
+
+
+def worker_timeout_ms(config: dict[str, Any], timeout_ms: int | None = None) -> int:
+    """Wait for a worker reply: the --timeout value when given, else runtime.worker_timeout_ms, else the default."""
+    if timeout_ms is not None:
+        return timeout_ms
+    runtime = config.get("runtime") or {}
+    if "worker_timeout_ms" not in runtime:
+        return DEFAULT_WORKER_TIMEOUT_MS
+    value = runtime["worker_timeout_ms"]
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"runtime.worker_timeout_ms must be an integer >= 1 (got {value!r})")
+    return value
 
 
 def _new_ticket() -> dict[str, Any]:
@@ -173,7 +211,8 @@ def spawn_agent_pane(
 ) -> dict[str, Any]:
     """Spawn (or reuse) a Herdr sibling pane running the configured role agent."""
     root = repo_root or find_repo_root()
-    check_herdr_env(root)
+    mode = runtime_mode(config)
+    check_herdr_env(root, mode)
     role_cfg = _resolve_role_config(config, role)
     if role == "advisor" and not advisor_enabled(config):
         raise RuntimeError("Advisor role is disabled in .bong/config.json.")
@@ -192,6 +231,7 @@ def spawn_agent_pane(
             if lifecycle in {"idle", "done", "working", "blocked"}:
                 return {
                     "status": "reused",
+                    "mode": mode,
                     "agent": agent_name,
                     "role": role,
                     "pane_id": existing["pane_id"],
@@ -262,6 +302,7 @@ def spawn_agent_pane(
 
     return {
         "status": "spawned",
+        "mode": mode,
         "agent": agent_name,
         "role": role,
         "kind": kind,
@@ -271,16 +312,33 @@ def spawn_agent_pane(
     }
 
 
+def _names_timeout(proc: subprocess.CompletedProcess[str]) -> bool:
+    """True when a failed herdr call reports a timeout in its output."""
+    return bool(_TIMEOUT_WORD.search(f"{proc.stdout or ''}\n{proc.stderr or ''}"))
+
+
+def _command_failed(cmd: list[str], proc: subprocess.CompletedProcess[str]) -> RuntimeError:
+    """The same error run_cmd raises for a failed command."""
+    detail = (proc.stderr or proc.stdout or "").strip()
+    return RuntimeError(f"Command failed ({proc.returncode}): {' '.join(cmd)}\n{detail}")
+
+
 def ask_agent_pane(
     agent_name: str,
     prompt_text: str,
     handoff_path: Path | None = None,
-    timeout_ms: int = 300000,
+    timeout_ms: int | None = None,
     repo_root: Path | None = None,
+    mode: str = "herdr",
 ) -> dict[str, Any]:
-    """Send prompt to an active Herdr agent pane after guarding against blocked UI state."""
+    """Send prompt to an active Herdr agent pane after guarding against blocked UI state.
+
+    timeout_ms None means DEFAULT_WORKER_TIMEOUT_MS; callers resolve runtime.worker_timeout_ms first.
+    A timeout from herdr returns status "timeout" with the last TAIL_LINES lines of the pane.
+    """
     root = repo_root or find_repo_root()
-    check_herdr_env(root)
+    check_herdr_env(root, mode)
+    wait_ms = DEFAULT_WORKER_TIMEOUT_MS if timeout_ms is None else timeout_ms
 
     get_proc = run_cmd(["herdr", "agent", "get", agent_name], cwd=root)
     info = _parse_json_output(get_proc.stdout)
@@ -293,15 +351,30 @@ def ask_agent_pane(
         )
         return {
             "status": "blocked",
+            "mode": mode,
             "agent": agent_name,
             "message": "Target agent is waiting at an approval or question prompt. Surface to human before sending input.",
             "terminal_output": read_proc.stdout,
         }
 
-    run_cmd(
-        ["herdr", "agent", "prompt", agent_name, prompt_text, "--wait", "--timeout", str(timeout_ms)],
-        cwd=root,
-    )
+    prompt_cmd = ["herdr", "agent", "prompt", agent_name, prompt_text, "--wait", "--timeout", str(wait_ms)]
+    prompt_proc = run_cmd(prompt_cmd, cwd=root, check=False)
+    if prompt_proc.returncode != 0:
+        if not _names_timeout(prompt_proc):
+            raise _command_failed(prompt_cmd, prompt_proc)
+        tail_proc = run_cmd(
+            ["herdr", "agent", "read", agent_name, "--source", "recent-unwrapped", "--lines", str(TAIL_LINES)],
+            cwd=root,
+            check=False,
+        )
+        return {
+            "status": "timeout",
+            "mode": mode,
+            "agent": agent_name,
+            "timeout_ms_used": wait_ms,
+            "tail": tail_proc.stdout,
+        }
+
     read_proc = run_cmd(
         ["herdr", "agent", "read", agent_name, "--source", "recent-unwrapped", "--lines", "160"],
         cwd=root,
@@ -313,6 +386,7 @@ def ask_agent_pane(
 
     return {
         "status": "ok",
+        "mode": mode,
         "agent": agent_name,
         "terminal_output": read_proc.stdout,
         "handoff_path": str(handoff_path) if handoff_path else "",
@@ -399,7 +473,7 @@ def escalate_to_advisor(
     ticket_id: str,
     log_file: Path,
     handoff_path: Path | None = None,
-    timeout_ms: int = 300000,
+    timeout_ms: int | None = None,
     force: bool = False,
     state_path: str = DEFAULT_STATE_PATH,
     repo_root: Path | None = None,
@@ -409,6 +483,8 @@ def escalate_to_advisor(
     key = str(ticket_id).lstrip("#")
     if not advisor_enabled(config):
         raise RuntimeError("Advisor role is disabled in .bong/config.json.")
+    mode = runtime_mode(config)
+    wait_ms = worker_timeout_ms(config, timeout_ms)
 
     advisor_cfg = _advisor_cfg(config)
     trigger_after = int(advisor_cfg.get("trigger_after_failures", 3))
@@ -443,30 +519,29 @@ def escalate_to_advisor(
         f"--- FAILURE LOG ---\n{log_text}\n"
     )
 
-    runtime_mode = str((config.get("runtime") or {}).get("mode", "subagents")).lower()
-    if runtime_mode == "herdr":
-        spawn_info = spawn_agent_pane(config, "advisor", name="advisor", cwd=root, state_path=state_path, repo_root=root)
-        ask_res = ask_agent_pane("advisor", prompt, handoff_path=out_handoff, timeout_ms=timeout_ms, repo_root=root)
-        answered = ask_res["status"] == "ok"
-        result: dict[str, Any] = {
-            "status": "escalated" if answered else ask_res["status"],
-            "mode": "herdr",
-            "ticket_id": key,
-            "spawn": spawn_info,
-            "response": ask_res,
-            "handoff_path": str(out_handoff),
-        }
-    else:
+    if mode in HERDR_FREE_MODES:
         brief_path = root / ".bong" / "handoffs" / f"ticket-{key}-advisor-brief.md"
         brief_path.write_text(prompt, encoding="utf-8")
-        # The brief is the consultation itself: the orchestrator hands it to the Advisor.
+        # subagents and single need no Herdr pane. The brief is the consultation itself: the orchestrator hands it to the Advisor.
         answered = True
         result = {
             "status": "brief_ready",
-            "mode": runtime_mode,
+            "mode": mode,
             "ticket_id": key,
             "advisor_role": advisor_cfg,
             "brief_path": str(brief_path),
+            "handoff_path": str(out_handoff),
+        }
+    else:
+        spawn_info = spawn_agent_pane(config, "advisor", name="advisor", cwd=root, state_path=state_path, repo_root=root)
+        ask_res = ask_agent_pane("advisor", prompt, handoff_path=out_handoff, timeout_ms=wait_ms, repo_root=root)
+        answered = ask_res["status"] == "ok"
+        result = {
+            "status": "escalated" if answered else ask_res["status"],
+            "mode": mode,
+            "ticket_id": key,
+            "spawn": spawn_info,
+            "response": ask_res,
             "handoff_path": str(out_handoff),
         }
 
@@ -538,7 +613,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_ask.add_argument("--prompt", default=None, help="Prompt text")
     p_ask.add_argument("--prompt-file", default=None, help="File containing prompt text")
     p_ask.add_argument("--handoff", default=None, help="Expected handoff markdown path to read")
-    p_ask.add_argument("--timeout", type=int, default=300000, help="Wait timeout in milliseconds")
+    p_ask.add_argument(
+        "--timeout",
+        type=int,
+        default=None,
+        help="Wait timeout in milliseconds (default: runtime.worker_timeout_ms, else 1800000)",
+    )
 
     p_rec = sub.add_parser("record-failure", help="Record a consecutive ticket failure")
     p_rec.add_argument("ticket_id", help="Ticket issue number")
@@ -551,7 +631,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_esc.add_argument("ticket_id", help="Ticket issue number")
     p_esc.add_argument("--log-file", required=True, help="File with failure logs and diff")
     p_esc.add_argument("--handoff", default=None, help="Output path for Advisor plan")
-    p_esc.add_argument("--timeout", type=int, default=300000, help="Wait timeout in milliseconds")
+    p_esc.add_argument(
+        "--timeout",
+        type=int,
+        default=None,
+        help="Wait timeout in milliseconds (default: runtime.worker_timeout_ms, else 1800000)",
+    )
     p_esc.add_argument("--force", action="store_true", help="Escalate even below threshold")
 
     sub.add_parser("status", help="Show tracked Herdr panes and ticket failure counts")
@@ -569,7 +654,9 @@ def main(argv: list[str] | None = None) -> int:
     repo_root = find_repo_root()
     try:
         if args.command == "check":
-            out = check_herdr_env(repo_root)
+            config_file = resolve_repo_path(args.config, repo_root)
+            config = load_config(args.config, repo_root=repo_root) if config_file.exists() else None
+            out = check_runtime(config, repo_root)
         elif args.command == "status":
             out = load_state(args.state, repo_root)
         elif args.command == "reset-failures":
@@ -599,8 +686,9 @@ def main(argv: list[str] | None = None) -> int:
                     args.name,
                     prompt,
                     handoff_path=handoff,
-                    timeout_ms=args.timeout,
+                    timeout_ms=worker_timeout_ms(config, args.timeout),
                     repo_root=repo_root,
+                    mode=runtime_mode(config),
                 )
             elif args.command == "record-failure":
                 out = record_failure(
