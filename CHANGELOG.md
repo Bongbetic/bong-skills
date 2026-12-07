@@ -26,6 +26,7 @@ All notable changes to bong-skills are listed here. The format follows [Keep a C
 - Continuous integration in `.github/workflows/test.yml` runs the unit tests, the CLI help commands and the skill checker self-test on Python 3.10 and the newest Python 3.
 - `tests/evals/triggers.md`, a manual checklist of prompts that should and should not start each skill.
 - `LICENSE`: the pack is licensed under GPL-3.0-only.
+- `preflight` has a `tools` row that names each missing tool (Python 3.10 or later, git, the tracker CLI, Herdr in `herdr` mode) with its home page, and warns when Context7 is on but its command is not installed; when a tool is missing, the `remote`, `auth` or `herdr` row that needs it is `skipped` (a missing git skips `remote` and `auth` too).
 
 ### Changed
 
@@ -57,7 +58,8 @@ All notable changes to bong-skills are listed here. The format follows [Keep a C
 - `start-ticket`, `gate-ticket`, `land-ticket` and `close-wave` refuse a ticket whose issue names another parent spec; `ticket-close --verified` checks the merge into the ticket's own spec branch.
 - `gate-ticket` on a ticket that is already merged reports stage `landed` and records no failure; `resume` gives such a ticket `close`, or `human` with a `note` when its evidence files are missing.
 - `bong-triage` closes a ready issue with no parent spec after a direct change, when the user confirms it, with `--no-evidence`.
-- The config template ships no model ids and has the Advisor off; setup asks for each model.
+- The config template ships no model ids and has the Advisor off; setup asks for each role's model and whether to use an Advisor, and naming one turns it on.
+- The README has an "Installing the dependencies" section in place of "Prerequisites".
 
 ### Fixed
 

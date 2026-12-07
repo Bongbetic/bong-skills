@@ -107,6 +107,34 @@ class TestRepoSkillPackaging(unittest.TestCase):
         self.assertIn("GNU GENERAL PUBLIC LICENSE", lines[0])
         self.assertIn("Version 3", lines[1])
 
+    def test_readme_installs_dependencies_before_install_and_has_no_prerequisites(self) -> None:
+        readme = _read(REPO_ROOT / "README.md")
+        self.assertNotIn("\n## Prerequisites\n", readme)
+        heading, install = "\n## Installing the dependencies\n", "\n## Install (`skills.sh`)\n"
+        self.assertIn(heading, readme, "README has no '## Installing the dependencies' heading")
+        self.assertIn(install, readme)
+        self.assertLess(readme.index(heading), readme.index(install), "dependencies section is after Install")
+        section = readme[readme.index(heading) : readme.index(install)]
+        for text in (
+            "nothing to `pip install`",
+            "python3 --version",
+            "git --version",
+            "gh auth login",
+            "brew install gitea-cli",
+            "brew install glab",
+            "brew install herdr",
+            "npx --version",
+        ):
+            with self.subTest(text=text):
+                self.assertIn(text, section)
+
+    def test_interview_advisor_question_offers_no_advisor(self) -> None:
+        interview = _read(SKILLS_DIR / "setup-bong-skills" / "references" / "interview.md")
+        bullet = next((line for line in interview.splitlines() if line.startswith("- `advisor`")), "")
+        self.assertTrue(bullet, "interview.md has no advisor bullet")
+        self.assertIn("No Advisor", bullet)
+        self.assertIn("roles.advisor.enabled", bullet)
+
 
 class TestSkillChecker(unittest.TestCase):
     def test_every_skill_passes_the_checker(self) -> None:

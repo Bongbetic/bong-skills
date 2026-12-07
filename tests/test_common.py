@@ -303,6 +303,11 @@ class TestValidateConfig(unittest.TestCase):
             role["model"] = ""
         bong_common.validate_config(config)
 
+    def test_advisor_turned_on_with_agent_and_empty_model_validates(self) -> None:
+        config = self.example()
+        config["roles"]["advisor"].update(enabled=True, agent="claude", model="")
+        bong_common.validate_config(config)
+
     def test_bogus_mode_and_missing_agent_are_reported_together(self) -> None:
         config = self.example()
         config["runtime"]["mode"] = "bogus"

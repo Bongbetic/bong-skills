@@ -2,6 +2,23 @@
 
 `bong-skills` is six agent skills and the Python scripts they run. An Orchestrator agent turns a feature into a parent spec issue with child tickets. Each ticket runs in its own git worktree, passes checks and a fresh-context review, and merges into one spec branch. It works with GitHub (`gh`), Gitea (`gt`) and GitLab (`glab`).
 
+## Installing the dependencies
+
+The scripts use only the Python standard library, so there is nothing to `pip install`. The pack never installs a tool for you.
+
+- **Always needed**
+  - Python 3.10 or later (https://www.python.org, or your system's package manager). Check: `python3 --version`.
+  - git (https://git-scm.com). Check: `git --version`.
+- **One tracker CLI**, the one for where the repository is hosted, signed in:
+  - GitHub: `gh` (https://cli.github.com). Install: `brew install gh` (Homebrew, macOS or Linux); `winget install --id GitHub.cli --source winget` (Windows); for apt and dnf follow https://github.com/cli/cli/blob/trunk/docs/install_linux.md. Sign in: `gh auth login`. Check: `gh auth status`.
+  - Gitea: `gt` version 2 or later (https://gitea.com/gitea/cli; its README says it needs Gitea 28 or newer). Install: `brew install gitea-cli`, or `curl -fsSL https://gitea.com/gitea/cli/raw/branch/main/scripts/install.sh | sh` (Linux, macOS), or `sudo pacman -S gitea-cli` (Arch). Sign in: `gt auth login --host https://your-instance --oauth`, or `gt auth login --host https://your-instance --with-token < token-file`. Check: `gt auth status`.
+  - GitLab: `glab` (https://gitlab.com/gitlab-org/cli). Install: `brew install glab`; the other ways are on that page. Sign in as that page describes. Check: `glab auth status`. The GitLab paths are covered by tests with a fake CLI only; they have not been run against a real `glab`.
+- **Optional**
+  - Context7 (on by default in the config template): Node.js 22.13 or newer (https://nodejs.org, or `brew install node`), because `context7.cmd` defaults to `npx ctx7@latest`. Check: `npx --version`. Without Node.js, answer no to Context7 at setup; if it stays on, `preflight` warns and agents read the installed sources instead.
+  - Herdr, only for `runtime.mode` `herdr` (https://herdr.dev). Install: `curl -fsSL https://herdr.dev/install.sh | sh` (Linux, macOS), or `brew install herdr`, or on Windows `powershell -ExecutionPolicy Bypass -c "irm https://herdr.dev/install.ps1 | iex"`. Start it with `herdr` and run your agent inside a pane; panes have `HERDR_ENV=1`. Without Herdr the pack runs in `subagents` or `single` mode.
+
+In a project that is set up, `python3 .bong/scripts/bong_flow.py preflight --need 2` checks all of this: its `tools` row names each missing tool with its home page, and the `auth` row checks the sign-in.
+
 ## Install (`skills.sh`)
 
 ### Interactive (Humans)
@@ -64,7 +81,7 @@ npx -y skills@latest remove setup-bong-skills bong-plan bong-prototype bong-tria
 
 ### Post-Install Note for Coding Agents
 
-`skills add` only registers the six skills. It does **not** initialize a repository. Before planning or coding in a project, run `setup-bong-skills` there, with `gh`, `gt` or `glab` authenticated. The config template names no model: setup asks for each role's model, and an empty model means the agent's own default.
+`skills add` only registers the six skills. It does **not** initialize a repository. Before planning or coding in a project, run `setup-bong-skills` there, with `gh`, `gt` or `glab` authenticated. The config template names no model, and the Advisor is opt-in: setup asks for each role's model and whether to use an Advisor, and an empty model means the agent's own default.
 
 ## Skills
 
@@ -147,19 +164,13 @@ The pack stops for the user at setup (before anything is written; the git remote
 
 ## Failures, the Advisor and blocked tickets
 
-Each failure is recorded with `bong_herdr.py record-failure`. The Advisor is consulted only when `roles.advisor.enabled` is `true`: once per ticket, after more than `trigger_after_failures` failures (default 3). The worker then gets `max_post_advisor_retries` more attempts (default 2). Two unanswered consultations escalate to a human, and with the Advisor off, so does every failure past `trigger_after_failures`.
+Each failure is recorded with `bong_herdr.py record-failure`. The Advisor is consulted only when `roles.advisor.enabled` is `true`: once per ticket, after more than `trigger_after_failures` failures (default 3). The worker then gets `max_post_advisor_retries` more attempts (default 2). In `herdr` mode, two unanswered consultations escalate to a human, and with the Advisor off, so does every failure past `trigger_after_failures`.
 
 At the cap the ticket is released to `blocked`. It keeps its worktree and Touches lock, so overlapping tickets wait for the user to choose Retry, Release or Abandon.
 
 Without Herdr (`HERDR_ENV` not `1`), the pack runs with host subagents (`runtime.mode` `subagents`) or one agent (`single`).
 
 Skills ask through the host's question tool and mirror their steps in its task list when it has one (names in `.bong/refs/host-tools.md`). Otherwise they ask in chat and keep `.bong/handoffs/tasks.md`. Only the Orchestrator asks.
-
-## Prerequisites
-
-- Python 3.10 or later, standard library only.
-- An authenticated tracker CLI: `gh`, `gt` version 2 or later, or `glab`.
-- Optional: Node.js for Context7, and Herdr for `herdr` mode.
 
 ## Development & Tests
 
