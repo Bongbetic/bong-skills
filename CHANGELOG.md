@@ -79,6 +79,7 @@ All notable changes to bong-skills are listed here. The format follows [Keep a C
 - A rerun of `finish-spec` posts no second comment.
 - `ask` reports `blocked` when the agent stops at a dialog after the prompt.
 - A failed start or prompt of the Advisor during `bong_herdr.py escalate` returns status `error` (exit 1) and counts as an unanswered consultation; a setup error, such as Herdr not running or a pane name in use, counts nothing.
+- `ticket-view` and every command that reads one issue no longer pass `--comments` together with `--json` on GitHub and Gitea; `gh` 2.106 and `gt` 2.0 refuse that pair, so `start-ticket` failed on a real tracker. Found by the end-to-end run (T23).
 
 ### Upgrade notes
 

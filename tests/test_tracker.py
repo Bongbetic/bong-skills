@@ -2104,8 +2104,8 @@ LIST_ALL = {
     "gitlab": ["glab", "issue", "list", "--output", "json", "--per-page", "100", "--page", "1", "--all", "-R", "Bongbetic/demo"],
 }
 VIEW_COMMAND = {
-    "github": ["gh", "issue", "view", "5", "--comments", "--json", "number,title,body,state,labels,blockedBy,parent,comments,url", "-R", "Bongbetic/demo"],
-    "gitea": ["gt", "issue", "view", "5", "--no-input", "--comments", "--json", "number,title,body,state,labels,blocked_by,comments,url", "-R", "Bongbetic/demo"],
+    "github": ["gh", "issue", "view", "5", "--json", "number,title,body,state,labels,blockedBy,parent,comments,url", "-R", "Bongbetic/demo"],
+    "gitea": ["gt", "issue", "view", "5", "--no-input", "--json", "number,title,body,state,labels,blocked_by,comments,url", "-R", "Bongbetic/demo"],
     "gitlab": ["glab", "issue", "view", "5", "--comments", "--output", "json", "-R", "Bongbetic/demo"],
 }
 LABEL_COMMAND = {
@@ -2337,6 +2337,18 @@ class TestTrackerCliPerPlatform(CliTestCase):
                     {"number": 5, "title": "Auth", "labels": ["ticket"], "touches": ["src/a/**"], "blockers": [3], "state": "OPEN"},
                 )
                 self.assertEqual(_tracker_calls(fake, ["issue", "view"]), [VIEW_COMMAND[platform]])
+
+    def test_ticket_view_never_combines_comments_flag_with_json(self) -> None:
+        for platform in ("github", "gitea"):
+            with self.subTest(platform=platform):
+                fake = CliFake(views=VIEW_5)
+                result = self.cli(self.repo_for(platform), fake, ["ticket-view", "5"])
+                self.assertEqual(result.exit_code, 0, result.stderr)
+                calls = _tracker_calls(fake, ["issue", "view"])
+                self.assertEqual(len(calls), 1)
+                self.assertNotIn("--comments", calls[0])
+                self.assertIn("--json", calls[0])
+                self.assertIn("comments", _flag(calls[0], "--json").split(","))
 
     def test_ticket_label_edit_command_per_platform(self) -> None:
         for platform in PLATFORMS:

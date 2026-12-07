@@ -1149,9 +1149,9 @@ def ticket_view(config: dict[str, Any], repo_root: Path, ticket_id: str) -> dict
     platform, cli, repo, _ = get_remote_spec(config)
     tid = ticket_id.lstrip("#")
     if platform == "github":
-        cmd = [cli, "issue", "view", tid, "--comments", "--json", "number,title,body,state,labels,blockedBy,parent,comments,url"]
+        cmd = [cli, "issue", "view", tid, "--json", "number,title,body,state,labels,blockedBy,parent,comments,url"]
     elif platform == "gitea":
-        cmd = [cli, "issue", "view", tid, "--no-input", "--comments", "--json", "number,title,body,state,labels,blocked_by,comments,url"]
+        cmd = [cli, "issue", "view", tid, "--no-input", "--json", "number,title,body,state,labels,blocked_by,comments,url"]
     else:
         cmd = [cli, "issue", "view", tid, "--comments", "--output", "json"]
     if repo:
