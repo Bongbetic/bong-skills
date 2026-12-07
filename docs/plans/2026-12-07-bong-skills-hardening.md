@@ -103,8 +103,8 @@ These cover the six approval gates of `README.md:97-104`.
 
 ### Host tools
 
-- **Question tool.** Only the Orchestrator asks. Limits taken from Claude Code's `AskUserQuestion`: 1 to 4 questions per call, 2 to 4 options per question, header of 12 characters or less. Put the detected or recommended value first. Free text arrives through the tool's own "Other" choice. Open-ended items (product journeys, domain invariants) stay as plain chat questions. No question tool, or a non-interactive run: ask a numbered question in chat, or take the stated default and record it in `docs/context.md`.
-- **Task list.** Skill text stays host-neutral: "use the host task-list tool if it has one". No tool: keep a checklist in `.bong/handoffs/tasks.md`. Tool names per host are confirmed in T3, not written from memory.
+- **Question tool.** Only the Orchestrator asks. Limits that fit every host confirmed in T3 (Claude Code allows 4 questions and 4 options, Codex 3 and 3): at most 3 questions per call, 2 or 3 options per question, header of 12 characters or less. Put the detected or recommended value first. Free text arrives through the tool's own "Other" choice. Open-ended items (product journeys, domain invariants) stay as plain chat questions. No question tool, or a non-interactive run: ask a numbered question in chat, or take the stated default and record it in `docs/context.md`.
+- **Task list.** Skill text stays host-neutral: "use the host task-list tool if it has one". No tool: keep a checklist in `.bong/handoffs/tasks.md`. Tool names per host are in `references/host-tools.md` (T3, checked against each host's documentation). T3 found that Claude Code's task tools are off by default on models newer than Opus 4.7, Sonnet 4.6 and Haiku 4.5 (`CLAUDE_CODE_ENABLE_TODO_TOOLS=1` turns them on), that OpenCode's is off by default, and that Amp and Cursor name none. So the checklist fallback is the common case, not the exception.
 - Workers never ask the user and never own the task list.
 
 ### Token budget (baseline measured 2026-12-07, tokens estimated as bytes / 4)
@@ -195,7 +195,7 @@ Then T23: one real run of setup, plan and orchestrate on a throwaway repository.
 
 - [x] T1 Split tests, add CLI test helper
 - [ ] T2 Common: state lock, config validation, id validation, compact output
-- [ ] T3 Confirm host tool names, write host-tools reference
+- [x] T3 Confirm host tool names, write host-tools reference
 - [ ] T4 Tracker: ticket states, `blocked`, paging, brief output
 - [ ] T5 Tracker: `lint-plan`, marker anchors
 - [ ] T6 Tracker: evidence gate on `ticket-close`
@@ -583,7 +583,7 @@ Rules for every task: Python 3 standard library only; no Claude or Anthropic cre
 
 **Scope**
 - Description of 200 characters or less that starts with "Use when".
-- Interview through the question tool: ask only what detection did not settle, 4 questions or fewer per call, detected value first. Open-ended domains stay as chat questions.
+- Interview through the question tool: ask only what detection did not settle, 3 questions or fewer per call, detected value first. Open-ended domains stay as chat questions.
 - Task list with one task per step: detect, interview, scaffold, verify, hand off.
 - Scaffold `.bong/refs/` (the three reference files) and `bong_flow.py`. Write the `.gitignore` lines.
 - Herdr check fails: offer `subagents` mode as a question option. Replace "hands off automatically" with "asks, then starts `bong-plan`".
