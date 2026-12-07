@@ -629,9 +629,12 @@ def _context7_warnings(config: dict[str, Any]) -> list[str]:
         return []
     cmd = str(context7.get("cmd") or "").strip() or CONTEXT7_DEFAULT_CMD
     try:
-        tool = shlex.split(cmd)[0]
+        words = shlex.split(cmd)
     except ValueError as exc:
         return [f"context7.cmd is not a valid command line: {exc}"]
+    tool = words[0] if words else ""
+    if not tool:
+        return ["context7.cmd names no command"]
     if _on_path(tool):
         return []
     info = _tool_info(tool)

@@ -488,6 +488,23 @@ class TestPreflightTools(FlowRepoTestCase):
         out = self._json(self._cli(["preflight", "--need", "2"]))
         self.assertFalse(any(w.startswith("Context7") for w in out["warnings"]), out["warnings"])
 
+    def test_context7_cmd_of_two_quotes_names_no_command(self) -> None:
+        self._set_config("context7", "cmd", '""')
+        _put_on_path(self, "gh")
+        result = self._cli(["preflight", "--need", "2"])
+        out = self._json(result)
+        self.assertEqual(result.exit_code, 0)
+        self.assertEqual(out["status"], "ok")
+        self.assertIn("context7.cmd names no command", out["warnings"])
+        self.assertFalse(any(w.startswith("Context7 is on but") for w in out["warnings"]), out["warnings"])
+
+    def test_context7_cmd_that_splits_to_no_words_names_no_command(self) -> None:
+        _put_on_path(self, "gh")
+        with mock.patch.object(bong_flow.shlex, "split", return_value=[]):
+            out = self._json(self._cli(["preflight", "--need", "2"]))
+        self.assertEqual(out["status"], "ok")
+        self.assertIn("context7.cmd names no command", out["warnings"])
+
     def test_unreadable_config_still_checks_python_and_git(self) -> None:
         os.remove(self.repo / ".bong" / "config.json")
         rows = self._rows(self._cli(["preflight", "--need", "2"]))

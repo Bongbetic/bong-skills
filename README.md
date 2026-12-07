@@ -17,7 +17,7 @@ The scripts use only the Python standard library, so there is nothing to `pip in
   - Context7 (on by default in the config template): Node.js 22.13 or newer (https://nodejs.org, or `brew install node`), because `context7.cmd` defaults to `npx ctx7@latest`. Check: `npx --version`. Without Node.js, answer no to Context7 at setup; if it stays on, `preflight` warns and agents read the installed sources instead.
   - Herdr, only for `runtime.mode` `herdr` (https://herdr.dev). Install: `curl -fsSL https://herdr.dev/install.sh | sh` (Linux, macOS), or `brew install herdr`, or on Windows `powershell -ExecutionPolicy Bypass -c "irm https://herdr.dev/install.ps1 | iex"`. Start it with `herdr` and run your agent inside a pane; panes have `HERDR_ENV=1`. Without Herdr the pack runs in `subagents` or `single` mode.
 
-In a project that is set up, `python3 .bong/scripts/bong_flow.py preflight --need 2` checks all of this: its `tools` row names each missing tool with its home page, and the `auth` row checks the sign-in.
+In a project that is set up, `python3 .bong/scripts/bong_flow.py preflight --need 2` checks the tools: its `tools` row names a missing Python 3.10 or later, git, tracker CLI or (in `herdr` mode) Herdr, with its home page; the `auth` row checks the sign-in; a missing Context7 command is a warning. It does not check tool versions other than Python's.
 
 ## Install (`skills.sh`)
 
@@ -164,7 +164,7 @@ The pack stops for the user at setup (before anything is written; the git remote
 
 ## Failures, the Advisor and blocked tickets
 
-Each failure is recorded with `bong_herdr.py record-failure`. The Advisor is consulted only when `roles.advisor.enabled` is `true`: once per ticket, after more than `trigger_after_failures` failures (default 3). The worker then gets `max_post_advisor_retries` more attempts (default 2). In `herdr` mode, two unanswered consultations escalate to a human, and with the Advisor off, so does every failure past `trigger_after_failures`.
+Each failure is recorded with `bong_herdr.py record-failure`. The Advisor is consulted only when `roles.advisor.enabled` is `true`: once per ticket, after more than `trigger_after_failures` failures (default 3). The worker then gets `max_post_advisor_retries` more attempts (default 2). In `herdr` mode, two unanswered consultations escalate to a human. With the Advisor off, every failure past `trigger_after_failures` escalates to a human in every runtime mode.
 
 At the cap the ticket is released to `blocked`. It keeps its worktree and Touches lock, so overlapping tickets wait for the user to choose Retry, Release or Abandon.
 
