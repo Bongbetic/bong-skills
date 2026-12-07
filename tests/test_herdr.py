@@ -68,6 +68,12 @@ def _herdr_fake(calls: list[list[str]], options: dict) -> Callable[..., subproce
             code, stderr = 1, "close boom"
         elif cmd[:3] == ["herdr", "agent", "read"]:
             stdout = "advisor reply"
+            if options.get("read_fails"):
+                code, stderr = 1, "read boom"
+        elif cmd[:3] == ["herdr", "pane", "split"] and options.get("split_fails"):
+            code, stderr = 1, "split boom"
+        elif cmd[:3] == ["herdr", "agent", "get"] and options.get("get_fails"):
+            code, stderr = 1, "get boom"
         if cmd[:3] == ["herdr", "agent", "prompt"] and code == 0 and options.get("state_after_prompt"):
             options["agent_state"] = options["state_after_prompt"]
         if check and code != 0:
@@ -1214,6 +1220,108 @@ class TestEscalateErrorCountsAsUnanswered(_HerdrCliRepo):
         out = json.loads(result.stdout)
         self.assertTrue(out["human_escalation_required"])
         self.assertFalse(out["advisor_required"])
+
+
+class TestSetupErrorsAreNotAttempts(_HerdrCliRepo):
+    """Errors that mean the consultation could not be requested raise as before and do not count as unanswered."""
+
+    def prompts_sent(self) -> int:
+        return len([cmd for cmd in self.calls if cmd[:3] == ["herdr", "agent", "prompt"]])
+
+    def test_missing_herdr_env_twice_is_not_an_unanswered_attempt(self) -> None:
+        cfg = self.config()
+        self.record_failures(cfg, 4)
+        self.without_herdr_env()
+        for _ in range(2):
+            with self.assertRaisesRegex(RuntimeError, "HERDR_ENV"):
+                bong_herdr.escalate_to_advisor(cfg, "21", self.log_file, repo_root=self.root)
+        self.assertEqual(self.state()["tickets"]["21"]["advisor_attempts_unanswered"], 0)
+        self.assertEqual(self.calls, [])
+        record = bong_herdr.record_failure(cfg, "21", "fail 5", repo_root=self.root)
+        self.assertFalse(record["human_escalation_required"])
+        self.assertTrue(record["advisor_required"])
+
+    def test_pane_reuse_refusal_twice_is_not_an_unanswered_attempt(self) -> None:
+        cfg = self.config()
+        self.record_failures(cfg, 4)
+        state = self.state()
+        state["panes"] = {
+            "advisor": {"pane_id": "w1:p9", "role": "advisor", "kind": "claude", "model": "", "effort": "", "cwd": "/elsewhere"}
+        }
+        self.write_state(state)
+        for _ in range(2):
+            with self.assertRaisesRegex(RuntimeError, "stop --name advisor"):
+                bong_herdr.escalate_to_advisor(cfg, "21", self.log_file, repo_root=self.root)
+        self.assertEqual(self.state()["tickets"]["21"]["advisor_attempts_unanswered"], 0)
+        self.assertFalse(any(cmd[:3] == ["herdr", "pane", "split"] for cmd in self.calls))
+        self.assertEqual(self.prompts_sent(), 0)
+
+    def test_missing_advisor_agent_kind_twice_is_not_an_unanswered_attempt(self) -> None:
+        cfg = self.config()
+        del cfg["roles"]["advisor"]["agent"]
+        self.record_failures(cfg, 4)
+        for _ in range(2):
+            with self.assertRaisesRegex(ValueError, "missing 'agent' kind"):
+                bong_herdr.escalate_to_advisor(cfg, "21", self.log_file, repo_root=self.root)
+        self.assertEqual(self.state()["tickets"]["21"]["advisor_attempts_unanswered"], 0)
+        self.assertFalse(any(cmd[:3] == ["herdr", "pane", "split"] for cmd in self.calls))
+
+    def test_agent_read_failure_before_the_prompt_is_not_an_unanswered_attempt(self) -> None:
+        cfg = self.config()
+        self.record_failures(cfg, 4)
+        self.herdr["get_fails"] = True
+        for _ in range(2):
+            with self.assertRaisesRegex(RuntimeError, "get boom"):
+                bong_herdr.escalate_to_advisor(cfg, "21", self.log_file, repo_root=self.root)
+        self.assertEqual(self.state()["tickets"]["21"]["advisor_attempts_unanswered"], 0)
+        self.assertEqual(self.prompts_sent(), 0)
+
+    def test_pane_split_failure_is_not_an_unanswered_attempt(self) -> None:
+        cfg = self.config()
+        self.record_failures(cfg, 4)
+        self.herdr["split_fails"] = True
+        with self.assertRaisesRegex(RuntimeError, "split boom"):
+            bong_herdr.escalate_to_advisor(cfg, "21", self.log_file, repo_root=self.root)
+        self.assertEqual(self.state()["tickets"]["21"]["advisor_attempts_unanswered"], 0)
+        self.assertEqual(self.prompts_sent(), 0)
+
+
+class TestReadFailureAfterPrompt(_HerdrCliRepo):
+    """The prompt was accepted and reading the Advisor's output then failed: the handoff file decides."""
+
+    def handoff_path(self) -> Path:
+        return self.root / ".bong" / "handoffs" / "ticket-21-advisor.md"
+
+    def test_read_failure_with_handoff_file_present_is_escalated(self) -> None:
+        cfg = self.config()
+        self.record_failures(cfg, 4)
+        self.herdr["read_fails"] = True
+        self.handoff_path().parent.mkdir(parents=True, exist_ok=True)
+        self.handoff_path().write_text("1. Fix the fixture.\n", encoding="utf-8")
+        result = bong_herdr.escalate_to_advisor(cfg, "21", self.log_file, repo_root=self.root)
+        self.assertEqual(result["status"], "escalated")
+        self.assertEqual(result["response"]["handoff_content"], "1. Fix the fixture.\n")
+        self.assertIn("read boom", result["response"]["read_error"])
+        ticket = self.state()["tickets"]["21"]
+        self.assertEqual(ticket["advisor_consultations"], 1)
+        self.assertEqual(ticket["post_advisor_failures"], 0)
+        self.assertEqual(ticket["advisor_attempts_unanswered"], 0)
+        self.assertFalse(result["advisor_required"])
+
+    def test_read_failure_without_handoff_file_is_an_error_and_counts(self) -> None:
+        cfg = self.config()
+        self.record_failures(cfg, 4)
+        self.herdr["read_fails"] = True
+        result = self.run_main(cfg, "escalate", "21", "--log-file", str(self.log_file))
+        self.assertEqual(result.exit_code, 1, result.stdout)
+        out = json.loads(result.stdout)
+        self.assertEqual(out["status"], "error")
+        self.assertIn("read boom", out["error"])
+        self.assertEqual(out["advisor_attempts_unanswered"], 1)
+        self.assertFalse(out["human_escalation_required"])
+        ticket = self.state()["tickets"]["21"]
+        self.assertEqual(ticket["advisor_consultations"], 0)
+        self.assertEqual(ticket["advisor_attempts_unanswered"], 1)
 
 
 if __name__ == "__main__":

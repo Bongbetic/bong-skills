@@ -41,6 +41,18 @@ MAX_UNANSWERED_ADVISOR_ATTEMPTS = 2
 _TIMEOUT_WORD = re.compile(r"\btimeout\b|timed out", re.IGNORECASE)
 
 
+class HerdrStartError(RuntimeError):
+    """herdr agent start failed after the pane was split. The message says whether the pane was closed."""
+
+
+class HerdrPromptError(RuntimeError):
+    """herdr agent prompt failed, or stalled: a failure other than a timeout."""
+
+
+class HerdrReadError(RuntimeError):
+    """The prompt was accepted; reading the agent state or pane output afterwards failed."""
+
+
 def build_agent_args(
     kind: str,
     model: str | None = None,
@@ -334,7 +346,7 @@ def spawn_agent_pane(
     except (OSError, RuntimeError) as exc:
         close_error = _close_pane(pane_id, root)
         closed = "closed: yes" if not close_error else f"closed: no, {close_error}"
-        raise RuntimeError(f"herdr agent start failed for {agent_name!r} (pane {pane_id} {closed}): {exc}") from exc
+        raise HerdrStartError(f"herdr agent start failed for {agent_name!r} (pane {pane_id} {closed}): {exc}") from exc
 
     record = {
         "pane_id": pane_id,
@@ -419,7 +431,7 @@ def ask_agent_pane(
     prompt_proc = run_cmd(prompt_cmd, cwd=root, check=False)
     if prompt_proc.returncode != 0:
         if not _names_timeout(prompt_proc):
-            raise _command_failed(prompt_cmd, prompt_proc)
+            raise HerdrPromptError(str(_command_failed(prompt_cmd, prompt_proc)))
         tail_proc = run_cmd(
             ["herdr", "agent", "read", agent_name, "--source", "recent-unwrapped", "--lines", str(TAIL_LINES)],
             cwd=root,
@@ -434,13 +446,15 @@ def ask_agent_pane(
         }
 
     # --wait also returns on blocked, so a dialog reached after the prompt is not an answer.
-    if _agent_lifecycle(agent_name, root) == "blocked":
-        return _blocked_result(agent_name, mode, root)
-
-    read_proc = run_cmd(
-        ["herdr", "agent", "read", agent_name, "--source", "recent-unwrapped", "--lines", "160"],
-        cwd=root,
-    )
+    try:
+        if _agent_lifecycle(agent_name, root) == "blocked":
+            return _blocked_result(agent_name, mode, root)
+        read_proc = run_cmd(
+            ["herdr", "agent", "read", agent_name, "--source", "recent-unwrapped", "--lines", "160"],
+            cwd=root,
+        )
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise HerdrReadError(str(exc)) from exc
 
     handoff_content = ""
     if handoff_path is not None and handoff_path.exists():
@@ -570,6 +584,76 @@ def _already_consulted_result(key: str, entry: dict[str, Any], max_post_retries:
     }
 
 
+def _one_line(exc: Exception) -> str:
+    return " ".join(str(exc).split())
+
+
+def _handoff_text(path: Path) -> str:
+    """The Advisor's handoff text, or "" when the file is missing or cannot be read."""
+    try:
+        return path.read_text(encoding="utf-8")
+    except OSError:
+        return ""
+
+
+def _error_result(key: str, mode: str, exc: Exception, paths: dict[str, str]) -> dict[str, Any]:
+    return {"status": "error", "mode": mode, "ticket_id": key, "error": _one_line(exc), **paths}
+
+
+def _consult_herdr_advisor(
+    config: dict[str, Any],
+    key: str,
+    entry: dict[str, Any],
+    brief_path: Path,
+    out_handoff: Path,
+    wait_ms: int,
+    state_path: str,
+    root: Path,
+    mode: str,
+) -> tuple[dict[str, Any], bool]:
+    """Start the Advisor pane, send it the brief prompt and return (result, answered).
+
+    Counted as unanswered: a failed agent start (HerdrStartError), a failed or stalled prompt
+    (HerdrPromptError), and a read failure after an accepted prompt when no handoff text exists
+    (HerdrReadError). A read failure with handoff text is answered. Setup errors (Herdr environment,
+    pane reuse, role, config, pane split) are not caught here: they raise as before.
+    """
+    paths = {"brief_path": str(brief_path), "handoff_path": str(out_handoff)}
+    try:
+        spawn_info = spawn_agent_pane(config, "advisor", name="advisor", cwd=root, state_path=state_path, repo_root=root)
+    except HerdrStartError as exc:
+        return _error_result(key, mode, exc, paths), False
+    prompt = _herdr_consult_prompt(key, entry, brief_path, out_handoff)
+    try:
+        ask_res = ask_agent_pane("advisor", prompt, handoff_path=out_handoff, timeout_ms=wait_ms, repo_root=root)
+    except HerdrPromptError as exc:
+        return _error_result(key, mode, exc, paths), False
+    except HerdrReadError as exc:
+        handoff = _handoff_text(out_handoff)
+        if not handoff.strip():
+            return _error_result(key, mode, exc, paths), False
+        response = {
+            "status": "ok",
+            "mode": mode,
+            "agent": "advisor",
+            "terminal_output": "",
+            "handoff_path": str(out_handoff),
+            "handoff_content": handoff,
+            "read_error": _one_line(exc),
+        }
+        return {"status": "escalated", "mode": mode, "ticket_id": key, "spawn": spawn_info, "response": response, **paths}, True
+    answered = ask_res["status"] == "ok"
+    result = {
+        "status": "escalated" if answered else ask_res["status"],
+        "mode": mode,
+        "ticket_id": key,
+        "spawn": spawn_info,
+        "response": ask_res,
+        **paths,
+    }
+    return result, answered
+
+
 def escalate_to_advisor(
     config: dict[str, Any],
     ticket_id: str | int,
@@ -582,7 +666,8 @@ def escalate_to_advisor(
 ) -> dict[str, Any]:
     """Consult Advisor role after >3 failures (lazy Herdr spawn or handoff brief).
 
-    In herdr mode a failed spawn or prompt returns status "error" (exit 1) and counts as an unanswered attempt.
+    In herdr mode a failed agent start, a failed or stalled prompt, or a read failure with no handoff text
+    returns status "error" (exit 1) and counts as an unanswered attempt. Setup errors raise as before.
     """
     root = repo_root or find_repo_root()
     key = validate_id(ticket_id)
@@ -627,32 +712,9 @@ def escalate_to_advisor(
             "handoff_path": str(out_handoff),
         }
     else:
-        try:
-            spawn_info = spawn_agent_pane(config, "advisor", name="advisor", cwd=root, state_path=state_path, repo_root=root)
-            prompt = _herdr_consult_prompt(key, entry, brief_path, out_handoff)
-            ask_res = ask_agent_pane("advisor", prompt, handoff_path=out_handoff, timeout_ms=wait_ms, repo_root=root)
-        except (OSError, RuntimeError, ValueError) as exc:
-            # A failed spawn or prompt gave the Advisor no chance to answer: one unanswered attempt, reported as a result.
-            answered = False
-            result = {
-                "status": "error",
-                "mode": mode,
-                "ticket_id": key,
-                "error": " ".join(str(exc).split()),
-                "brief_path": str(brief_path),
-                "handoff_path": str(out_handoff),
-            }
-        else:
-            answered = ask_res["status"] == "ok"
-            result = {
-                "status": "escalated" if answered else ask_res["status"],
-                "mode": mode,
-                "ticket_id": key,
-                "spawn": spawn_info,
-                "response": ask_res,
-                "brief_path": str(brief_path),
-                "handoff_path": str(out_handoff),
-            }
+        result, answered = _consult_herdr_advisor(
+            config, key, entry, brief_path, out_handoff, wait_ms, state_path, root, mode
+        )
 
     def record_outcome(locked: dict[str, Any]) -> None:
         recorded = _ticket_entry(locked, key)
