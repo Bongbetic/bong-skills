@@ -1,78 +1,59 @@
 ---
 name: setup-bong-skills
-description: >-
-  Initialize a repository for bong-skills orchestrated engineering. Locks the git
-  remote and issue tracker (GitHub gh, Gitea gt, GitLab glab), configures Context7,
-  Orchestrator/Worker/Researcher/Advisor models and effort levels, Herdr TUI multi-pane
-  or subagent runtime, conducts the 7-domain context interview, scaffolds .bong/ and
-  docs/, and hands off automatically into bong-plan.
+description: Use when a repository has no .bong/config.json, preflight reports missing or old scripts, or the user wants to start using or upgrade bong-skills in a project.
 ---
 
-# Setup `bong-skills`
+# Set up bong-skills
 
-Run once per repository (or when `.bong/config.json` or `docs/rules.md` is missing) before planning or coding.
+## 1. Pick the path
 
-## Step 1: Inspect the Environment First
+```bash
+python3 .bong/scripts/bong_flow.py preflight --need 2
+```
 
-Before asking the user anything, inspect the workspace so you never ask questions the repository already answers:
-- Check git remote and current branch (`git remote -v`, `git branch --show-current`).
-- Check existing manifests (`package.json`, `pyproject.toml`, `Cargo.toml`, `go.mod`, `.env.example`, CI files, existing `docs/`).
-- Check installed tools: `gh`, `gt` (`gitea-cli`, not `tea`), `glab`, `herdr` (`echo "$HERDR_ENV"`), `npx ctx7@latest --version`.
-- Locate this skill's own directory (`<skill_dir>`, containing `scripts/` and `templates/`).
+- No `.bong/config.json` (a missing script is expected then): first run. Do steps 2 to 8.
+- `.bong/config.json` exists, and the script is missing or `version` fails: upgrade (last section). No interview.
+- `status` is `ok`: report checks and warnings, ask what to change, and change only that.
+- Another check fails (`remote`, `auth`, `herdr`, `config`, `rules`): give the exact fix and rerun; for `herdr`, also offer `subagents`. E.g. `gh`, `gt`, `glab` `auth login`; start inside Herdr. For `remote`, ask before any `git remote` change.
 
-## Step 2: Gather Setup & 7-Domain Context
+## 2. Detect before asking
 
-Ask concise, focused batches of questions (stop once every domain is resolved or marked `none`):
+Mirror one task per step (detect, interview, scaffold, verify, hand off) in the host task-list tool; without one, keep it in chat until scaffolding, then in `.bong/handoffs/tasks.md`.
 
-1. **Remote & Issue Tracker Lock (Required)**
-   - Target platform: `github` (`gh`), `gitea` (`gt` v2+), or `gitlab` (`glab`).
-   - Exact remote URL and `owner/repo` to lock (confirm whether current `origin` is right; refuse to lock to `Bongbetic/bong-skills` or `Bongbetic/bong-temp` unless working on `bong-skills` itself).
-   - Default target branch (e.g., `main`).
-   - Enable Context7 (`npx ctx7@latest`) for live library doc lookups? (Default: `true`).
+Inspect `git remote -v` and the branch; manifests and CI (`package.json`, `pyproject.toml`, `Cargo.toml`, `go.mod`, `.env.example`, `docs/`); tools (`gh`, `gt` (`gitea-cli`, not `tea`), `glab`, `herdr` and `$HERDR_ENV`, `npx ctx7@latest --version`); instruction files (`AGENTS.md`, `CLAUDE.md`, `CONTRIBUTING.md`, editor rules); and `<skill_dir>`, this skill's directory.
 
-2. **Orchestration Runtime & Role / Model / Effort Matrix**
-   - **Runtime mode:**
-     - `herdr`: multi-pane Herdr TUI orchestration (requires `HERDR_ENV=1`).
-     - `subagents`: host CLI native subagents.
-     - `single`: single-agent sequential execution fallback.
-   - **Max parallel workers** per conflict-free wave (default: `3`).
-   - **Orchestrator role** (higher-end model + effort level, e.g., `claude` + `claude-opus-4-6` + `high`): owns context, planning, wave scheduling, verification, review coordination, and ticket closing.
-   - **Worker role** (agent kind + model + effort level, e.g., `codex` + `gpt-5.4` + `medium`): implements one isolated ticket at a time in its worktree.
-   - **Researcher role** (read-only agent kind + model + effort level, lazy spawn): gathers codebase paths and Context7 docs before specs, triage, or unfamiliar tickets.
-   - **Advisor role** (enable `true`/`false`): if enabled, ask agent kind + higher-end model + effort level (e.g., `claude` + `claude-opus-4-6` + `max`), failure threshold (default `3`, triggers on failure #4), post-Advisor retry cap (default `2`), and spawn mode (`lazy` default — opens only on failure #4 — or `eager`).
+## 3. Interview
 
-3. **Exhaustive 7-Domain Project Context**
-   - **Product & E2E Journeys:** Problem statement, target users, end-to-end acceptance scenarios, explicit non-goals.
-   - **Tech Stack & Versions:** Languages, runtimes, frameworks, database, package manager (verify pinned library details with `npx ctx7@latest` where relevant).
-   - **Architecture & Boundaries:** Module boundaries, dependency direction, external service adapters.
-   - **Data & Domain Invariants:** Schemas, persistence, migrations, units, rounding, timezones, idempotency, critical edge cases.
-   - **Toolchain & Env Contract:** Dev start command, seed command, required env var names (never secrets), exact check commands (`format`, `lint`, `typecheck`, `test`, `build`, `e2e` — write `none` where absent).
-   - **GUI / Prototype Gate:** Does this project include GUI/UI work? If yes, record target breakpoints, accessibility standard (default `WCAG 2.2 AA`), and note that `bong-prototype` must lock `docs/design.md` before production UI tickets run. If no UI, set `docs/design.md` Status to `none`.
-   - **Human-in-the-Loop (`needs-human`) Boundaries:** Operations agents must hand to the user (cloud secrets, API keys, DNS, OAuth apps, billing, production deploys).
+Read `references/interview.md` and follow it. Ask only what detection did not settle, through the host question tool (`references/protocol.md`): at most 3 questions per call, 2 or 3 options, detected value first. Open-ended topics go in chat. No question tool: numbered question in chat.
+- Herdr not running (`HERDR_ENV` not `1`): offer `subagents`.
+- All check commands `none`: ask for one, or record the user's choice in `docs/context.md`.
 
-## Step 3: Propose, Approve, and Scaffold
+## 4. Rules
 
-Present the proposed configuration and summary of `docs/rules.md`, `docs/design.md`, and initial `docs/context.md`. On explicit user approval:
+Show candidate rules from the repository's instruction files through the question tool; ask which become rules, `must` or `should`, and ask for more. Ask before using the user's private global instructions. Format: `references/protocol.md`, "Project rules".
 
-1. Create directories `.bong/scripts/`, `docs/plans/`, `.claude/`.
-2. Copy all `*.py` files from `<skill_dir>/scripts/` into `.bong/scripts/` (`chmod +x .bong/scripts/*.py`).
-3. Write `.bong/config.json` from `<skill_dir>/templates/config.example.json` populated with the user's locked values.
-4. Write `AGENTS.md`, `docs/principles.md`, `docs/rules.md`, `docs/design.md`, and `docs/context.md` from `<skill_dir>/templates/` (if project is `bong-skills` itself, adapt rather than overwriting repo docs).
-5. Ensure `CLAUDE.md` is a symlink to `AGENTS.md` (`ln -sfn AGENTS.md CLAUDE.md`), `.claude/settings.json` sets `"plansDirectory": "docs/plans"`, and `.gitignore` ignores `.bong/state.json`, `.bong/handoffs/`, `.bong/worktrees/`, `.bong/prototypes/`, `__pycache__/`, `*.pyc`.
-6. If `origin` remote is unset or needs updating to the approved remote, confirm before running `git remote`.
+## 5. Approval
 
-## Step 4: Verify Setup & Hand Off to Planning
+Show the proposed config, the rules, and every file to create or change. Get the user's explicit approval before scaffolding. Never change the git remote without the user's confirmation; ask first when `origin` is unset or differs. Record environment variable names only, never values.
 
-1. Run pre-flight checks:
-   ```bash
-   python3 .bong/scripts/bong_tracker.py verify
-   python3 .bong/scripts/bong_tracker.py ensure-labels
-   ```
-   If `runtime.mode == "herdr"`, also run:
-   ```bash
-   python3 .bong/scripts/bong_herdr.py check
-   ```
-   If any auth or Herdr check fails, give the exact fix command (e.g., `gh auth login`, `gt auth login`, `glab auth login`, or launch inside Herdr) and pause until verified.
-2. Once verified, automatically ask the user:
-   > "Setup and project context are locked and verified. Would you like me to create the project plan and spec now (`bong-plan`)?"
-3. On approval, immediately execute `bong-plan` using the newly gathered context.
+## 6. Scaffold
+
+After approval:
+1. Create `.bong/scripts/`, `.bong/refs/`, `docs/plans/` and `.claude/`.
+2. Copy `<skill_dir>/scripts/*.py` to `.bong/scripts/` (`chmod +x`). Copy `protocol.md`, `host-tools.md`, `context7.md` from `<skill_dir>/references/` to `.bong/refs/` (not `interview.md`).
+3. Write `.bong/config.json` from `<skill_dir>/templates/config.example.json` with the approved values.
+4. Write `AGENTS.md`, `docs/principles.md`, `docs/rules.md`, `docs/design.md` and `docs/context.md` from `<skill_dir>/templates/`, merging into existing files. Approved rules go in the `Rules` section of `docs/rules.md`. No GUI: `Status: none` in `docs/design.md`.
+5. `ln -sfn AGENTS.md CLAUDE.md`, unless `CLAUDE.md` is a real file with its own content (then tell the user). Merge `"plansDirectory": "docs/plans"` into `.claude/settings.json`.
+6. Add to `.gitignore`: `.bong/state.json`, `.bong/state.lock`, `.bong/handoffs/`, `.bong/worktrees/`, `.bong/prototypes/`, `__pycache__/`, `*.pyc`.
+
+## 7. Verify
+
+Rerun step 1's preflight until `status` is `ok`. Then run `python3 .bong/scripts/bong_tracker.py ensure-labels`. For rule errors with line numbers: `python3 .bong/scripts/bong_flow.py rules --lint`.
+
+## 8. Commit and hand off
+
+Ask whether to commit the scaffolded files, saying why: ticket worktrees are cut from committed history, so workers would miss uncommitted files. Commit only on a yes. Then ask whether to start `bong-plan`; start it only on a yes.
+
+## Upgrade
+
+Repeat step 6, items 1 and 2, then run `python3 .bong/scripts/bong_tracker.py ensure-labels`. Add keys that `config.example.json` has and `.bong/config.json` lacks, keeping existing values. Add `.bong/state.lock` to `.gitignore`. Never overwrite `docs/rules.md` or `docs/principles.md`; if `docs/rules.md` has no `Rules` section, offer the template's `Rules` section. Run step 7's preflight until `ok`, then ask whether to commit (step 8).
