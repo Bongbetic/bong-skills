@@ -23,11 +23,13 @@ from bong_common import (
     DEFAULT_CONFIG_PATH,
     add_common_args,
     emit,
+    evidence_problems,
     find_repo_root,
     load_config,
     normalize_remote_url,
     paths_conflict,
     run_cmd,
+    ticket_head_sha,
     validate_config,
     validate_id,
 )
@@ -1154,22 +1156,59 @@ def ticket_comment(config: dict[str, Any], repo_root: Path, ticket_id: str, body
     return {"ticket": int(tid), "commented": True}
 
 
+class EvidenceError(ValueError):
+    """ticket_close refused: the ticket's evidence files do not show a passing check and review at its head."""
+
+    def __init__(self, ticket: str, problems: list[str]) -> None:
+        super().__init__(f"Refusing to close ticket #{ticket}: " + "; ".join(problems))
+        self.ticket = ticket
+        self.problems = problems
+
+
+def _check_ticket_evidence(repo_root: Path, tid: str) -> str:
+    """Return the head of bong/ticket-<tid> when its evidence is acceptable; raise EvidenceError otherwise."""
+    branch = f"bong/ticket-{tid}"
+    if not _ref_exists(repo_root, f"refs/heads/{branch}"):
+        raise EvidenceError(
+            tid,
+            [f"ticket branch {branch} was not found; a ticket without code needs --no-evidence \"<reason>\""],
+        )
+    head = ticket_head_sha(repo_root, tid)
+    problems = evidence_problems(repo_root, tid, head)
+    if problems:
+        raise EvidenceError(tid, problems)
+    return head
+
+
 def ticket_close(
     config: dict[str, Any],
     repo_root: Path,
     ticket_id: str,
     verified: bool,
     comment_text: str = "",
+    no_evidence: str | None = None,
 ) -> dict[str, Any]:
-    """Close an issue ONLY when --verified is explicitly asserted."""
+    """Close an issue ONLY when --verified is asserted and its evidence passes, or no_evidence gives a reason.
+
+    The close command runs first and the closing comment after it, so a failed close leaves no comment. A failed
+    comment after a successful close is reported in the result ("comment": "failed") and not raised: the ticket
+    is already closed, and a raise would make the caller retry the close.
+    """
     if not verified:
         raise ValueError("Refusing to close ticket without --verified flag after passing checks and bong-review.")
+    tid = validate_id(ticket_id)
+    reason = None
+    if no_evidence is not None:
+        reason = no_evidence.strip()
+        if not reason:
+            raise ValueError(f"--no-evidence needs a non-empty reason; got {no_evidence!r}.")
     verify_remote_lock(config, repo_root)
     platform, cli, repo, _ = get_remote_spec(config)
-    tid = ticket_id.lstrip("#")
 
-    if comment_text:
-        ticket_comment(config, repo_root, tid, comment_text)
+    if reason is None:
+        evidence: dict[str, Any] = {"evidence": "checked", "head_sha": _check_ticket_evidence(repo_root, tid)}
+    else:
+        evidence = {"evidence": "skipped"}
 
     if platform == "github":
         cmd = [cli, "issue", "close", tid]
@@ -1180,7 +1219,19 @@ def ticket_close(
     if repo:
         cmd.extend(["-R", repo])
     run_cmd(cmd, cwd=repo_root)
-    return {"ticket": int(tid), "closed": True, "verified": True}
+
+    result: dict[str, Any] = {"ticket": int(tid), "closed": True, "verified": True, **evidence}
+    lines = [comment_text] if comment_text else []
+    if reason is not None:
+        lines.append(f"Closed without evidence files: {reason}")
+    body = "\n".join(lines)
+    if not body:
+        return {**result, "comment": "none"}
+    try:
+        ticket_comment(config, repo_root, tid, body)
+    except Exception as exc:
+        return {**result, "comment": "failed", "comment_error": str(exc)}
+    return {**result, "comment": "posted"}
 
 
 def build_pr_create_cmd(
@@ -1414,11 +1465,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_cmt.add_argument("--body", default=None, help="Comment body text")
     p_cmt.add_argument("--body-file", default=None, help="File containing comment body")
 
-    p_cls = sub.add_parser("ticket-close", help="Close a verified ticket (requires --verified)")
+    p_cls = sub.add_parser(
+        "ticket-close",
+        help="Close a verified ticket: needs --verified and passing evidence files, or --no-evidence \"<reason>\"",
+    )
     p_cls.add_argument("ticket_id", help="Issue number")
     p_cls.add_argument("--verified", action="store_true", help="Confirm checks and bong-review passed")
     p_cls.add_argument("--comment", default=None, help="Optional closing comment")
     p_cls.add_argument("--comment-file", default=None, help="File containing closing comment")
+    p_cls.add_argument(
+        "--no-evidence",
+        default=None,
+        metavar="<reason>",
+        help="Close without evidence files (prototype or needs-human tickets); the reason goes in the closing comment",
+    )
 
     p_fin = sub.add_parser(
         "finish-spec",
@@ -1503,7 +1563,9 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "ticket-close":
             tid = validate_id(args.ticket_id)
             text = _read_text_arg(args.comment, args.comment_file)
-            out = ticket_close(config, repo_root, tid, args.verified, comment_text=text)
+            out = ticket_close(
+                config, repo_root, tid, args.verified, comment_text=text, no_evidence=args.no_evidence
+            )
         elif args.command == "finish-spec":
             result = finish_spec(
                 config,
@@ -1522,6 +1584,9 @@ def main(argv: list[str] | None = None) -> int:
 
         emit(out, pretty=args.pretty)
         return 0
+    except EvidenceError as exc:
+        emit({"status": "refused", "ticket": exc.ticket, "problems": exc.problems}, pretty=args.pretty)
+        return 1
     except Exception as exc:
         print(json.dumps({"error": str(exc)}), file=sys.stderr)
         return 1

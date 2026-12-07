@@ -1292,5 +1292,280 @@ class TestFinishSpec(unittest.TestCase):
         self.assertEqual(run_cli(bong_tracker, ["finish-spec", "--help"]).exit_code, 0)
 
 
+def _rev(repo: Path, ref: str) -> str:
+    proc = subprocess.run(["git", "rev-parse", ref], cwd=repo, check=True, capture_output=True, text=True)
+    return proc.stdout.strip()
+
+
+def checks_text(head_sha: str, status: str = "pass") -> str:
+    return json.dumps({"ticket": "7", "head_sha": head_sha, "status": status, "results": []}) + "\n"
+
+
+def review_text(head_sha: str, verdict: str = "PASS", rules_line: str | None = "Rules: none") -> str:
+    lines = [f"Verdict: {verdict}", f"Head: {head_sha}"]
+    if rules_line is not None:
+        lines.append(rules_line)
+    return "\n".join(lines) + "\n"
+
+
+class CloseFake(FinishFake):
+    """FinishFake that also answers issue close. close_fails or comment_fails make that command raise, as check=True does."""
+
+    def __init__(self, *, close_fails: bool = False, comment_fails: bool = False) -> None:
+        super().__init__()
+        self.close_fails = close_fails
+        self.comment_fails = comment_fails
+
+    def __call__(self, cmd, cwd=None, input_text=None, check=True):
+        if cmd[1:3] == ["issue", "close"]:
+            self.calls.append(list(cmd))
+            return self._fail(cmd, check, "close refused") if self.close_fails else _done(cmd, "")
+        if cmd[1:3] == ["issue", "comment"] and self.comment_fails:
+            self.calls.append(list(cmd))
+            return self._fail(cmd, check, "comment rejected")
+        return super().__call__(cmd, cwd=cwd, input_text=input_text, check=check)
+
+    def _fail(self, cmd: list[str], check: bool, detail: str) -> subprocess.CompletedProcess:
+        if check:
+            raise RuntimeError(f"Command failed (1): {' '.join(cmd)}\n{detail}")
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr=detail)
+
+
+CHECKS_FILE = ".bong/handoffs/ticket-7-checks.json"
+REVIEW_FILE = ".bong/handoffs/ticket-7-review.md"
+CLOSE_CMD = ["gh", "issue", "close", "7", "-R", "Bongbetic/demo"]
+
+
+class TestTicketCloseEvidence(unittest.TestCase):
+    def _repo(self, *, branch: bool = True) -> Path:
+        """Temporary repository on main; with branch, bong/ticket-7 holds one commit on top of main."""
+        repo = make_repo()
+        self.addCleanup(shutil.rmtree, repo, ignore_errors=True)
+        if branch:
+            _git(repo, "checkout", "-q", "-b", "bong/ticket-7")
+            (repo / "feature.txt").write_text("done\n", encoding="utf-8")
+            _git(repo, "add", "feature.txt")
+            _git(repo, "commit", "-q", "-m", "ticket 7")
+            _git(repo, "checkout", "-q", "main")
+        return repo
+
+    def _write_evidence(self, repo: Path, checks: str | None, review: str | None) -> None:
+        handoffs = repo / ".bong" / "handoffs"
+        handoffs.mkdir(parents=True, exist_ok=True)
+        if checks is not None:
+            (repo / CHECKS_FILE).write_text(checks, encoding="utf-8")
+        if review is not None:
+            (repo / REVIEW_FILE).write_text(review, encoding="utf-8")
+
+    def _write_passing(self, repo: Path) -> str:
+        head = _rev(repo, "bong/ticket-7")
+        self._write_evidence(repo, checks_text(head), review_text(head))
+        return head
+
+    def _close(self, fake: CloseFake, repo: Path, verified: bool = True, **kwargs) -> dict:
+        with mock.patch.object(bong_tracker, "run_cmd", new=fake):
+            return bong_tracker.ticket_close(tracker_config("github"), repo, "7", verified, **kwargs)
+
+    def _close_cli(self, repo: Path, fake: CloseFake, argv: list[str]):
+        with mock.patch.object(bong_tracker, "find_repo_root", return_value=repo):
+            return run_tracker(tracker_config("github"), fake, ["ticket-close", *argv])
+
+    def test_each_bad_evidence_refuses_and_runs_no_tracker_command(self) -> None:
+        cases = [
+            (
+                "no checks file",
+                lambda head, other: (None, review_text(head)),
+                "checks file .bong/handoffs/ticket-7-checks.json is missing",
+            ),
+            (
+                "checks status fail",
+                lambda head, other: (checks_text(head, status="fail"), review_text(head)),
+                "has status 'fail', not 'pass'",
+            ),
+            ("stale checks head", lambda head, other: (checks_text(other), review_text(head)), "is stale"),
+            (
+                "no review file",
+                lambda head, other: (checks_text(head), None),
+                "review file .bong/handoffs/ticket-7-review.md is missing",
+            ),
+            (
+                "verdict BLOCKED",
+                lambda head, other: (checks_text(head), review_text(head, verdict="BLOCKED")),
+                "verdict is BLOCKED, not PASS",
+            ),
+            ("review for another commit", lambda head, other: (checks_text(head), review_text(other)), "is stale"),
+            (
+                "no Rules line",
+                lambda head, other: (checks_text(head), review_text(head, rules_line=None)),
+                "no 'Rules:' line",
+            ),
+            (
+                "rule fails",
+                lambda head, other: (checks_text(head), review_text(head, rules_line="Rules: R1 ok, R4 fail")),
+                "marks rule R4 as fail",
+            ),
+        ]
+        for name, make, fragment in cases:
+            with self.subTest(case=name):
+                repo = self._repo()
+                head = _rev(repo, "bong/ticket-7")
+                checks, review = make(head, _rev(repo, "main"))
+                self._write_evidence(repo, checks, review)
+                fake = CloseFake()
+                with self.assertRaises(bong_tracker.EvidenceError) as ctx:
+                    self._close(fake, repo)
+                self.assertTrue(str(ctx.exception).startswith("Refusing to close ticket #7: "), str(ctx.exception))
+                self.assertIn(fragment, str(ctx.exception))
+                self.assertEqual(_writes(fake.calls), [])
+
+    def test_passing_evidence_closes_and_reports_the_checked_head(self) -> None:
+        repo = self._repo()
+        head = self._write_passing(repo)
+        fake = CloseFake()
+        result = self._close(fake, repo)
+        self.assertEqual(
+            result,
+            {
+                "ticket": 7,
+                "closed": True,
+                "verified": True,
+                "evidence": "checked",
+                "head_sha": head,
+                "comment": "none",
+            },
+        )
+        self.assertEqual(_writes(fake.calls), [CLOSE_CMD])
+
+    def test_no_evidence_closes_without_evidence_files_and_comments_the_reason(self) -> None:
+        repo = self._repo(branch=False)
+        fake = CloseFake()
+        result = self._close(fake, repo, no_evidence="prototype approved")
+        self.assertEqual(
+            result,
+            {"ticket": 7, "closed": True, "verified": True, "evidence": "skipped", "comment": "posted"},
+        )
+        self.assertEqual(
+            _writes(fake.calls),
+            [CLOSE_CMD, ["gh", "issue", "comment", "7", "--body-file", "-", "-R", "Bongbetic/demo"]],
+        )
+        self.assertEqual(fake.comments, ["Closed without evidence files: prototype approved"])
+
+    def test_comment_text_and_reason_share_the_comment_on_separate_lines(self) -> None:
+        repo = self._repo(branch=False)
+        fake = CloseFake()
+        self._close(fake, repo, comment_text="Prototype reviewed.", no_evidence="prototype approved")
+        self.assertEqual(fake.comments, ["Prototype reviewed.\nClosed without evidence files: prototype approved"])
+
+    def test_empty_no_evidence_reason_is_an_error_and_closes_nothing(self) -> None:
+        for reason in ("", "   "):
+            with self.subTest(reason=reason):
+                repo = self._repo(branch=False)
+                fake = CloseFake()
+                with self.assertRaisesRegex(ValueError, "--no-evidence needs a non-empty reason"):
+                    self._close(fake, repo, no_evidence=reason)
+                self.assertEqual(fake.calls, [])
+
+    def test_failed_close_command_posts_no_comment(self) -> None:
+        repo = self._repo()
+        self._write_passing(repo)
+        fake = CloseFake(close_fails=True)
+        with self.assertRaisesRegex(RuntimeError, "close refused"):
+            self._close(fake, repo, comment_text="Done")
+        self.assertEqual(_writes(fake.calls), [CLOSE_CMD])
+        self.assertEqual(fake.comments, [])
+
+    def test_failed_comment_after_close_is_reported_and_not_raised(self) -> None:
+        repo = self._repo()
+        head = self._write_passing(repo)
+        fake = CloseFake(comment_fails=True)
+        result = self._close(fake, repo, comment_text="Done")
+        self.assertEqual(
+            result,
+            {
+                "ticket": 7,
+                "closed": True,
+                "verified": True,
+                "evidence": "checked",
+                "head_sha": head,
+                "comment": "failed",
+                "comment_error": "Command failed (1): gh issue comment 7 --body-file - -R Bongbetic/demo\ncomment rejected",
+            },
+        )
+        self.assertEqual(_writes(fake.calls)[0], CLOSE_CMD)
+        self.assertEqual(fake.comments, [])
+
+    def test_close_is_recorded_before_the_comment(self) -> None:
+        repo = self._repo()
+        self._write_passing(repo)
+        fake = CloseFake()
+        result = self._close(fake, repo, comment_text="Done")
+        self.assertEqual(result["comment"], "posted")
+        self.assertEqual(
+            [cmd[1:3] for cmd in _writes(fake.calls)],
+            [["issue", "close"], ["issue", "comment"]],
+        )
+        self.assertEqual(fake.comments, ["Done"])
+
+    def test_without_verified_the_existing_refusal_comes_first(self) -> None:
+        repo = self._repo()
+        fake = CloseFake()
+        with self.assertRaisesRegex(ValueError, "without --verified flag"):
+            self._close(fake, repo, verified=False, no_evidence="prototype approved")
+        self.assertEqual(fake.calls, [])
+
+    def test_missing_ticket_branch_is_refused_and_names_no_evidence(self) -> None:
+        repo = self._repo(branch=False)
+        fake = CloseFake()
+        with self.assertRaises(bong_tracker.EvidenceError) as ctx:
+            self._close(fake, repo)
+        self.assertEqual(
+            str(ctx.exception),
+            'Refusing to close ticket #7: ticket branch bong/ticket-7 was not found; '
+            'a ticket without code needs --no-evidence "<reason>"',
+        )
+        self.assertEqual(_writes(fake.calls), [])
+
+    def test_invalid_ticket_id_is_refused_before_any_command(self) -> None:
+        repo = self._repo()
+        fake = CloseFake()
+        with mock.patch.object(bong_tracker, "run_cmd", new=fake):
+            with self.assertRaisesRegex(ValueError, "invalid id"):
+                bong_tracker.ticket_close(tracker_config("github"), repo, "../../evil", True)
+        self.assertEqual(fake.calls, [])
+
+    def test_cli_refusal_prints_refused_json_on_stdout_and_exits_one(self) -> None:
+        repo = self._repo()
+        head = _rev(repo, "bong/ticket-7")
+        self._write_evidence(repo, None, review_text(head))
+        fake = CloseFake()
+        result = self._close_cli(repo, fake, ["7", "--verified"])
+        self.assertEqual(result.exit_code, 1, result.stderr)
+        self.assertEqual(
+            result.stdout,
+            '{"status":"refused","ticket":"7","problems":["checks file .bong/handoffs/ticket-7-checks.json is missing"]}\n',
+        )
+        self.assertEqual(result.stderr, "")
+        self.assertEqual(_writes(fake.calls), [])
+
+    def test_cli_no_evidence_closes_with_the_reason_in_the_comment(self) -> None:
+        repo = self._repo(branch=False)
+        fake = CloseFake()
+        result = self._close_cli(repo, fake, ["7", "--verified", "--no-evidence", "prototype approved"])
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        self.assertEqual(
+            json.loads(result.stdout),
+            {"ticket": 7, "closed": True, "verified": True, "evidence": "skipped", "comment": "posted"},
+        )
+        self.assertEqual(fake.comments, ["Closed without evidence files: prototype approved"])
+
+    def test_cli_empty_no_evidence_reason_exits_one_and_closes_nothing(self) -> None:
+        repo = self._repo(branch=False)
+        fake = CloseFake()
+        result = self._close_cli(repo, fake, ["7", "--verified", "--no-evidence", ""])
+        self.assertEqual(result.exit_code, 1)
+        self.assertIn("--no-evidence needs a non-empty reason", result.stderr)
+        self.assertEqual(fake.calls, [])
+
+
 if __name__ == "__main__":
     unittest.main()
