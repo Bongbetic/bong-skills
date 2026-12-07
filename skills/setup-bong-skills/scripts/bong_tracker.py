@@ -10,6 +10,7 @@ import re
 import sys
 import tempfile
 from collections import defaultdict, deque
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -20,11 +21,15 @@ if str(SCRIPT_DIR) not in sys.path:
 
 from bong_common import (
     DEFAULT_CONFIG_PATH,
+    add_common_args,
+    emit,
     find_repo_root,
     load_config,
     normalize_remote_url,
     paths_conflict,
     run_cmd,
+    validate_config,
+    validate_id,
 )
 
 STANDARD_LABELS: list[tuple[str, str, str]] = [
@@ -39,6 +44,7 @@ STANDARD_LABELS: list[tuple[str, str, str]] = [
     ("in-review", "bfd4f2", "Pending independent bong-review"),
     ("blocked", "b60205", "Blocked on dependency or failure cap"),
     ("advisor-consulted", "c2e0c6", "Advisor consulted after >3 failures"),
+    ("awaiting-merge", "c5def5", "Parent spec waiting for its tickets to merge"),
 ]
 
 WORKFLOW_STATE_LABELS = frozenset(
@@ -52,6 +58,20 @@ WORKFLOW_STATE_LABELS = frozenset(
         "in-review",
     }
 )
+
+# One ticket carries exactly one of these at a time; ticket-state swaps them.
+TICKET_STATE_LABELS: tuple[str, ...] = (
+    "ready-for-agent",
+    "in-progress",
+    "in-review",
+    "blocked",
+    "needs-human",
+    "needs-grilling",
+)
+
+GITHUB_ISSUE_LIMIT = 5000
+GITEA_PAGE_SIZE = 200
+GITLAB_PAGE_SIZE = 100
 
 
 def get_remote_spec(config: dict[str, Any]) -> tuple[str, str, str, str]:
@@ -574,35 +594,64 @@ def _issue_state(issue: dict[str, Any]) -> str:
     return str(issue.get("state", "open")).strip().lower()
 
 
+BlockerLookup = Callable[[int], dict[str, Any] | None]
+
+
+def _wave_entry(iss: dict[str, Any], full: bool) -> dict[str, Any]:
+    """Return one ready-wave row. Brief rows carry blockers; full rows add blocked_by and body."""
+    blockers = _extract_blockers_from_issue(iss)
+    entry: dict[str, Any] = {
+        "number": _issue_num(iss),
+        "title": iss.get("title", ""),
+        "labels": sorted(_extract_labels(iss)),
+        "touches": _extract_touches_from_issue(iss),
+        "blockers": blockers,
+    }
+    if full:
+        entry["blocked_by"] = blockers
+        entry["body"] = str(iss.get("body") or iss.get("description") or "")
+    return entry
+
+
+def _blocker_issue(
+    b_num: int,
+    by_num: dict[int, dict[str, Any] | None],
+    lookup: BlockerLookup | None,
+) -> dict[str, Any] | None:
+    """Return a blocker from the fetched issues, else look it up once by number (None when not found)."""
+    if b_num not in by_num:
+        by_num[b_num] = lookup(b_num) if lookup is not None else None
+    return by_num[b_num]
+
+
 def compute_ready_wave(
     all_issues: list[dict[str, Any]],
     parent_id: int,
     max_workers: int = 3,
+    lookup: BlockerLookup | None = None,
+    full: bool = False,
 ) -> dict[str, Any]:
-    """Compute maximal conflict-free parallel wave for a parent spec issue."""
-    by_num = {_issue_num(iss): iss for iss in all_issues}
+    """Compute maximal conflict-free parallel wave for a parent spec issue.
+
+    lookup fetches a blocker that is not among all_issues; a blocker it cannot find counts as open.
+    """
+    by_num: dict[int, dict[str, Any] | None] = {_issue_num(iss): iss for iss in all_issues}
     children = [iss for iss in all_issues if _extract_parent_from_issue(iss) == parent_id]
     open_children = [iss for iss in children if _issue_state(iss) != "closed"]
 
     needs_human: list[dict[str, Any]] = []
     needs_grilling: list[dict[str, Any]] = []
     in_progress: list[dict[str, Any]] = []
+    in_review: list[dict[str, Any]] = []
+    blocked: list[dict[str, Any]] = []
     not_ready: list[dict[str, Any]] = []
     waiting_on_blockers: list[dict[str, Any]] = []
     ready_candidates: list[dict[str, Any]] = []
+    unresolved: set[int] = set()
 
     for iss in sorted(open_children, key=_issue_num):
-        num = _issue_num(iss)
         labels = _extract_labels(iss)
-        touches = _extract_touches_from_issue(iss)
-        blockers = _extract_blockers_from_issue(iss)
-        entry = {
-            "number": num,
-            "title": iss.get("title", ""),
-            "labels": sorted(labels),
-            "touches": touches,
-            "blocked_by": blockers,
-        }
+        entry = _wave_entry(iss, full)
 
         if "needs-human" in labels:
             needs_human.append(entry)
@@ -610,8 +659,14 @@ def compute_ready_wave(
         if "needs-grilling" in labels or "needs-triage" in labels:
             needs_grilling.append(entry)
             continue
-        if "in-progress" in labels or "in-review" in labels:
+        if "in-progress" in labels:
             in_progress.append(entry)
+            continue
+        if "in-review" in labels:
+            in_review.append(entry)
+            continue
+        if "blocked" in labels:
+            blocked.append(entry)
             continue
         if "ready-for-agent" not in labels:
             not_ready.append(entry)
@@ -619,8 +674,10 @@ def compute_ready_wave(
 
         open_blockers = []
         human_blockers = []
-        for b_num in blockers:
-            b_iss = by_num.get(b_num)
+        for b_num in entry["blockers"]:
+            b_iss = _blocker_issue(b_num, by_num, lookup)
+            if b_iss is None:
+                unresolved.add(b_num)
             if b_iss is None or _issue_state(b_iss) != "closed":
                 open_blockers.append(b_num)
                 if b_iss is not None and "needs-human" in _extract_labels(b_iss):
@@ -637,17 +694,22 @@ def compute_ready_wave(
 
     wave: list[dict[str, Any]] = []
     deferred_conflicts: list[dict[str, Any]] = []
+    deferred_capacity: list[dict[str, Any]] = []
 
-    # Active in-progress tickets also hold their Touches locks so a new wave cannot collide with them.
-    active_touches: list[list[str]] = [item["touches"] for item in in_progress]
+    # Tickets that are in progress, in review or blocked hold their Touches locks, so a new wave cannot collide with them.
+    active_touches: list[list[str]] = [item["touches"] for item in in_progress + in_review + blocked]
 
     for cand in ready_candidates:
         conflicts_with_active = any(paths_conflict(cand["touches"], t) for t in active_touches)
         conflicts_with_wave = any(paths_conflict(cand["touches"], picked["touches"]) for picked in wave)
-        if conflicts_with_active or conflicts_with_wave or len(wave) >= max_workers:
+        if conflicts_with_active or conflicts_with_wave:
             deferred_conflicts.append(cand)
+        elif len(wave) >= max_workers:
+            deferred_capacity.append(cand)
         else:
             wave.append(cand)
+
+    stalled = bool(open_children) and not wave and not in_progress and not in_review
 
     return {
         "parent": parent_id,
@@ -655,45 +717,85 @@ def compute_ready_wave(
         "total_children": len(children),
         "open_children": len(open_children),
         "max_workers": max_workers,
+        "stalled": stalled,
         "wave": wave,
         "deferred_conflicts": deferred_conflicts,
+        "deferred_capacity": deferred_capacity,
         "waiting_on_blockers": waiting_on_blockers,
+        "unresolved_blockers": sorted(unresolved),
         "needs_human": needs_human,
         "needs_grilling": needs_grilling,
         "in_progress": in_progress,
+        "in_review": in_review,
+        "blocked": blocked,
         "not_ready": not_ready,
     }
 
 
-def list_issues(config: dict[str, Any], repo_root: Path, state: str = "all", limit: int = 200) -> list[dict[str, Any]]:
-    """Fetch issues list JSON from gh, gt, or glab."""
+def _collect_issue_pages(
+    fetch_page: Callable[[int], list[dict[str, Any]]],
+    page_size: int,
+    limit: int | None,
+) -> list[dict[str, Any]]:
+    """Fetch pages 1, 2, ... until a page is short or adds no new issue; keep at most limit issues.
+
+    The no-new-issue stop covers a CLI whose --all flag already returns every issue on each call.
+    """
+    seen: dict[int, dict[str, Any]] = {}
+    page = 1
+    while limit is None or len(seen) < limit:
+        items = fetch_page(page)
+        fresh = [iss for iss in items if _issue_num(iss) not in seen]
+        for iss in fresh:
+            seen[_issue_num(iss)] = iss
+        if len(items) < page_size or not fresh:
+            break
+        page += 1
+    return list(seen.values())[:limit]
+
+
+def list_issues(config: dict[str, Any], repo_root: Path, state: str = "all", limit: int | None = None) -> list[dict[str, Any]]:
+    """Fetch every issue for the state from gh, gt, or glab; limit, when given, caps the count."""
     platform, cli, repo, _ = get_remote_spec(config)
     if platform == "github":
         fields = "number,title,body,state,labels,blockedBy,parent,url"
-        cmd = [cli, "issue", "list", "--state", state, "--limit", str(limit), "--json", fields]
+        cap = GITHUB_ISSUE_LIMIT if limit is None else limit
+        cmd = [cli, "issue", "list", "--state", state, "--limit", str(cap), "--json", fields]
         if repo:
             cmd.extend(["-R", repo])
         proc = run_cmd(cmd, cwd=repo_root)
-        return json.loads(proc.stdout or "[]")
+        issues = json.loads(proc.stdout or "[]")
+        if limit is None and len(issues) >= cap:
+            raise RuntimeError(f"gh issue list returned {cap} issues, the fetch limit; the result may be truncated.")
+        return issues
 
     if platform == "gitea":
         fields = "number,title,body,state,labels,url"
-        cmd = [cli, "issue", "list", "--no-input", "--state", state, "--limit", str(limit), "--json", fields]
-        if repo:
-            cmd.extend(["-R", repo])
-        proc = run_cmd(cmd, cwd=repo_root)
-        return json.loads(proc.stdout or "[]")
+
+        def fetch_gitea(page: int) -> list[dict[str, Any]]:
+            cmd = [
+                cli, "issue", "list", "--no-input", "--state", state,
+                "--limit", str(GITEA_PAGE_SIZE), "--page", str(page), "--json", fields,
+            ]
+            if repo:
+                cmd.extend(["-R", repo])
+            return json.loads(run_cmd(cmd, cwd=repo_root).stdout or "[]")
+
+        return _collect_issue_pages(fetch_gitea, GITEA_PAGE_SIZE, limit)
 
     if platform == "gitlab":
-        cmd = [cli, "issue", "list", "--output", "json", "--per-page", str(min(limit, 100))]
-        if state == "all":
-            cmd.append("--all")
-        elif state == "closed":
-            cmd.append("--closed")
-        if repo:
-            cmd.extend(["-R", repo])
-        proc = run_cmd(cmd, cwd=repo_root)
-        return json.loads(proc.stdout or "[]")
+
+        def fetch_gitlab(page: int) -> list[dict[str, Any]]:
+            cmd = [cli, "issue", "list", "--output", "json", "--per-page", str(GITLAB_PAGE_SIZE), "--page", str(page)]
+            if state == "all":
+                cmd.append("--all")
+            elif state == "closed":
+                cmd.append("--closed")
+            if repo:
+                cmd.extend(["-R", repo])
+            return json.loads(run_cmd(cmd, cwd=repo_root).stdout or "[]")
+
+        return _collect_issue_pages(fetch_gitlab, GITLAB_PAGE_SIZE, limit)
 
     raise ValueError(f"Unsupported platform: {platform}")
 
@@ -733,6 +835,32 @@ def ticket_view(config: dict[str, Any], repo_root: Path, ticket_id: str) -> dict
     return json.loads(proc.stdout or "{}")
 
 
+def ticket_brief(issue: dict[str, Any]) -> dict[str, Any]:
+    """Return the default ticket-view row: no body or comments."""
+    brief: dict[str, Any] = {
+        "number": _issue_num(issue),
+        "title": issue.get("title", ""),
+        "labels": sorted(_extract_labels(issue)),
+        "touches": _extract_touches_from_issue(issue),
+        "blockers": _extract_blockers_from_issue(issue),
+    }
+    if "state" in issue:
+        brief["state"] = issue["state"]
+    return brief
+
+
+def issue_lookup(config: dict[str, Any], repo_root: Path) -> BlockerLookup:
+    """Return a lookup that fetches one issue by number, or None when the tracker cannot find it."""
+
+    def lookup(num: int) -> dict[str, Any] | None:
+        try:
+            return ticket_view(config, repo_root, str(num))
+        except (RuntimeError, ValueError):
+            return None
+
+    return lookup
+
+
 def ticket_label(
     config: dict[str, Any],
     repo_root: Path,
@@ -769,6 +897,16 @@ def ticket_label(
         cmd.extend(["-R", repo])
     run_cmd(cmd, cwd=repo_root)
     return {"ticket": int(tid), "added": add_labels, "removed": remove_labels}
+
+
+def ticket_state(config: dict[str, Any], repo_root: Path, ticket_id: str, state: str) -> dict[str, Any]:
+    """Set one workflow state label and remove the other state labels in one edit call."""
+    if state not in TICKET_STATE_LABELS:
+        raise ValueError(f"Unknown ticket state {state!r}; expected one of {', '.join(TICKET_STATE_LABELS)}.")
+    tid = validate_id(ticket_id)
+    others = [lbl for lbl in TICKET_STATE_LABELS if lbl != state]
+    ticket_label(config, repo_root, tid, [state], others)
+    return {"status": "ok", "issue": tid, "state": state}
 
 
 def _read_text_arg(body: str | None, body_file: str | None) -> str:
@@ -834,6 +972,7 @@ def ticket_close(
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="bong-skills issue tracker CLI (gh / gt / glab)")
     parser.add_argument("--config", default=DEFAULT_CONFIG_PATH, help="Path to .bong/config.json")
+    add_common_args(parser)
     sub = parser.add_subparsers(dest="command", required=True)
 
     sub.add_parser("verify", help="Verify git origin remote lock and tracker CLI authentication")
@@ -846,16 +985,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_wave = sub.add_parser("ready-wave", help="Compute next conflict-free parallel ticket wave for a parent spec")
     p_wave.add_argument("--parent", type=int, required=True, help="Parent spec issue number")
     p_wave.add_argument("--max-workers", type=int, default=None, help="Override runtime.max_parallel_workers")
+    p_wave.add_argument("--full", action="store_true", help="Add each ticket's blocked_by and body")
 
     sub.add_parser("list-triage", help="List open issues needing triage or grilling")
 
-    p_view = sub.add_parser("ticket-view", help="View issue details and comments as JSON")
+    p_view = sub.add_parser("ticket-view", help="View issue brief as JSON; --full adds body and comments")
     p_view.add_argument("ticket_id", help="Issue number")
+    p_view.add_argument("--full", action="store_true", help="Output the full issue with body and comments")
 
     p_lbl = sub.add_parser("ticket-label", help="Add/remove labels on an issue")
     p_lbl.add_argument("ticket_id", help="Issue number")
     p_lbl.add_argument("--add", nargs="*", default=[], help="Labels to add")
     p_lbl.add_argument("--remove", nargs="*", default=[], help="Labels to remove")
+
+    p_state = sub.add_parser("ticket-state", help="Set one workflow state label and remove the other state labels")
+    p_state.add_argument("ticket_id", help="Issue number")
+    p_state.add_argument("state", choices=TICKET_STATE_LABELS, help="Workflow state label to set")
 
     p_cmt = sub.add_parser("ticket-comment", help="Add a comment to an issue")
     p_cmt.add_argument("ticket_id", help="Issue number")
@@ -877,6 +1022,7 @@ def main(argv: list[str] | None = None) -> int:
     repo_root = find_repo_root()
     try:
         config = load_config(args.config, repo_root=repo_root)
+        validate_config(config)
         if args.command == "verify":
             out = verify_tracker_auth(config, repo_root)
         elif args.command == "ensure-labels":
@@ -887,33 +1033,48 @@ def main(argv: list[str] | None = None) -> int:
                 plan_file = (repo_root / plan_file).resolve()
             out = publish_plan(plan_file, config, repo_root, dry_run=args.dry_run)
         elif args.command == "ready-wave":
+            parent = int(validate_id(args.parent))
             verify_remote_lock(config, repo_root)
             runtime_cfg = config.get("runtime") or {}
             max_workers = args.max_workers or int(runtime_cfg.get("max_parallel_workers", 3))
             issues = list_issues(config, repo_root, state="all")
-            out = compute_ready_wave(issues, args.parent, max_workers=max_workers)
+            out = compute_ready_wave(
+                issues,
+                parent,
+                max_workers=max_workers,
+                lookup=issue_lookup(config, repo_root),
+                full=args.full,
+            )
         elif args.command == "list-triage":
             verify_remote_lock(config, repo_root)
             issues = list_issues(config, repo_root, state="open")
             out = {"triage": list_triage_issues(issues)}
         elif args.command == "ticket-view":
+            tid = validate_id(args.ticket_id)
             verify_remote_lock(config, repo_root)
-            out = ticket_view(config, repo_root, args.ticket_id)
+            raw = ticket_view(config, repo_root, tid)
+            out = raw if args.full else ticket_brief(raw)
         elif args.command == "ticket-label":
-            out = ticket_label(config, repo_root, args.ticket_id, args.add, args.remove)
+            tid = validate_id(args.ticket_id)
+            out = ticket_label(config, repo_root, tid, args.add, args.remove)
+        elif args.command == "ticket-state":
+            tid = validate_id(args.ticket_id)
+            out = ticket_state(config, repo_root, tid, args.state)
         elif args.command == "ticket-comment":
+            tid = validate_id(args.ticket_id)
             text = _read_text_arg(args.body, args.body_file)
             if not text.strip():
                 raise ValueError("Provide --body or --body-file with non-empty text.")
-            out = ticket_comment(config, repo_root, args.ticket_id, text)
+            out = ticket_comment(config, repo_root, tid, text)
         elif args.command == "ticket-close":
+            tid = validate_id(args.ticket_id)
             text = _read_text_arg(args.comment, args.comment_file)
-            out = ticket_close(config, repo_root, args.ticket_id, args.verified, comment_text=text)
+            out = ticket_close(config, repo_root, tid, args.verified, comment_text=text)
         else:
             parser.error(f"Unknown command: {args.command}")
             return 2
 
-        print(json.dumps(out, indent=2))
+        emit(out, pretty=args.pretty)
         return 0
     except Exception as exc:
         print(json.dumps({"error": str(exc)}), file=sys.stderr)

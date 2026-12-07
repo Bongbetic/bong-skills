@@ -187,6 +187,393 @@ class TestTrackerLogic(unittest.TestCase):
             bong_tracker.ticket_close(self._config(), Path("."), "12", verified=False)
 
 
+REMOTE_URL = "https://github.com/Bongbetic/demo.git"
+READY = ["ticket", "ready-for-agent"]
+
+
+def tracker_config(platform: str) -> dict:
+    cli = {"github": "gh", "gitea": "gt", "gitlab": "glab"}[platform]
+    return {
+        "remote": {"platform": platform, "cli": cli, "repo": "Bongbetic/demo", "url": REMOTE_URL, "branch": "main"},
+        "runtime": {"max_parallel_workers": 2},
+    }
+
+
+def make_issue(
+    number: int,
+    labels: list[str],
+    touches: str,
+    blocked_by: list[int] | None = None,
+    state: str = "OPEN",
+    parent: int = 1,
+    body: str = "",
+) -> dict:
+    """Return an issue dict whose body carries the Parent, Blocked by and Touches headers."""
+    blockers = ", ".join(f"#{n}" for n in blocked_by) if blocked_by else "none"
+    text = f"Parent: #{parent}\nBlocked by: {blockers}\nTouches: {touches}\n{body}"
+    return {
+        "number": number,
+        "title": f"Ticket {number}",
+        "state": state,
+        "labels": [{"name": name} for name in labels],
+        "body": text,
+    }
+
+
+def make_spec(children: list[dict], number: int = 1) -> list[dict]:
+    spec = {"number": number, "title": "Spec", "state": "OPEN", "labels": [{"name": "spec"}], "body": ""}
+    return [spec, *children]
+
+
+def bucket_numbers(result: dict) -> set[int]:
+    """Numbers of every issue listed in a ready-wave result, across all buckets."""
+    return {
+        entry["number"]
+        for value in result.values()
+        if isinstance(value, list)
+        for entry in value
+        if isinstance(entry, dict) and "number" in entry
+    }
+
+
+def _flag(cmd: list[str], name: str, default: str | None = None) -> str:
+    if name in cmd:
+        return cmd[cmd.index(name) + 1]
+    if default is None:
+        raise AssertionError(f"{name} missing from {cmd}")
+    return default
+
+
+def _done(cmd: list[str], stdout: str) -> subprocess.CompletedProcess:
+    return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
+
+
+class FakeTracker:
+    """Stands in for bong_tracker.run_cmd: records every command and answers from canned data.
+
+    Listing follows the paging flags of the real CLIs: gh and gt take --limit (gt also --page),
+    glab takes --per-page and --page, and glab's --all returns every issue on each call.
+    Any command outside this set fails the test.
+    """
+
+    def __init__(self, issues: list[dict] | None = None, views: dict[int, dict] | None = None) -> None:
+        self.issues = list(issues or [])
+        self.views = dict(views or {})
+        self.calls: list[list[str]] = []
+
+    def __call__(self, cmd, cwd=None, input_text=None, check=True):
+        self.calls.append(list(cmd))
+        if cmd[:3] == ["git", "remote", "get-url"]:
+            return _done(cmd, REMOTE_URL + "\n")
+        if cmd[1:3] == ["issue", "list"]:
+            return _done(cmd, json.dumps(self._page(cmd)))
+        if cmd[1:3] == ["issue", "view"]:
+            return self._view(cmd, check)
+        if cmd[1:3] in (["issue", "edit"], ["issue", "update"], ["label", "create"]):
+            return _done(cmd, "")
+        raise AssertionError(f"unexpected command: {cmd}")
+
+    def _page(self, cmd: list[str]) -> list[dict]:
+        if "--all" in cmd:
+            return self.issues
+        size = int(_flag(cmd, "--per-page")) if "--per-page" in cmd else int(_flag(cmd, "--limit"))
+        page = int(_flag(cmd, "--page", "1"))
+        return self.issues[(page - 1) * size : page * size]
+
+    def _view(self, cmd: list[str], check: bool) -> subprocess.CompletedProcess:
+        number = int(cmd[3])
+        if number in self.views:
+            return _done(cmd, json.dumps(self.views[number]))
+        if check:
+            raise RuntimeError(f"Command failed (1): {' '.join(cmd)}\nno issue {number}")
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="not found")
+
+
+def run_tracker(config: dict, fake: FakeTracker, argv: list[str]):
+    """Run the tracker CLI with run_cmd replaced by fake and the config read from a temporary file."""
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "config.json"
+        path.write_text(json.dumps(config), encoding="utf-8")
+        with mock.patch.object(bong_tracker, "run_cmd", new=fake):
+            return run_cli(bong_tracker, ["--config", str(path), *argv])
+
+
+class TestTrackerPaging(unittest.TestCase):
+    def test_ready_wave_keeps_child_past_200_on_github(self) -> None:
+        issues = make_spec([make_issue(n, READY, f"src/mod{n}/**") for n in range(2, 252)])
+        result = run_tracker(tracker_config("github"), FakeTracker(issues), ["ready-wave", "--parent", "1"])
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        self.assertIn(241, bucket_numbers(json.loads(result.stdout)))
+
+    def test_ready_wave_keeps_child_past_200_on_gitea(self) -> None:
+        issues = make_spec([make_issue(n, READY, f"src/mod{n}/**") for n in range(2, 252)])
+        result = run_tracker(tracker_config("gitea"), FakeTracker(issues), ["ready-wave", "--parent", "1"])
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        self.assertIn(241, bucket_numbers(json.loads(result.stdout)))
+
+    def test_list_issues_pages_through_gitlab_results(self) -> None:
+        issues = make_spec([make_issue(n, READY, f"src/mod{n}/**") for n in range(2, 252)])
+        with mock.patch.object(bong_tracker, "run_cmd", new=FakeTracker(issues)):
+            listed = bong_tracker.list_issues(tracker_config("gitlab"), Path("."), state="open")
+        self.assertEqual(sorted(iss["number"] for iss in listed), list(range(1, 252)))
+
+    def test_list_issues_gitlab_all_flag_never_duplicates(self) -> None:
+        issues = make_spec([make_issue(n, READY, f"src/mod{n}/**") for n in range(2, 252)])
+        with mock.patch.object(bong_tracker, "run_cmd", new=FakeTracker(issues)):
+            listed = bong_tracker.list_issues(tracker_config("gitlab"), Path("."), state="all")
+        self.assertEqual(sorted(iss["number"] for iss in listed), list(range(1, 252)))
+
+    def test_github_list_fails_when_fetch_limit_is_reached(self) -> None:
+        issues = [make_issue(n, READY, f"src/mod{n}/**") for n in range(1, 5001)]
+        with mock.patch.object(bong_tracker, "run_cmd", new=FakeTracker(issues)):
+            with self.assertRaisesRegex(RuntimeError, "may be truncated"):
+                bong_tracker.list_issues(tracker_config("github"), Path("."))
+
+
+class TestReadyWaveBuckets(unittest.TestCase):
+    def test_blocked_ticket_is_reported_and_keeps_its_touches_locked(self) -> None:
+        issues = make_spec(
+            [
+                make_issue(20, ["ticket", "blocked"], "src/auth/**", parent=10),
+                make_issue(21, READY, "src/auth/login.py", parent=10),
+                make_issue(22, READY, "src/billing/**", parent=10),
+            ],
+            number=10,
+        )
+        res = bong_tracker.compute_ready_wave(issues, parent_id=10, max_workers=3)
+        self.assertEqual([t["number"] for t in res["blocked"]], [20])
+        self.assertEqual([t["number"] for t in res["wave"]], [22])
+        self.assertEqual([t["number"] for t in res["deferred_conflicts"]], [21])
+        self.assertEqual(res["deferred_capacity"], [])
+
+    def test_in_review_ticket_locks_touches_and_has_its_own_bucket(self) -> None:
+        issues = make_spec(
+            [
+                make_issue(40, ["ticket", "in-review"], "src/x/**", parent=10),
+                make_issue(41, READY, "src/x/y.py", parent=10),
+            ],
+            number=10,
+        )
+        res = bong_tracker.compute_ready_wave(issues, parent_id=10, max_workers=3)
+        self.assertEqual([t["number"] for t in res["in_review"]], [40])
+        self.assertEqual(res["in_progress"], [])
+        self.assertEqual([t["number"] for t in res["deferred_conflicts"]], [41])
+        self.assertEqual(res["wave"], [])
+
+    def test_stalled_when_children_remain_and_nothing_moves(self) -> None:
+        issues = make_spec(
+            [
+                make_issue(30, ["ticket", "needs-grilling"], "src/a/**", parent=10),
+                make_issue(31, ["ticket", "blocked"], "src/b/**", parent=10),
+            ],
+            number=10,
+        )
+        res = bong_tracker.compute_ready_wave(issues, parent_id=10, max_workers=3)
+        self.assertEqual(res["wave"], [])
+        self.assertIs(res["stalled"], True)
+
+    def test_not_stalled_when_a_wave_exists(self) -> None:
+        issues = make_spec([make_issue(30, READY, "src/a/**", parent=10)], number=10)
+        res = bong_tracker.compute_ready_wave(issues, parent_id=10, max_workers=3)
+        self.assertIs(res["stalled"], False)
+
+    def test_not_stalled_while_an_in_review_ticket_is_open(self) -> None:
+        issues = make_spec(
+            [
+                make_issue(40, ["ticket", "in-review"], "src/x/**", parent=10),
+                make_issue(41, ["ticket", "needs-human"], "src/y/**", parent=10),
+            ],
+            number=10,
+        )
+        res = bong_tracker.compute_ready_wave(issues, parent_id=10, max_workers=3)
+        self.assertEqual(res["wave"], [])
+        self.assertIs(res["stalled"], False)
+
+    def test_not_stalled_when_every_child_is_closed(self) -> None:
+        issues = make_spec([make_issue(30, ["ticket"], "src/a/**", state="CLOSED", parent=10)], number=10)
+        res = bong_tracker.compute_ready_wave(issues, parent_id=10, max_workers=3)
+        self.assertIs(res["stalled"], False)
+        self.assertIs(res["all_children_closed"], True)
+
+    def test_capacity_overflow_is_deferred_capacity_not_conflicts(self) -> None:
+        issues = make_spec(
+            [
+                make_issue(50, READY, "src/a/**", parent=10),
+                make_issue(51, READY, "src/b/**", parent=10),
+                make_issue(52, READY, "src/c/**", parent=10),
+                make_issue(53, READY, "src/a/x.py", parent=10),
+            ],
+            number=10,
+        )
+        res = bong_tracker.compute_ready_wave(issues, parent_id=10, max_workers=2)
+        self.assertEqual([t["number"] for t in res["wave"]], [50, 51])
+        self.assertEqual([t["number"] for t in res["deferred_capacity"]], [52])
+        self.assertEqual([t["number"] for t in res["deferred_conflicts"]], [53])
+
+    def test_blocker_outside_fetched_issues_is_looked_up_once(self) -> None:
+        issues = make_spec(
+            [
+                make_issue(60, READY, "src/a/**", blocked_by=[99]),
+                make_issue(61, READY, "src/b/**", blocked_by=[99]),
+            ]
+        )
+        calls: list[int] = []
+
+        def lookup(num: int) -> dict:
+            calls.append(num)
+            return {"number": num, "state": "CLOSED", "body": ""}
+
+        res = bong_tracker.compute_ready_wave(issues, parent_id=1, max_workers=3, lookup=lookup)
+        self.assertEqual(calls, [99])
+        self.assertEqual([t["number"] for t in res["wave"]], [60, 61])
+        self.assertEqual(res["unresolved_blockers"], [])
+
+    def test_blocker_that_cannot_be_found_counts_as_open_and_is_named(self) -> None:
+        issues = make_spec([make_issue(60, READY, "src/a/**", blocked_by=[99])])
+        res = bong_tracker.compute_ready_wave(issues, parent_id=1, max_workers=3, lookup=lambda num: None)
+        self.assertEqual(res["wave"], [])
+        self.assertEqual(res["unresolved_blockers"], [99])
+        self.assertEqual(res["waiting_on_blockers"][0]["open_blockers"], [99])
+
+
+class TestTrackerCommands(unittest.TestCase):
+    def test_ready_wave_cli_looks_up_blocker_by_number(self) -> None:
+        issues = make_spec([make_issue(60, READY, "src/a/**", blocked_by=[99])])
+        closed = {"number": 99, "title": "Old", "state": "CLOSED", "labels": [], "body": ""}
+        fake = FakeTracker(issues, views={99: closed})
+        result = run_tracker(tracker_config("github"), fake, ["ready-wave", "--parent", "1"])
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        self.assertTrue(any(cmd[1:4] == ["issue", "view", "99"] for cmd in fake.calls))
+        self.assertEqual([t["number"] for t in json.loads(result.stdout)["wave"]], [60])
+
+    def test_ready_wave_cli_names_blocker_it_cannot_find(self) -> None:
+        issues = make_spec([make_issue(60, READY, "src/a/**", blocked_by=[99])])
+        result = run_tracker(tracker_config("github"), FakeTracker(issues), ["ready-wave", "--parent", "1"])
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        out = json.loads(result.stdout)
+        self.assertEqual(out["wave"], [])
+        self.assertEqual(out["unresolved_blockers"], [99])
+
+    def test_ticket_state_builds_one_edit_per_platform(self) -> None:
+        expected = {
+            "github": [
+                "gh", "issue", "edit", "5",
+                "--add-label", "in-review",
+                "--remove-label", "ready-for-agent",
+                "--remove-label", "in-progress",
+                "--remove-label", "blocked",
+                "--remove-label", "needs-human",
+                "--remove-label", "needs-grilling",
+                "-R", "Bongbetic/demo",
+            ],
+            "gitea": [
+                "gt", "issue", "edit", "5", "--no-input",
+                "--add-label", "in-review",
+                "--remove-label", "ready-for-agent",
+                "--remove-label", "in-progress",
+                "--remove-label", "blocked",
+                "--remove-label", "needs-human",
+                "--remove-label", "needs-grilling",
+                "-R", "Bongbetic/demo",
+            ],
+            "gitlab": [
+                "glab", "issue", "update", "5",
+                "--label", "in-review",
+                "--unlabel", "ready-for-agent,in-progress,blocked,needs-human,needs-grilling",
+                "-R", "Bongbetic/demo",
+            ],
+        }
+        for platform, command in expected.items():
+            with self.subTest(platform=platform):
+                fake = FakeTracker()
+                result = run_tracker(tracker_config(platform), fake, ["ticket-state", "5", "in-review"])
+                self.assertEqual(result.exit_code, 0, result.stderr)
+                self.assertEqual(result.stdout, '{"status":"ok","issue":"5","state":"in-review"}\n')
+                edits = [cmd for cmd in fake.calls if cmd[0] != "git"]
+                self.assertEqual(edits, [command])
+
+    def test_ticket_state_rejects_unknown_state_before_any_command(self) -> None:
+        fake = FakeTracker()
+        result = run_tracker(tracker_config("github"), fake, ["ticket-state", "5", "done"])
+        self.assertEqual(result.exit_code, 2)
+        self.assertEqual(fake.calls, [])
+
+    def test_ticket_label_still_builds_its_edit_command(self) -> None:
+        fake = FakeTracker()
+        result = run_tracker(
+            tracker_config("github"), fake, ["ticket-label", "5", "--add", "ready-for-agent", "--remove", "in-progress"]
+        )
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        edits = [cmd for cmd in fake.calls if cmd[0] != "git"]
+        self.assertEqual(
+            edits,
+            [["gh", "issue", "edit", "5", "--add-label", "ready-for-agent", "--remove-label", "in-progress", "-R", "Bongbetic/demo"]],
+        )
+
+    def test_ensure_labels_creates_awaiting_merge_and_in_review(self) -> None:
+        with mock.patch.object(bong_tracker, "run_cmd", new=FakeTracker()):
+            names = bong_tracker.ensure_labels(tracker_config("github"), Path("."))
+        self.assertIn("awaiting-merge", names)
+        self.assertIn("in-review", names)
+
+    def test_default_ready_wave_has_no_body_and_full_adds_it(self) -> None:
+        issues = make_spec([make_issue(2, READY, "src/a/**", body="SECRET BODY TEXT")])
+        fake = FakeTracker(issues)
+        default = run_tracker(tracker_config("github"), fake, ["ready-wave", "--parent", "1"])
+        self.assertEqual(default.exit_code, 0, default.stderr)
+        self.assertNotIn("SECRET BODY TEXT", default.stdout)
+        self.assertEqual(
+            json.loads(default.stdout)["wave"],
+            [{"number": 2, "title": "Ticket 2", "labels": ["ready-for-agent", "ticket"], "touches": ["src/a/**"], "blockers": []}],
+        )
+        full = run_tracker(tracker_config("github"), fake, ["ready-wave", "--parent", "1", "--full"])
+        self.assertEqual(full.exit_code, 0, full.stderr)
+        self.assertIn("SECRET BODY TEXT", full.stdout)
+        self.assertEqual(json.loads(full.stdout)["wave"][0]["blocked_by"], [])
+
+    def test_ticket_view_default_is_brief_and_full_has_body_and_comments(self) -> None:
+        view = {
+            "number": 5,
+            "title": "Auth",
+            "state": "OPEN",
+            "labels": [{"name": "ticket"}],
+            "body": "Parent: #1\nBlocked by: #3\nTouches: src/a/**\nSECRET BODY TEXT",
+            "comments": [{"body": "COMMENT TEXT"}],
+            "url": "https://example.test/5",
+        }
+        fake = FakeTracker(views={5: view})
+        brief = run_tracker(tracker_config("github"), fake, ["ticket-view", "5"])
+        self.assertEqual(brief.exit_code, 0, brief.stderr)
+        self.assertNotIn("SECRET BODY TEXT", brief.stdout)
+        self.assertNotIn("COMMENT TEXT", brief.stdout)
+        self.assertEqual(
+            json.loads(brief.stdout),
+            {"number": 5, "title": "Auth", "labels": ["ticket"], "touches": ["src/a/**"], "blockers": [3], "state": "OPEN"},
+        )
+        full = run_tracker(tracker_config("github"), fake, ["ticket-view", "5", "--full"])
+        self.assertEqual(full.exit_code, 0, full.stderr)
+        self.assertIn("SECRET BODY TEXT", full.stdout)
+        self.assertIn("COMMENT TEXT", full.stdout)
+
+    def test_invalid_id_exits_nonzero_and_runs_no_command(self) -> None:
+        for argv in (["ticket-view", "../../evil"], ["ticket-state", "../../evil", "in-review"]):
+            with self.subTest(argv=argv):
+                fake = FakeTracker()
+                result = run_tracker(tracker_config("github"), fake, argv)
+                self.assertEqual(result.exit_code, 1)
+                self.assertIn("invalid id", result.stderr)
+                self.assertEqual(fake.calls, [])
+
+    def test_invalid_config_exits_nonzero_and_names_the_key(self) -> None:
+        config = tracker_config("github")
+        config["runtime"] = {"mode": "bogus"}
+        fake = FakeTracker()
+        result = run_tracker(config, fake, ["ready-wave", "--parent", "1"])
+        self.assertEqual(result.exit_code, 1)
+        self.assertIn("runtime.mode", result.stderr)
+        self.assertEqual(fake.calls, [])
+
+
 class TestTrackerCli(unittest.TestCase):
     def test_cli_help_exits_zero(self) -> None:
         result = run_cli(bong_tracker, ["--help"])
