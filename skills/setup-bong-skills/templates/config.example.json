@@ -19,26 +19,26 @@
   "roles": {
     "orchestrator": {
       "agent": "claude",
-      "model": "claude-opus-4-6",
+      "model": "",
       "effort": "high",
       "extra_args": []
     },
     "worker": {
       "agent": "codex",
-      "model": "gpt-5.4",
+      "model": "",
       "effort": "medium",
       "extra_args": []
     },
     "researcher": {
       "agent": "claude",
-      "model": "claude-sonnet-4-6",
+      "model": "",
       "effort": "medium",
       "extra_args": []
     },
     "advisor": {
-      "enabled": true,
+      "enabled": false,
       "agent": "claude",
-      "model": "claude-opus-4-6",
+      "model": "",
       "effort": "max",
       "trigger_after_failures": 3,
       "max_post_advisor_retries": 2,

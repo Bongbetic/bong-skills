@@ -297,6 +297,12 @@ class TestValidateConfig(unittest.TestCase):
     def test_example_config_passes(self) -> None:
         bong_common.validate_config(self.example())
 
+    def test_empty_model_is_accepted_for_every_role(self) -> None:
+        config = self.example()
+        for role in config["roles"].values():
+            role["model"] = ""
+        bong_common.validate_config(config)
+
     def test_bogus_mode_and_missing_agent_are_reported_together(self) -> None:
         config = self.example()
         config["runtime"]["mode"] = "bogus"
@@ -333,6 +339,7 @@ class TestValidateConfig(unittest.TestCase):
 
     def test_advisor_enabled_needs_agent(self) -> None:
         config = self.example()
+        config["roles"]["advisor"]["enabled"] = True
         del config["roles"]["advisor"]["agent"]
         with self.assertRaisesRegex(ValueError, "roles.advisor.agent"):
             bong_common.validate_config(config)

@@ -18,11 +18,11 @@ Each answer goes to the file named in its heading.
 
 ## 3. Roles (`.bong/config.json`: `roles`)
 
-Q for each agent, model and effort (`roles.<role>.agent|model|effort`). Template values from `<skill_dir>/templates/config.example.json` come first; model ids may be typed under Other.
+Q for each agent and effort (`roles.<role>.agent|effort`), template value first. Model (`roles.<role>.model`): no preset; C: free text in chat, not a question-tool list. An empty answer writes `""`, meaning the agent's own default model.
 - `orchestrator`: plans, schedules waves, verifies, coordinates review and closes tickets.
 - `worker`: implements one isolated ticket at a time, in its worktree.
 - `researcher`: read-only; gathers code paths and Context7 docs before specs, triage or unfamiliar tickets.
-- `advisor`: Q for `roles.advisor.enabled`. If on: agent, model and effort; `roles.advisor.trigger_after_failures` (default 3, so it is consulted on failure 4); `roles.advisor.max_post_advisor_retries` (default 2).
+- `advisor`: Q for `roles.advisor.enabled`, default `false`. If on: agent and effort (Q), model (C, as above); `roles.advisor.trigger_after_failures` (default 3, so it is consulted on failure 4); `roles.advisor.max_post_advisor_retries` (default 2).
 
 ## 4. Seven domains (`docs/rules.md`, one line each)
 

@@ -25,6 +25,7 @@ All notable changes to bong-skills are listed here. The format follows [Keep a C
 - `tests/check_skill.py` checks each SKILL.md for unknown subcommands and flags, removed config keys, invented labels, missing reference files, the size budget, the `Use when` description and the must-keep rules.
 - Continuous integration in `.github/workflows/test.yml` runs the unit tests, the CLI help commands and the skill checker self-test on Python 3.10 and the newest Python 3.
 - `tests/evals/triggers.md`, a manual checklist of prompts that should and should not start each skill.
+- `LICENSE`: the pack is licensed under GPL-3.0-only.
 
 ### Changed
 
@@ -56,6 +57,7 @@ All notable changes to bong-skills are listed here. The format follows [Keep a C
 - `start-ticket`, `gate-ticket`, `land-ticket` and `close-wave` refuse a ticket whose issue names another parent spec; `ticket-close --verified` checks the merge into the ticket's own spec branch.
 - `gate-ticket` on a ticket that is already merged reports stage `landed` and records no failure; `resume` gives such a ticket `close`, or `human` with a `note` when its evidence files are missing.
 - `bong-triage` closes a ready issue with no parent spec after a direct change, when the user confirms it, with `--no-evidence`.
+- The config template ships no model ids and has the Advisor off; setup asks for each model.
 
 ### Fixed
 

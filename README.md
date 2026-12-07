@@ -64,7 +64,7 @@ npx -y skills@latest remove setup-bong-skills bong-plan bong-prototype bong-tria
 
 ### Post-Install Note for Coding Agents
 
-`skills add` only registers the six skills. It does **not** initialize a repository. Before planning or coding in a project, run `setup-bong-skills` there, with `gh`, `gt` or `glab` authenticated.
+`skills add` only registers the six skills. It does **not** initialize a repository. Before planning or coding in a project, run `setup-bong-skills` there, with `gh`, `gt` or `glab` authenticated. The config template names no model: setup asks for each role's model, and an empty model means the agent's own default.
 
 ## Skills
 
@@ -173,3 +173,7 @@ python3 skills/setup-bong-skills/scripts/bong_worktree.py --help
 ```
 
 `tests/check_skill.py` checks each `SKILL.md`; `tests/test_packaging.py` checks the documents against the scripts. CI (`.github/workflows/test.yml`) runs these checks on Python 3.10 and the newest Python 3. Trigger prompts: `tests/evals/triggers.md`.
+
+## License
+
+bong-skills is free software under the GNU General Public License, version 3 only (SPDX `GPL-3.0-only`); see `LICENSE`.

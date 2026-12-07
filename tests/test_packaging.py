@@ -100,6 +100,13 @@ class TestRepoSkillPackaging(unittest.TestCase):
         self.assertEqual((REPO_ROOT / "CLAUDE.md").resolve(), (REPO_ROOT / "AGENTS.md").resolve())
         self.assertEqual((REPO_ROOT / ".claude" / "skills").resolve(), skills_dir.resolve())
 
+    def test_license_file_is_gpl_3_at_the_repository_root(self) -> None:
+        license_path = REPO_ROOT / "LICENSE"
+        self.assertTrue(license_path.is_file(), f"Missing {license_path}")
+        lines = [line.strip() for line in _read(license_path).splitlines() if line.strip()]
+        self.assertIn("GNU GENERAL PUBLIC LICENSE", lines[0])
+        self.assertIn("Version 3", lines[1])
+
 
 class TestSkillChecker(unittest.TestCase):
     def test_every_skill_passes_the_checker(self) -> None:
@@ -168,6 +175,27 @@ class TestConfigTemplateKeys(unittest.TestCase):
                 head = path.split(".")[0]
                 name = head if head in ITERATED_MAPS else path.rsplit(".", 1)[-1]
                 self.assertTrue(_read_by_script(name, scripts), f"no script reads config key {path}")
+
+    def test_template_names_no_model_advisor_is_off_and_skills_name_no_model_id(self) -> None:
+        """Model ids are matched after URLs are removed, so a source link such as .../gpt-5/guide is not a model id.
+
+        The stripping is narrow: a model id written beside a URL still matches.
+        """
+        config = json.loads(_read(CONFIG_TEMPLATE))
+        for name, role in config["roles"].items():
+            with self.subTest(role=name):
+                self.assertEqual(role["model"], "")
+        self.assertIs(config["roles"]["advisor"]["enabled"], False)
+        model_id = re.compile(r"claude-(opus|sonnet|haiku)-\d|gpt-\d")
+        url = re.compile(r"https?://\S+")
+        self.assertIsNotNone(model_id.search(url.sub(" ", "model gpt-5.4 see https://example.com/gpt-5/guide")))
+        skill_files = sorted(
+            p for p in SKILLS_DIR.rglob("*") if p.is_file() and "__pycache__" not in p.parts and p.suffix != ".pyc"
+        )
+        self.assertTrue(skill_files, "no files under skills/")
+        for path in skill_files:
+            with self.subTest(file=path.relative_to(REPO_ROOT).as_posix()):
+                self.assertIsNone(model_id.search(url.sub(" ", _read(path))), "a model id is named under skills/")
 
     def test_removed_config_keys_are_not_in_the_template(self) -> None:
         names = {path.rsplit(".", 1)[-1] for path in _config_paths(json.loads(_read(CONFIG_TEMPLATE)))}
