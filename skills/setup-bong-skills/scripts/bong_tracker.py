@@ -1,0 +1,924 @@
+#!/usr/bin/env python3
+"""Issue-tracker bridge for bong-skills (GitHub gh, Gitea gt v2+, GitLab glab)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sys
+import tempfile
+from collections import defaultdict, deque
+from pathlib import Path
+from typing import Any
+from urllib.parse import quote
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from bong_common import (
+    DEFAULT_CONFIG_PATH,
+    find_repo_root,
+    load_config,
+    normalize_remote_url,
+    paths_conflict,
+    run_cmd,
+)
+
+STANDARD_LABELS: list[tuple[str, str, str]] = [
+    ("spec", "1d76db", "Parent specification issue"),
+    ("ticket", "5319e7", "Child implementation ticket"),
+    ("prototype", "d4c5f9", "UI prototype gate blocking production UI"),
+    ("needs-triage", "fbca04", "New issue pending triage"),
+    ("needs-grilling", "f9d0c4", "Ambiguous ticket needing user decisions"),
+    ("needs-human", "d93f0b", "Human-in-the-loop step required"),
+    ("ready-for-agent", "0e8a16", "Scoped, unblocked, and verified ready for Worker"),
+    ("in-progress", "0052cc", "Currently assigned to a Worker"),
+    ("in-review", "bfd4f2", "Pending independent bong-review"),
+    ("blocked", "b60205", "Blocked on dependency or failure cap"),
+    ("advisor-consulted", "c2e0c6", "Advisor consulted after >3 failures"),
+]
+
+WORKFLOW_STATE_LABELS = frozenset(
+    {
+        "spec",
+        "ready-for-agent",
+        "needs-human",
+        "needs-grilling",
+        "needs-triage",
+        "in-progress",
+        "in-review",
+    }
+)
+
+
+def get_remote_spec(config: dict[str, Any]) -> tuple[str, str, str, str]:
+    """Return (platform, cli, repo, remote_url) from config."""
+    remote = config.get("remote") or {}
+    platform = str(remote.get("platform", "")).strip().lower()
+    if platform not in {"github", "gitea", "gitlab"}:
+        raise ValueError(f"Unsupported or missing remote.platform in config: {platform!r}")
+    default_cli = {"github": "gh", "gitea": "gt", "gitlab": "glab"}[platform]
+    cli = str(remote.get("cli") or default_cli).strip()
+    repo = str(remote.get("repo", "")).strip()
+    url = str(remote.get("url", "")).strip()
+    return platform, cli, repo, url
+
+
+def verify_remote_lock(config: dict[str, Any], repo_root: Path | None = None) -> dict[str, str]:
+    """Ensure local git origin matches locked remote config."""
+    root = repo_root or find_repo_root()
+    platform, cli, repo, locked_url = get_remote_spec(config)
+    proc = run_cmd(["git", "remote", "get-url", "origin"], cwd=root, check=False)
+    if proc.returncode != 0 or not proc.stdout.strip():
+        raise RuntimeError("Missing git 'origin' remote; cannot verify remote lock.")
+
+    actual_url = proc.stdout.strip()
+    actual_norm = normalize_remote_url(actual_url)
+    expected_norm = normalize_remote_url(locked_url)
+
+    if expected_norm:
+        if actual_norm != expected_norm:
+            raise RuntimeError(
+                f"Remote lock mismatch: origin is '{actual_url}' ({actual_norm}), "
+                f"expected '{locked_url}' ({expected_norm})."
+            )
+    elif repo:
+        if not actual_norm.endswith("/" + repo.lower().strip("/")):
+            raise RuntimeError(
+                f"Remote lock mismatch: origin '{actual_url}' does not target locked repo '{repo}'."
+            )
+    else:
+        raise RuntimeError("Config remote.url and remote.repo are both empty; cannot verify remote lock.")
+
+    return {
+        "platform": platform,
+        "cli": cli,
+        "repo": repo,
+        "origin": actual_url,
+        "normalized_origin": actual_norm,
+    }
+
+
+def verify_tracker_auth(config: dict[str, Any], repo_root: Path | None = None) -> dict[str, Any]:
+    """Verify locked remote AND tracker CLI authentication."""
+    lock_info = verify_remote_lock(config, repo_root=repo_root)
+    cli = lock_info["cli"]
+    proc = run_cmd([cli, "auth", "status"], cwd=repo_root or find_repo_root(), check=False)
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()
+        raise RuntimeError(f"Tracker CLI '{cli} auth status' failed:\n{detail}")
+    return {"status": "ok", **lock_info}
+
+
+def build_label_create_cmd(platform: str, cli: str, repo: str, name: str, color: str, desc: str) -> list[str]:
+    """Build idempotent label creation command for gh, gt, or glab."""
+    if platform == "github":
+        cmd = [cli, "label", "create", name, "--color", color, "--description", desc, "--force"]
+        if repo:
+            cmd.extend(["-R", repo])
+        return cmd
+    if platform == "gitea":
+        cmd = [cli, "label", "create", name, "--no-input", "-c", color, "-d", desc, "-f"]
+        if repo:
+            cmd.extend(["-R", repo])
+        return cmd
+    if platform == "gitlab":
+        cmd = [cli, "label", "create", "-n", name, "-c", f"#{color}", "-d", desc]
+        if repo:
+            cmd.extend(["-R", repo])
+        return cmd
+    raise ValueError(f"Unsupported platform: {platform}")
+
+
+def ensure_labels(config: dict[str, Any], repo_root: Path | None = None) -> list[str]:
+    """Ensure standard workflow labels exist on the locked tracker."""
+    root = repo_root or find_repo_root()
+    verify_remote_lock(config, root)
+    platform, cli, repo, _ = get_remote_spec(config)
+    ensured: list[str] = []
+    for name, color, desc in STANDARD_LABELS:
+        cmd = build_label_create_cmd(platform, cli, repo, name, color, desc)
+        proc = run_cmd(cmd, cwd=root, check=False)
+        if proc.returncode != 0:
+            msg = (proc.stderr or proc.stdout or "").lower()
+            if "already exists" not in msg and "has already been taken" not in msg:
+                raise RuntimeError(f"Failed creating label '{name}': {(proc.stderr or proc.stdout).strip()}")
+        ensured.append(name)
+    return ensured
+
+
+def parse_csv_items(raw: str) -> list[str]:
+    """Split comma-separated items, ignoring 'none' or '-'."""
+    cleaned = raw.strip()
+    if not cleaned or cleaned.lower() in {"none", "n/a", "-"}:
+        return []
+    out: list[str] = []
+    for part in re.split(r"[,\s]+", cleaned):
+        item = part.strip().strip("`")
+        if item and item.lower() not in {"none", "n/a", "-"}:
+            out.append(item)
+    return out
+
+
+def parse_plan_markdown(text: str) -> dict[str, Any]:
+    """Parse structured spec plan markdown into parent metadata and ordered tickets."""
+    lines = text.splitlines()
+    title = ""
+    parent_issue: int | None = None
+
+    for line in lines:
+        if not title and line.startswith("# "):
+            title = line[2:].strip()
+        m_parent = re.search(r"<!--\s*bong-parent:\s*#?(\d+)\s*-->", line)
+        if m_parent:
+            parent_issue = int(m_parent.group(1))
+
+    if not title:
+        raise ValueError("Plan markdown must start with a '# <Title>' heading.")
+
+    ticket_pattern = re.compile(r"^###\s+Ticket\s+([A-Za-z0-9._-]+):\s+(.+?)\s*$")
+    ticket_indices: list[tuple[int, str, str]] = []
+    for idx, line in enumerate(lines):
+        m = ticket_pattern.match(line)
+        if m:
+            ticket_indices.append((idx, m.group(1).strip(), m.group(2).strip()))
+
+    if not ticket_indices:
+        raise ValueError("No '### Ticket <ID>: <Title>' sections found in plan.")
+
+    tickets: list[dict[str, Any]] = []
+    first_ticket_line = ticket_indices[0][0]
+    spec_body = "\n".join(lines[:first_ticket_line]).strip()
+
+    for pos, (start_idx, tid, ttitle) in enumerate(ticket_indices):
+        end_idx = ticket_indices[pos + 1][0] if pos + 1 < len(ticket_indices) else len(lines)
+        block_lines = lines[start_idx + 1 : end_idx]
+        block_text = "\n".join(block_lines).strip()
+
+        issue_num: int | None = None
+        m_issue = re.search(r"<!--\s*bong-issue:\s*#?(\d+)\s*-->", block_text)
+        if m_issue:
+            issue_num = int(m_issue.group(1))
+
+        labels: list[str] = []
+        blocked_by: list[str] = []
+        touches: list[str] = []
+        verification = ""
+
+        for bl in block_lines:
+            stripped = bl.strip()
+            m_lbl = re.match(r"^(?:-\s*)?Labels:\s*(.+)$", stripped, re.IGNORECASE)
+            if m_lbl:
+                labels = parse_csv_items(m_lbl.group(1))
+                continue
+            m_blk = re.match(r"^(?:-\s*)?Blocked\s*by:\s*(.+)$", stripped, re.IGNORECASE)
+            if m_blk:
+                blocked_by = parse_csv_items(m_blk.group(1))
+                continue
+            m_tch = re.match(r"^(?:-\s*)?Touches:\s*(.+)$", stripped, re.IGNORECASE)
+            if m_tch:
+                touches = [p.strip().strip("`") for p in m_tch.group(1).split(",") if p.strip() and p.strip().lower() not in {"none", "-"}]
+                continue
+            m_ver = re.match(r"^(?:-\s*)?Verification:\s*(.+)$", stripped, re.IGNORECASE)
+            if m_ver:
+                verification = m_ver.group(1).strip()
+
+        if "ticket" not in labels:
+            labels.append("ticket")
+
+        tickets.append(
+            {
+                "id": tid,
+                "title": ttitle,
+                "header_line": start_idx,
+                "issue_number": issue_num,
+                "labels": labels,
+                "blocked_by": blocked_by,
+                "touches": touches,
+                "verification": verification,
+                "raw_body": block_text,
+            }
+        )
+
+    return {
+        "title": title,
+        "parent_issue": parent_issue,
+        "spec_body": spec_body,
+        "tickets": tickets,
+    }
+
+
+def topological_sort_tickets(tickets: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Sort tickets so symbolic blockers always precede dependents; detect cycles."""
+    by_id = {t["id"]: t for t in tickets}
+    order_index = {t["id"]: i for i, t in enumerate(tickets)}
+    in_degree: dict[str, int] = {t["id"]: 0 for t in tickets}
+    dependents: dict[str, list[str]] = defaultdict(list)
+
+    for ticket in tickets:
+        tid = ticket["id"]
+        for dep in ticket.get("blocked_by", []):
+            dep_clean = dep.lstrip("#")
+            if dep in by_id:
+                dependents[dep].append(tid)
+                in_degree[tid] += 1
+            elif dep_clean.isdigit():
+                # External existing issue number, not a symbolic ticket in this plan.
+                continue
+            else:
+                raise ValueError(f"Ticket '{tid}' declares unknown symbolic blocker '{dep}'.")
+
+    ready = deque(sorted([tid for tid, deg in in_degree.items() if deg == 0], key=lambda x: order_index[x]))
+    sorted_list: list[dict[str, Any]] = []
+    while ready:
+        cur = ready.popleft()
+        sorted_list.append(by_id[cur])
+        for nxt in dependents[cur]:
+            in_degree[nxt] -= 1
+            if in_degree[nxt] == 0:
+                ready.append(nxt)
+                ready = deque(sorted(ready, key=lambda x: order_index[x]))
+
+    if len(sorted_list) != len(tickets):
+        stuck = [tid for tid, deg in in_degree.items() if deg > 0]
+        raise ValueError(f"Dependency cycle detected among tickets: {', '.join(stuck)}")
+    return sorted_list
+
+
+def parse_created_issue_number(platform: str, stdout: str) -> int:
+    """Extract created issue number from gh/gt/glab CLI output."""
+    text = stdout.strip()
+    if platform == "gitea":
+        try:
+            payload = json.loads(text)
+            if isinstance(payload, dict) and "number" in payload:
+                return int(payload["number"])
+        except json.JSONDecodeError:
+            pass
+    m_url = re.search(r"/issues(?:/|-/)?(\d+)\b", text)
+    if m_url:
+        return int(m_url.group(1))
+    m_hash = re.search(r"#(\d+)\b", text)
+    if m_hash:
+        return int(m_hash.group(1))
+    m_num = re.search(r"\b(\d+)\b", text)
+    if m_num:
+        return int(m_num.group(1))
+    raise ValueError(f"Unable to parse issue number from {platform} CLI output: {text!r}")
+
+
+def build_create_issue_cmd(
+    platform: str,
+    cli: str,
+    repo: str,
+    title: str,
+    labels: list[str],
+    parent_num: int | None = None,
+    blocked_by_nums: list[int] | None = None,
+    body_text: str | None = None,
+) -> tuple[list[str], str | None]:
+    """Return (command, stdin_text) to create an issue on gh, gt, or glab."""
+    blockers = [str(n) for n in (blocked_by_nums or [])]
+    if platform == "gitea":
+        cmd = [cli, "issue", "create", "--no-input", "--title", title, "--body-file", "-", "--json", "number,url"]
+        if repo:
+            cmd.extend(["-R", repo])
+        for lbl in labels:
+            cmd.extend(["--label", lbl])
+        if blockers:
+            cmd.extend(["--blocked-by", ",".join(blockers)])
+        return cmd, body_text or ""
+
+    if platform == "github":
+        cmd = [cli, "issue", "create", "--title", title, "--body-file", "-"]
+        if repo:
+            cmd.extend(["-R", repo])
+        for lbl in labels:
+            cmd.extend(["--label", lbl])
+        if parent_num is not None:
+            cmd.extend(["--parent", str(parent_num)])
+        if blockers:
+            cmd.extend(["--blocked-by", ",".join(blockers)])
+        return cmd, body_text or ""
+
+    if platform == "gitlab":
+        cmd = [cli, "issue", "create", "--title", title, "--description", body_text or "", "--yes"]
+        if repo:
+            cmd.extend(["-R", repo])
+        if labels:
+            cmd.extend(["--label", ",".join(labels)])
+        return cmd, None
+
+    raise ValueError(f"Unsupported platform: {platform}")
+
+
+def _link_gitlab_blockers(cli: str, repo: str, issue_num: int, blocker_nums: list[int], cwd: Path) -> None:
+    if not blocker_nums or not repo:
+        return
+    encoded_repo = quote(repo, safe="")
+    for b_num in blocker_nums:
+        run_cmd(
+            [
+                cli,
+                "api",
+                "--method",
+                "POST",
+                f"projects/{encoded_repo}/issues/{issue_num}/links",
+                "-f",
+                f"target_project_id={repo}",
+                "-f",
+                f"target_issue_iid={b_num}",
+                "-f",
+                "link_type=is_blocked_by",
+            ],
+            cwd=cwd,
+            check=False,
+        )
+
+
+def _insert_marker_in_plan(plan_path: Path, anchor_line_prefix: str, marker: str) -> None:
+    """Insert marker line immediately after the matching line if not already present."""
+    text = plan_path.read_text(encoding="utf-8")
+    if marker in text:
+        return
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
+        if line.strip() == anchor_line_prefix.strip():
+            lines.insert(i + 1, marker)
+            plan_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            return
+    raise ValueError(f"Could not find anchor line {anchor_line_prefix!r} in {plan_path}")
+
+
+def format_ticket_issue_body(
+    ticket: dict[str, Any],
+    parent_num: int,
+    blocker_nums: list[int],
+) -> str:
+    """Build canonical issue body preserving Parent, Blocked by, and Touches headers."""
+    lines: list[str] = [f"Parent: #{parent_num}"]
+    if blocker_nums:
+        lines.append("Blocked by: " + ", ".join(f"#{n}" for n in blocker_nums))
+    else:
+        lines.append("Blocked by: none")
+    if ticket.get("touches"):
+        lines.append("Touches: " + ", ".join(ticket["touches"]))
+
+    raw = ticket["raw_body"]
+    # Strip duplicate metadata lines already rendered at top or marker comments.
+    cleaned_lines = []
+    for line in raw.splitlines():
+        s = line.strip()
+        if re.match(r"^<!--\s*bong-issue:.*-->$", s):
+            continue
+        if re.match(r"^(?:-\s*)?(?:Parent|Blocked\s*by|Touches|Labels):\s*", s, re.IGNORECASE):
+            continue
+        cleaned_lines.append(line)
+    body_rest = "\n".join(cleaned_lines).strip()
+    if body_rest:
+        lines.append("")
+        lines.append(body_rest)
+    return "\n".join(lines).strip() + "\n"
+
+
+def publish_plan(
+    plan_path: Path,
+    config: dict[str, Any],
+    repo_root: Path,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Publish a structured plan markdown file as parent spec + child tickets."""
+    verify_remote_lock(config, repo_root)
+    platform, cli, repo, _ = get_remote_spec(config)
+    parsed = parse_plan_markdown(plan_path.read_text(encoding="utf-8"))
+    ordered_tickets = topological_sort_tickets(parsed["tickets"])
+
+    id_to_num: dict[str, int] = {
+        t["id"]: t["issue_number"] for t in ordered_tickets if t.get("issue_number") is not None
+    }
+
+    parent_num = parsed["parent_issue"]
+    created_parent = False
+    if parent_num is None:
+        cmd, stdin_text = build_create_issue_cmd(
+            platform=platform,
+            cli=cli,
+            repo=repo,
+            title=parsed["title"],
+            labels=["spec"],
+            body_text=parsed["spec_body"],
+        )
+        if dry_run:
+            parent_num = 0
+        else:
+            proc = run_cmd(cmd, cwd=repo_root, input_text=stdin_text)
+            parent_num = parse_created_issue_number(platform, proc.stdout)
+            _insert_marker_in_plan(plan_path, f"# {parsed['title']}", f"<!-- bong-parent: #{parent_num} -->")
+            created_parent = True
+
+    results: list[dict[str, Any]] = []
+    simulated_num = 1
+    for ticket in ordered_tickets:
+        tid = ticket["id"]
+        if ticket.get("issue_number") is not None:
+            results.append({"id": tid, "issue_number": ticket["issue_number"], "status": "existing"})
+            continue
+
+        blocker_nums: list[int] = []
+        for dep in ticket.get("blocked_by", []):
+            dep_clean = dep.lstrip("#")
+            if dep in id_to_num:
+                blocker_nums.append(id_to_num[dep])
+            elif dep_clean.isdigit():
+                blocker_nums.append(int(dep_clean))
+
+        body_text = format_ticket_issue_body(ticket, parent_num, blocker_nums)
+        cmd, stdin_text = build_create_issue_cmd(
+            platform=platform,
+            cli=cli,
+            repo=repo,
+            title=f"[{tid}] {ticket['title']}",
+            labels=ticket["labels"],
+            parent_num=parent_num,
+            blocked_by_nums=blocker_nums,
+            body_text=body_text,
+        )
+        if dry_run:
+            fake_num = simulated_num
+            simulated_num += 1
+            id_to_num[tid] = fake_num
+            results.append({"id": tid, "cmd": cmd, "blocked_by": blocker_nums, "status": "dry-run"})
+            continue
+
+        proc = run_cmd(cmd, cwd=repo_root, input_text=stdin_text)
+        issue_num = parse_created_issue_number(platform, proc.stdout)
+        if platform == "gitlab" and blocker_nums:
+            _link_gitlab_blockers(cli, repo, issue_num, blocker_nums, repo_root)
+        id_to_num[tid] = issue_num
+        _insert_marker_in_plan(
+            plan_path,
+            f"### Ticket {tid}: {ticket['title']}",
+            f"<!-- bong-issue: #{issue_num} -->",
+        )
+        results.append({"id": tid, "issue_number": issue_num, "blocked_by": blocker_nums, "status": "created"})
+
+    return {
+        "parent_issue": parent_num,
+        "parent_created": created_parent,
+        "tickets": results,
+    }
+
+
+def _extract_labels(issue: dict[str, Any]) -> set[str]:
+    raw_labels = issue.get("labels") or []
+    out: set[str] = set()
+    for lbl in raw_labels:
+        if isinstance(lbl, str):
+            out.add(lbl.strip())
+        elif isinstance(lbl, dict) and "name" in lbl:
+            out.add(str(lbl["name"]).strip())
+    return out
+
+
+def _extract_parent_from_issue(issue: dict[str, Any]) -> int | None:
+    parent_obj = issue.get("parent")
+    if isinstance(parent_obj, dict) and "number" in parent_obj:
+        return int(parent_obj["number"])
+    if isinstance(parent_obj, int):
+        return parent_obj
+    body = str(issue.get("body") or issue.get("description") or "")
+    m = re.search(r"^Parent:\s*#?(\d+)\b", body, re.MULTILINE | re.IGNORECASE)
+    return int(m.group(1)) if m else None
+
+
+def _extract_blockers_from_issue(issue: dict[str, Any]) -> list[int]:
+    blockers: list[int] = []
+    for key in ("blockedBy", "blocked_by"):
+        for item in issue.get(key) or []:
+            if isinstance(item, dict) and "number" in item:
+                blockers.append(int(item["number"]))
+            elif isinstance(item, int):
+                blockers.append(item)
+    body = str(issue.get("body") or issue.get("description") or "")
+    m = re.search(r"^Blocked\s*by:\s*(.+)$", body, re.MULTILINE | re.IGNORECASE)
+    if m:
+        for tok in parse_csv_items(m.group(1)):
+            num_str = tok.lstrip("#")
+            if num_str.isdigit():
+                val = int(num_str)
+                if val not in blockers:
+                    blockers.append(val)
+    return blockers
+
+
+def _extract_touches_from_issue(issue: dict[str, Any]) -> list[str]:
+    body = str(issue.get("body") or issue.get("description") or "")
+    m = re.search(r"^Touches:\s*(.+)$", body, re.MULTILINE | re.IGNORECASE)
+    if not m:
+        return []
+    return [
+        p.strip().strip("`")
+        for p in m.group(1).split(",")
+        if p.strip() and p.strip().lower() not in {"none", "-"}
+    ]
+
+
+def _issue_num(issue: dict[str, Any]) -> int:
+    return int(issue.get("number") if issue.get("number") is not None else issue["iid"])
+
+
+def _issue_state(issue: dict[str, Any]) -> str:
+    return str(issue.get("state", "open")).strip().lower()
+
+
+def compute_ready_wave(
+    all_issues: list[dict[str, Any]],
+    parent_id: int,
+    max_workers: int = 3,
+) -> dict[str, Any]:
+    """Compute maximal conflict-free parallel wave for a parent spec issue."""
+    by_num = {_issue_num(iss): iss for iss in all_issues}
+    children = [iss for iss in all_issues if _extract_parent_from_issue(iss) == parent_id]
+    open_children = [iss for iss in children if _issue_state(iss) != "closed"]
+
+    needs_human: list[dict[str, Any]] = []
+    needs_grilling: list[dict[str, Any]] = []
+    in_progress: list[dict[str, Any]] = []
+    not_ready: list[dict[str, Any]] = []
+    waiting_on_blockers: list[dict[str, Any]] = []
+    ready_candidates: list[dict[str, Any]] = []
+
+    for iss in sorted(open_children, key=_issue_num):
+        num = _issue_num(iss)
+        labels = _extract_labels(iss)
+        touches = _extract_touches_from_issue(iss)
+        blockers = _extract_blockers_from_issue(iss)
+        entry = {
+            "number": num,
+            "title": iss.get("title", ""),
+            "labels": sorted(labels),
+            "touches": touches,
+            "blocked_by": blockers,
+        }
+
+        if "needs-human" in labels:
+            needs_human.append(entry)
+            continue
+        if "needs-grilling" in labels or "needs-triage" in labels:
+            needs_grilling.append(entry)
+            continue
+        if "in-progress" in labels or "in-review" in labels:
+            in_progress.append(entry)
+            continue
+        if "ready-for-agent" not in labels:
+            not_ready.append(entry)
+            continue
+
+        open_blockers = []
+        human_blockers = []
+        for b_num in blockers:
+            b_iss = by_num.get(b_num)
+            if b_iss is None or _issue_state(b_iss) != "closed":
+                open_blockers.append(b_num)
+                if b_iss is not None and "needs-human" in _extract_labels(b_iss):
+                    human_blockers.append(b_num)
+
+        if open_blockers:
+            entry["open_blockers"] = open_blockers
+            if human_blockers:
+                entry["blocked_by_human"] = human_blockers
+            waiting_on_blockers.append(entry)
+            continue
+
+        ready_candidates.append(entry)
+
+    wave: list[dict[str, Any]] = []
+    deferred_conflicts: list[dict[str, Any]] = []
+
+    # Active in-progress tickets also hold their Touches locks so a new wave cannot collide with them.
+    active_touches: list[list[str]] = [item["touches"] for item in in_progress]
+
+    for cand in ready_candidates:
+        conflicts_with_active = any(paths_conflict(cand["touches"], t) for t in active_touches)
+        conflicts_with_wave = any(paths_conflict(cand["touches"], picked["touches"]) for picked in wave)
+        if conflicts_with_active or conflicts_with_wave or len(wave) >= max_workers:
+            deferred_conflicts.append(cand)
+        else:
+            wave.append(cand)
+
+    return {
+        "parent": parent_id,
+        "all_children_closed": len(children) > 0 and len(open_children) == 0,
+        "total_children": len(children),
+        "open_children": len(open_children),
+        "max_workers": max_workers,
+        "wave": wave,
+        "deferred_conflicts": deferred_conflicts,
+        "waiting_on_blockers": waiting_on_blockers,
+        "needs_human": needs_human,
+        "needs_grilling": needs_grilling,
+        "in_progress": in_progress,
+        "not_ready": not_ready,
+    }
+
+
+def list_issues(config: dict[str, Any], repo_root: Path, state: str = "all", limit: int = 200) -> list[dict[str, Any]]:
+    """Fetch issues list JSON from gh, gt, or glab."""
+    platform, cli, repo, _ = get_remote_spec(config)
+    if platform == "github":
+        fields = "number,title,body,state,labels,blockedBy,parent,url"
+        cmd = [cli, "issue", "list", "--state", state, "--limit", str(limit), "--json", fields]
+        if repo:
+            cmd.extend(["-R", repo])
+        proc = run_cmd(cmd, cwd=repo_root)
+        return json.loads(proc.stdout or "[]")
+
+    if platform == "gitea":
+        fields = "number,title,body,state,labels,url"
+        cmd = [cli, "issue", "list", "--no-input", "--state", state, "--limit", str(limit), "--json", fields]
+        if repo:
+            cmd.extend(["-R", repo])
+        proc = run_cmd(cmd, cwd=repo_root)
+        return json.loads(proc.stdout or "[]")
+
+    if platform == "gitlab":
+        cmd = [cli, "issue", "list", "--output", "json", "--per-page", str(min(limit, 100))]
+        if state == "all":
+            cmd.append("--all")
+        elif state == "closed":
+            cmd.append("--closed")
+        if repo:
+            cmd.extend(["-R", repo])
+        proc = run_cmd(cmd, cwd=repo_root)
+        return json.loads(proc.stdout or "[]")
+
+    raise ValueError(f"Unsupported platform: {platform}")
+
+
+def list_triage_issues(all_issues: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Filter open issues needing triage or grilling."""
+    out: list[dict[str, Any]] = []
+    for iss in all_issues:
+        if _issue_state(iss) == "closed":
+            continue
+        labels = _extract_labels(iss)
+        if "needs-triage" in labels or "needs-grilling" in labels or not (labels & WORKFLOW_STATE_LABELS):
+            out.append(
+                {
+                    "number": _issue_num(iss),
+                    "title": iss.get("title", ""),
+                    "labels": sorted(labels),
+                    "url": iss.get("url") or iss.get("web_url", ""),
+                }
+            )
+    return sorted(out, key=lambda x: x["number"])
+
+
+def ticket_view(config: dict[str, Any], repo_root: Path, ticket_id: str) -> dict[str, Any]:
+    """Fetch single issue details JSON."""
+    platform, cli, repo, _ = get_remote_spec(config)
+    tid = ticket_id.lstrip("#")
+    if platform == "github":
+        cmd = [cli, "issue", "view", tid, "--comments", "--json", "number,title,body,state,labels,blockedBy,parent,comments,url"]
+    elif platform == "gitea":
+        cmd = [cli, "issue", "view", tid, "--no-input", "--comments", "--json", "number,title,body,state,labels,blocked_by,comments,url"]
+    else:
+        cmd = [cli, "issue", "view", tid, "--comments", "--output", "json"]
+    if repo:
+        cmd.extend(["-R", repo])
+    proc = run_cmd(cmd, cwd=repo_root)
+    return json.loads(proc.stdout or "{}")
+
+
+def ticket_label(
+    config: dict[str, Any],
+    repo_root: Path,
+    ticket_id: str,
+    add_labels: list[str],
+    remove_labels: list[str],
+) -> dict[str, Any]:
+    """Add or remove labels on an issue."""
+    verify_remote_lock(config, repo_root)
+    platform, cli, repo, _ = get_remote_spec(config)
+    tid = ticket_id.lstrip("#")
+    if not add_labels and not remove_labels:
+        raise ValueError("Provide at least one --add or --remove label.")
+
+    if platform == "github":
+        cmd = [cli, "issue", "edit", tid]
+        for lbl in add_labels:
+            cmd.extend(["--add-label", lbl])
+        for lbl in remove_labels:
+            cmd.extend(["--remove-label", lbl])
+    elif platform == "gitea":
+        cmd = [cli, "issue", "edit", tid, "--no-input"]
+        for lbl in add_labels:
+            cmd.extend(["--add-label", lbl])
+        for lbl in remove_labels:
+            cmd.extend(["--remove-label", lbl])
+    else:
+        cmd = [cli, "issue", "update", tid]
+        if add_labels:
+            cmd.extend(["--label", ",".join(add_labels)])
+        if remove_labels:
+            cmd.extend(["--unlabel", ",".join(remove_labels)])
+    if repo:
+        cmd.extend(["-R", repo])
+    run_cmd(cmd, cwd=repo_root)
+    return {"ticket": int(tid), "added": add_labels, "removed": remove_labels}
+
+
+def _read_text_arg(body: str | None, body_file: str | None) -> str:
+    if body is not None:
+        return body
+    if body_file is not None:
+        return Path(body_file).read_text(encoding="utf-8")
+    return ""
+
+
+def ticket_comment(config: dict[str, Any], repo_root: Path, ticket_id: str, body_text: str) -> dict[str, Any]:
+    """Post a comment to an issue."""
+    verify_remote_lock(config, repo_root)
+    platform, cli, repo, _ = get_remote_spec(config)
+    tid = ticket_id.lstrip("#")
+    if platform == "github":
+        cmd = [cli, "issue", "comment", tid, "--body-file", "-"]
+        if repo:
+            cmd.extend(["-R", repo])
+        run_cmd(cmd, cwd=repo_root, input_text=body_text)
+    elif platform == "gitea":
+        cmd = [cli, "issue", "comment", tid, "--no-input", "--body-file", "-"]
+        if repo:
+            cmd.extend(["-R", repo])
+        run_cmd(cmd, cwd=repo_root, input_text=body_text)
+    else:
+        cmd = [cli, "issue", "note", tid, "--message", body_text]
+        if repo:
+            cmd.extend(["-R", repo])
+        run_cmd(cmd, cwd=repo_root)
+    return {"ticket": int(tid), "commented": True}
+
+
+def ticket_close(
+    config: dict[str, Any],
+    repo_root: Path,
+    ticket_id: str,
+    verified: bool,
+    comment_text: str = "",
+) -> dict[str, Any]:
+    """Close an issue ONLY when --verified is explicitly asserted."""
+    if not verified:
+        raise ValueError("Refusing to close ticket without --verified flag after passing checks and bong-review.")
+    verify_remote_lock(config, repo_root)
+    platform, cli, repo, _ = get_remote_spec(config)
+    tid = ticket_id.lstrip("#")
+
+    if comment_text:
+        ticket_comment(config, repo_root, tid, comment_text)
+
+    if platform == "github":
+        cmd = [cli, "issue", "close", tid]
+    elif platform == "gitea":
+        cmd = [cli, "issue", "close", tid, "--no-input"]
+    else:
+        cmd = [cli, "issue", "close", tid]
+    if repo:
+        cmd.extend(["-R", repo])
+    run_cmd(cmd, cwd=repo_root)
+    return {"ticket": int(tid), "closed": True, "verified": True}
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="bong-skills issue tracker CLI (gh / gt / glab)")
+    parser.add_argument("--config", default=DEFAULT_CONFIG_PATH, help="Path to .bong/config.json")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    sub.add_parser("verify", help="Verify git origin remote lock and tracker CLI authentication")
+    sub.add_parser("ensure-labels", help="Create or update standard bong-skills labels")
+
+    p_pub = sub.add_parser("publish-plan", help="Publish a spec plan markdown file as parent + child issues")
+    p_pub.add_argument("plan_path", help="Path to docs/plans/YYYY-MM-DD-topic.md")
+    p_pub.add_argument("--dry-run", action="store_true", help="Print commands without creating issues")
+
+    p_wave = sub.add_parser("ready-wave", help="Compute next conflict-free parallel ticket wave for a parent spec")
+    p_wave.add_argument("--parent", type=int, required=True, help="Parent spec issue number")
+    p_wave.add_argument("--max-workers", type=int, default=None, help="Override runtime.max_parallel_workers")
+
+    sub.add_parser("list-triage", help="List open issues needing triage or grilling")
+
+    p_view = sub.add_parser("ticket-view", help="View issue details and comments as JSON")
+    p_view.add_argument("ticket_id", help="Issue number")
+
+    p_lbl = sub.add_parser("ticket-label", help="Add/remove labels on an issue")
+    p_lbl.add_argument("ticket_id", help="Issue number")
+    p_lbl.add_argument("--add", nargs="*", default=[], help="Labels to add")
+    p_lbl.add_argument("--remove", nargs="*", default=[], help="Labels to remove")
+
+    p_cmt = sub.add_parser("ticket-comment", help="Add a comment to an issue")
+    p_cmt.add_argument("ticket_id", help="Issue number")
+    p_cmt.add_argument("--body", default=None, help="Comment body text")
+    p_cmt.add_argument("--body-file", default=None, help="File containing comment body")
+
+    p_cls = sub.add_parser("ticket-close", help="Close a verified ticket (requires --verified)")
+    p_cls.add_argument("ticket_id", help="Issue number")
+    p_cls.add_argument("--verified", action="store_true", help="Confirm checks and bong-review passed")
+    p_cls.add_argument("--comment", default=None, help="Optional closing comment")
+    p_cls.add_argument("--comment-file", default=None, help="File containing closing comment")
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    repo_root = find_repo_root()
+    try:
+        config = load_config(args.config, repo_root=repo_root)
+        if args.command == "verify":
+            out = verify_tracker_auth(config, repo_root)
+        elif args.command == "ensure-labels":
+            out = {"ensured_labels": ensure_labels(config, repo_root)}
+        elif args.command == "publish-plan":
+            plan_file = Path(args.plan_path)
+            if not plan_file.is_absolute():
+                plan_file = (repo_root / plan_file).resolve()
+            out = publish_plan(plan_file, config, repo_root, dry_run=args.dry_run)
+        elif args.command == "ready-wave":
+            verify_remote_lock(config, repo_root)
+            runtime_cfg = config.get("runtime") or {}
+            max_workers = args.max_workers or int(runtime_cfg.get("max_parallel_workers", 3))
+            issues = list_issues(config, repo_root, state="all")
+            out = compute_ready_wave(issues, args.parent, max_workers=max_workers)
+        elif args.command == "list-triage":
+            verify_remote_lock(config, repo_root)
+            issues = list_issues(config, repo_root, state="open")
+            out = {"triage": list_triage_issues(issues)}
+        elif args.command == "ticket-view":
+            verify_remote_lock(config, repo_root)
+            out = ticket_view(config, repo_root, args.ticket_id)
+        elif args.command == "ticket-label":
+            out = ticket_label(config, repo_root, args.ticket_id, args.add, args.remove)
+        elif args.command == "ticket-comment":
+            text = _read_text_arg(args.body, args.body_file)
+            if not text.strip():
+                raise ValueError("Provide --body or --body-file with non-empty text.")
+            out = ticket_comment(config, repo_root, args.ticket_id, text)
+        elif args.command == "ticket-close":
+            text = _read_text_arg(args.comment, args.comment_file)
+            out = ticket_close(config, repo_root, args.ticket_id, args.verified, comment_text=text)
+        else:
+            parser.error(f"Unknown command: {args.command}")
+            return 2
+
+        print(json.dumps(out, indent=2))
+        return 0
+    except Exception as exc:
+        print(json.dumps({"error": str(exc)}), file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

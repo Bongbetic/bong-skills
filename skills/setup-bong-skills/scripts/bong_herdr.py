@@ -1,0 +1,583 @@
+#!/usr/bin/env python3
+"""Herdr TUI multi-pane orchestrator and failure/Advisor escalation manager."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from bong_common import (
+    DEFAULT_CONFIG_PATH,
+    DEFAULT_STATE_PATH,
+    find_repo_root,
+    load_config,
+    load_state,
+    run_cmd,
+    save_state,
+)
+
+
+def build_agent_args(
+    kind: str,
+    model: str | None = None,
+    effort: str | None = None,
+    extra_args: list[str] | None = None,
+) -> list[str]:
+    """Translate role (kind, model, effort, extra_args) into CLI flags."""
+    k = (kind or "").strip().lower()
+    args: list[str] = []
+    if k == "claude":
+        if model:
+            args.extend(["--model", str(model)])
+        if effort:
+            args.extend(["--effort", str(effort)])
+    elif k == "codex":
+        if model:
+            args.extend(["-m", str(model)])
+        if effort:
+            args.extend(["-c", f"model_reasoning_effort={effort}"])
+    elif k == "opencode":
+        if model:
+            args.extend(["-m", str(model)])
+    else:
+        if model:
+            args.extend(["--model", str(model)])
+
+    for item in extra_args or []:
+        if str(item).strip():
+            args.append(str(item))
+    return args
+
+
+def _parse_json_output(stdout: str) -> dict[str, Any]:
+    text = (stdout or "").strip()
+    if not text:
+        return {}
+    return json.loads(text)
+
+
+def _extract_agent_state(payload: dict[str, Any]) -> str:
+    result = payload.get("result") if isinstance(payload.get("result"), dict) else payload
+    if isinstance(result, dict):
+        agent_obj = result.get("agent") if isinstance(result.get("agent"), dict) else result
+        for key in ("state", "status"):
+            val = agent_obj.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip().lower()
+    return "unknown"
+
+
+def _extract_pane_id(payload: dict[str, Any]) -> str:
+    result = payload.get("result") if isinstance(payload.get("result"), dict) else payload
+    if isinstance(result, dict):
+        pane = result.get("pane") if isinstance(result.get("pane"), dict) else result
+        pid = pane.get("pane_id") or pane.get("id")
+        if isinstance(pid, str) and pid.strip():
+            return pid.strip()
+    raise ValueError(f"Could not extract pane_id from herdr output: {payload!r}")
+
+
+def _choose_split_direction(layout_payload: dict[str, Any]) -> str:
+    result = layout_payload.get("result") if isinstance(layout_payload.get("result"), dict) else layout_payload
+    if isinstance(result, dict):
+        target = result.get("layout") if isinstance(result.get("layout"), dict) else result
+        if isinstance(target.get("pane"), dict):
+            target = target["pane"]
+        cols = target.get("cols") or target.get("width")
+        rows = target.get("rows") or target.get("height")
+        if isinstance(cols, (int, float)) and isinstance(rows, (int, float)) and rows > 0:
+            # Terminal cells are ~2x taller than wide, so cols >= rows * 2 feels wider visually.
+            return "right" if cols >= rows * 2 else "down"
+    return "right"
+
+
+def check_herdr_env(repo_root: Path) -> dict[str, Any]:
+    """Verify running inside Herdr (HERDR_ENV=1) and query herdr status."""
+    if os.environ.get("HERDR_ENV", "") != "1":
+        raise RuntimeError(
+            "Not running inside a Herdr-managed pane (HERDR_ENV != 1). "
+            "Launch inside Herdr or set runtime.mode to 'subagents' or 'single'."
+        )
+    proc = run_cmd(["herdr", "status"], cwd=repo_root)
+    return {
+        "herdr_env": True,
+        "workspace_id": os.environ.get("HERDR_WORKSPACE_ID", ""),
+        "tab_id": os.environ.get("HERDR_TAB_ID", ""),
+        "pane_id": os.environ.get("HERDR_PANE_ID", ""),
+        "status_output": proc.stdout.strip(),
+    }
+
+
+def _resolve_role_config(config: dict[str, Any], role: str) -> dict[str, Any]:
+    roles = config.get("roles") or {}
+    if role not in roles or not isinstance(roles[role], dict):
+        raise ValueError(f"Role '{role}' is not defined in config.roles.")
+    return roles[role]
+
+
+def spawn_agent_pane(
+    config: dict[str, Any],
+    role: str,
+    name: str | None = None,
+    cwd: Path | None = None,
+    state_path: str = DEFAULT_STATE_PATH,
+    repo_root: Path | None = None,
+) -> dict[str, Any]:
+    """Spawn (or reuse) a Herdr sibling pane running the configured role agent."""
+    root = repo_root or find_repo_root()
+    check_herdr_env(root)
+    role_cfg = _resolve_role_config(config, role)
+    if role == "advisor" and not role_cfg.get("enabled", True):
+        raise RuntimeError("Advisor role is disabled in .bong/config.json.")
+
+    agent_name = (name or role).strip().lower()
+    target_cwd = (cwd or root).resolve()
+    state = load_state(state_path, root)
+
+    # Reuse existing tracked pane if still alive in Herdr.
+    existing = state["panes"].get(agent_name)
+    if isinstance(existing, dict) and existing.get("pane_id"):
+        probe = run_cmd(["herdr", "agent", "get", agent_name], cwd=root, check=False)
+        if probe.returncode == 0:
+            info = _parse_json_output(probe.stdout)
+            lifecycle = _extract_agent_state(info)
+            if lifecycle in {"idle", "done", "working", "blocked"}:
+                return {
+                    "status": "reused",
+                    "agent": agent_name,
+                    "role": role,
+                    "pane_id": existing["pane_id"],
+                    "lifecycle": lifecycle,
+                    "cwd": existing.get("cwd", str(target_cwd)),
+                }
+
+    caller_pane = os.environ.get("HERDR_PANE_ID", "")
+    layout_cmd = ["herdr", "pane", "layout"]
+    if caller_pane:
+        layout_cmd.extend(["--pane", caller_pane])
+    else:
+        layout_cmd.append("--current")
+    layout_proc = run_cmd(layout_cmd, cwd=root, check=False)
+    layout_json = _parse_json_output(layout_proc.stdout) if layout_proc.returncode == 0 else {}
+    direction = _choose_split_direction(layout_json)
+
+    split_proc = run_cmd(
+        [
+            "herdr",
+            "pane",
+            "split",
+            "--current",
+            "--direction",
+            direction,
+            "--cwd",
+            str(target_cwd),
+            "--no-focus",
+        ],
+        cwd=root,
+    )
+    pane_id = _extract_pane_id(_parse_json_output(split_proc.stdout))
+
+    kind = str(role_cfg.get("agent", "")).strip()
+    if not kind:
+        raise ValueError(f"Role '{role}' missing 'agent' kind in config.roles.")
+    agent_flags = build_agent_args(
+        kind=kind,
+        model=role_cfg.get("model"),
+        effort=role_cfg.get("effort"),
+        extra_args=role_cfg.get("extra_args"),
+    )
+
+    start_cmd = ["herdr", "agent", "start", agent_name, "--kind", kind, "--pane", pane_id]
+    if agent_flags:
+        start_cmd.append("--")
+        start_cmd.extend(agent_flags)
+    run_cmd(start_cmd, cwd=root)
+
+    state["panes"][agent_name] = {
+        "pane_id": pane_id,
+        "role": role,
+        "kind": kind,
+        "model": role_cfg.get("model", ""),
+        "effort": role_cfg.get("effort", ""),
+        "cwd": str(target_cwd),
+    }
+    save_state(state, state_path, root)
+
+    return {
+        "status": "spawned",
+        "agent": agent_name,
+        "role": role,
+        "kind": kind,
+        "pane_id": pane_id,
+        "direction": direction,
+        "cwd": str(target_cwd),
+    }
+
+
+def ask_agent_pane(
+    agent_name: str,
+    prompt_text: str,
+    handoff_path: Path | None = None,
+    timeout_ms: int = 300000,
+    repo_root: Path | None = None,
+) -> dict[str, Any]:
+    """Send prompt to an active Herdr agent pane after guarding against blocked UI state."""
+    root = repo_root or find_repo_root()
+    check_herdr_env(root)
+
+    get_proc = run_cmd(["herdr", "agent", "get", agent_name], cwd=root)
+    info = _parse_json_output(get_proc.stdout)
+    lifecycle = _extract_agent_state(info)
+    if lifecycle == "blocked":
+        read_proc = run_cmd(
+            ["herdr", "agent", "read", agent_name, "--source", "recent-unwrapped", "--lines", "80"],
+            cwd=root,
+            check=False,
+        )
+        return {
+            "status": "blocked",
+            "agent": agent_name,
+            "message": "Target agent is waiting at an approval or question prompt. Surface to human before sending input.",
+            "terminal_output": read_proc.stdout,
+        }
+
+    run_cmd(
+        ["herdr", "agent", "prompt", agent_name, prompt_text, "--wait", "--timeout", str(timeout_ms)],
+        cwd=root,
+    )
+    read_proc = run_cmd(
+        ["herdr", "agent", "read", agent_name, "--source", "recent-unwrapped", "--lines", "160"],
+        cwd=root,
+    )
+
+    handoff_content = ""
+    if handoff_path is not None and handoff_path.exists():
+        handoff_content = handoff_path.read_text(encoding="utf-8")
+
+    return {
+        "status": "ok",
+        "agent": agent_name,
+        "terminal_output": read_proc.stdout,
+        "handoff_path": str(handoff_path) if handoff_path else "",
+        "handoff_content": handoff_content,
+    }
+
+
+def record_failure(
+    config: dict[str, Any],
+    ticket_id: str,
+    reason: str,
+    state_path: str = DEFAULT_STATE_PATH,
+    repo_root: Path | None = None,
+) -> dict[str, Any]:
+    """Record a failed attempt on ticket_id and return Advisor / Human escalation flags."""
+    root = repo_root or find_repo_root()
+    state = load_state(state_path, root)
+    key = str(ticket_id).lstrip("#")
+
+    advisor_cfg = (config.get("roles") or {}).get("advisor") or {}
+    advisor_enabled = bool(advisor_cfg.get("enabled", False))
+    trigger_after = int(advisor_cfg.get("trigger_after_failures", 3))
+    max_post_retries = int(advisor_cfg.get("max_post_advisor_retries", 2))
+
+    entry = state["tickets"].setdefault(
+        key,
+        {
+            "consecutive_failures": 0,
+            "advisor_consultations": 0,
+            "post_advisor_failures": 0,
+            "history": [],
+        },
+    )
+    entry["consecutive_failures"] += 1
+    if entry["advisor_consultations"] > 0:
+        entry["post_advisor_failures"] += 1
+
+    entry["history"].append(
+        {
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "reason": reason.strip(),
+        }
+    )
+    save_state(state, state_path, root)
+
+    advisor_required = (
+        advisor_enabled
+        and entry["consecutive_failures"] > trigger_after
+        and entry["advisor_consultations"] == 0
+    )
+    if advisor_enabled:
+        human_required = (
+            entry["advisor_consultations"] > 0
+            and entry["post_advisor_failures"] >= max_post_retries
+        )
+    else:
+        human_required = entry["consecutive_failures"] > trigger_after
+
+    return {
+        "ticket_id": key,
+        "consecutive_failures": entry["consecutive_failures"],
+        "trigger_after_failures": trigger_after,
+        "advisor_enabled": advisor_enabled,
+        "advisor_consultations": entry["advisor_consultations"],
+        "post_advisor_failures": entry["post_advisor_failures"],
+        "max_post_advisor_retries": max_post_retries,
+        "advisor_required": advisor_required,
+        "human_escalation_required": human_required,
+    }
+
+
+def reset_failures(
+    ticket_id: str,
+    state_path: str = DEFAULT_STATE_PATH,
+    repo_root: Path | None = None,
+) -> dict[str, Any]:
+    """Clear failure tracking state for a passed ticket."""
+    root = repo_root or find_repo_root()
+    state = load_state(state_path, root)
+    key = str(ticket_id).lstrip("#")
+    existed = key in state["tickets"]
+    state["tickets"].pop(key, None)
+    save_state(state, state_path, root)
+    return {"ticket_id": key, "reset": True, "had_history": existed}
+
+
+def escalate_to_advisor(
+    config: dict[str, Any],
+    ticket_id: str,
+    log_file: Path,
+    handoff_path: Path | None = None,
+    timeout_ms: int = 300000,
+    force: bool = False,
+    state_path: str = DEFAULT_STATE_PATH,
+    repo_root: Path | None = None,
+) -> dict[str, Any]:
+    """Consult Advisor role after >3 failures (lazy Herdr spawn or handoff brief)."""
+    root = repo_root or find_repo_root()
+    state = load_state(state_path, root)
+    key = str(ticket_id).lstrip("#")
+    advisor_cfg = (config.get("roles") or {}).get("advisor") or {}
+    if not advisor_cfg.get("enabled", False):
+        raise RuntimeError("Advisor role is disabled in .bong/config.json.")
+
+    trigger_after = int(advisor_cfg.get("trigger_after_failures", 3))
+    max_post_retries = int(advisor_cfg.get("max_post_advisor_retries", 2))
+    entry = state["tickets"].get(key) or {
+        "consecutive_failures": 0,
+        "advisor_consultations": 0,
+        "post_advisor_failures": 0,
+        "history": [],
+    }
+
+    if not force and entry["consecutive_failures"] <= trigger_after:
+        raise RuntimeError(
+            f"Ticket #{key} has {entry['consecutive_failures']} failures; "
+            f"Advisor triggers only after >{trigger_after} failures."
+        )
+
+    if entry["advisor_consultations"] > 0 and entry["post_advisor_failures"] >= max_post_retries:
+        return {
+            "status": "human_escalation_required",
+            "ticket_id": key,
+            "message": (
+                f"Ticket #{key} reached max post-Advisor retries ({max_post_retries}). "
+                "Stop autonomous retries and escalate to the user."
+            ),
+        }
+
+    log_text = log_file.read_text(encoding="utf-8") if log_file.exists() else ""
+    out_handoff = handoff_path or (root / ".bong" / "handoffs" / f"ticket-{key}-advisor.md")
+    out_handoff.parent.mkdir(parents=True, exist_ok=True)
+
+    prompt = (
+        f"Advisor consultation for ticket #{key} after {entry['consecutive_failures']} consecutive failures.\n"
+        f"Inspect the failure log below, current git diff, and docs/context.md.\n"
+        f"Do NOT implement production edits yourself. Write a concrete root-cause diagnosis and step-by-step "
+        f"fix plan to {out_handoff} and reply with the path.\n\n"
+        f"--- FAILURE LOG ---\n{log_text}\n"
+    )
+
+    runtime_mode = str((config.get("runtime") or {}).get("mode", "subagents")).lower()
+    if runtime_mode == "herdr":
+        spawn_info = spawn_agent_pane(config, "advisor", name="advisor", cwd=root, state_path=state_path, repo_root=root)
+        ask_res = ask_agent_pane("advisor", prompt, handoff_path=out_handoff, timeout_ms=timeout_ms, repo_root=root)
+        result: dict[str, Any] = {
+            "status": "escalated" if ask_res["status"] == "ok" else ask_res["status"],
+            "mode": "herdr",
+            "ticket_id": key,
+            "spawn": spawn_info,
+            "response": ask_res,
+            "handoff_path": str(out_handoff),
+        }
+    else:
+        brief_path = root / ".bong" / "handoffs" / f"ticket-{key}-advisor-brief.md"
+        brief_path.write_text(prompt, encoding="utf-8")
+        result = {
+            "status": "brief_ready",
+            "mode": runtime_mode,
+            "ticket_id": key,
+            "advisor_role": advisor_cfg,
+            "brief_path": str(brief_path),
+            "handoff_path": str(out_handoff),
+        }
+
+    entry["advisor_consultations"] += 1
+    entry["post_advisor_failures"] = 0
+    state["tickets"][key] = entry
+    save_state(state, state_path, root)
+    return result
+
+
+def stop_panes(
+    name: str | None = None,
+    stop_all: bool = False,
+    state_path: str = DEFAULT_STATE_PATH,
+    repo_root: Path | None = None,
+) -> dict[str, Any]:
+    """Close only Herdr panes recorded in .bong/state.json."""
+    root = repo_root or find_repo_root()
+    state = load_state(state_path, root)
+    panes = state["panes"]
+
+    if not stop_all and not name:
+        raise ValueError("Specify --name <agent> or --all.")
+
+    targets = list(panes.keys()) if stop_all else [name.strip().lower()]  # type: ignore[union-attr]
+    closed: list[dict[str, str]] = []
+    for agent_name in targets:
+        rec = panes.get(agent_name)
+        if not isinstance(rec, dict) or not rec.get("pane_id"):
+            continue
+        pane_id = rec["pane_id"]
+        run_cmd(["herdr", "pane", "close", pane_id], cwd=root, check=False)
+        panes.pop(agent_name, None)
+        closed.append({"agent": agent_name, "pane_id": pane_id})
+
+    save_state(state, state_path, root)
+    return {"closed": closed}
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="bong-skills Herdr TUI and Advisor escalation CLI")
+    parser.add_argument("--config", default=DEFAULT_CONFIG_PATH, help="Path to .bong/config.json")
+    parser.add_argument("--state", default=DEFAULT_STATE_PATH, help="Path to .bong/state.json")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    sub.add_parser("check", help="Check HERDR_ENV=1 and Herdr session status")
+
+    p_spawn = sub.add_parser("spawn", help="Spawn or reuse a Herdr sibling pane for a configured role")
+    p_spawn.add_argument("role", choices=["orchestrator", "worker", "researcher", "advisor"])
+    p_spawn.add_argument("--name", default=None, help="Unique Herdr agent name (defaults to role)")
+    p_spawn.add_argument("--cwd", default=None, help="Working directory for the pane")
+
+    p_ask = sub.add_parser("ask", help="Prompt a live Herdr agent pane and wait for settled output")
+    p_ask.add_argument("name", help="Live Herdr agent name")
+    p_ask.add_argument("--prompt", default=None, help="Prompt text")
+    p_ask.add_argument("--prompt-file", default=None, help="File containing prompt text")
+    p_ask.add_argument("--handoff", default=None, help="Expected handoff markdown path to read")
+    p_ask.add_argument("--timeout", type=int, default=300000, help="Wait timeout in milliseconds")
+
+    p_rec = sub.add_parser("record-failure", help="Record a consecutive ticket failure")
+    p_rec.add_argument("ticket_id", help="Ticket issue number")
+    p_rec.add_argument("--reason", required=True, help="Failure summary")
+
+    p_rst = sub.add_parser("reset-failures", help="Clear failure counter for a ticket")
+    p_rst.add_argument("ticket_id", help="Ticket issue number")
+
+    p_esc = sub.add_parser("escalate", help="Escalate ticket to Advisor after >3 consecutive failures")
+    p_esc.add_argument("ticket_id", help="Ticket issue number")
+    p_esc.add_argument("--log-file", required=True, help="File with failure logs and diff")
+    p_esc.add_argument("--handoff", default=None, help="Output path for Advisor plan")
+    p_esc.add_argument("--timeout", type=int, default=300000, help="Wait timeout in milliseconds")
+    p_esc.add_argument("--force", action="store_true", help="Escalate even below threshold")
+
+    sub.add_parser("status", help="Show tracked Herdr panes and ticket failure counts")
+
+    p_stop = sub.add_parser("stop", help="Close tracked Herdr panes created by bong-skills")
+    p_stop.add_argument("--name", default=None, help="Specific agent pane to close")
+    p_stop.add_argument("--all", action="store_true", help="Close all tracked panes")
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    repo_root = find_repo_root()
+    try:
+        if args.command == "check":
+            out = check_herdr_env(repo_root)
+        elif args.command == "status":
+            out = load_state(args.state, repo_root)
+        elif args.command == "reset-failures":
+            out = reset_failures(args.ticket_id, state_path=args.state, repo_root=repo_root)
+        elif args.command == "stop":
+            out = stop_panes(name=args.name, stop_all=args.all, state_path=args.state, repo_root=repo_root)
+        else:
+            config = load_config(args.config, repo_root=repo_root)
+            if args.command == "spawn":
+                cwd = Path(args.cwd).resolve() if args.cwd else None
+                out = spawn_agent_pane(
+                    config,
+                    args.role,
+                    name=args.name,
+                    cwd=cwd,
+                    state_path=args.state,
+                    repo_root=repo_root,
+                )
+            elif args.command == "ask":
+                prompt = args.prompt
+                if prompt is None and args.prompt_file:
+                    prompt = Path(args.prompt_file).read_text(encoding="utf-8")
+                if not prompt:
+                    raise ValueError("Provide --prompt or --prompt-file.")
+                handoff = Path(args.handoff) if args.handoff else None
+                out = ask_agent_pane(
+                    args.name,
+                    prompt,
+                    handoff_path=handoff,
+                    timeout_ms=args.timeout,
+                    repo_root=repo_root,
+                )
+            elif args.command == "record-failure":
+                out = record_failure(
+                    config,
+                    args.ticket_id,
+                    args.reason,
+                    state_path=args.state,
+                    repo_root=repo_root,
+                )
+            elif args.command == "escalate":
+                handoff = Path(args.handoff) if args.handoff else None
+                out = escalate_to_advisor(
+                    config,
+                    args.ticket_id,
+                    Path(args.log_file),
+                    handoff_path=handoff,
+                    timeout_ms=args.timeout,
+                    force=args.force,
+                    state_path=args.state,
+                    repo_root=repo_root,
+                )
+            else:
+                parser.error(f"Unknown command: {args.command}")
+                return 2
+
+        print(json.dumps(out, indent=2))
+        return 0
+    except Exception as exc:
+        print(json.dumps({"error": str(exc)}), file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
