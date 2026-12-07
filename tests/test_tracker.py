@@ -422,6 +422,17 @@ class TestPublishMarkers(unittest.TestCase):
         self.assertFalse(second["parent_created"])
         self.assertEqual(_create_count(fake), creates_after_first)
 
+    def test_marker_goes_after_the_real_heading_not_after_a_fenced_copy(self) -> None:
+        text = "# Lint Plan\n\n## Tickets\n\n```markdown\n### Ticket T1: Example\n```\n\n" + ticket_block("T1")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "plan.md"
+            path.write_text(text, encoding="utf-8")
+            bong_tracker._insert_marker_after_heading(
+                path, bong_tracker.TICKET_HEADING_RE, "T1", "<!-- bong-issue: #101 -->"
+            )
+            lines = path.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(lines[lines.index("<!-- bong-issue: #101 -->") - 1], "### Ticket T1: Title T1")
+
 
 class TestReadyWaveBuckets(unittest.TestCase):
     def test_blocked_ticket_is_reported_and_keeps_its_touches_locked(self) -> None:
@@ -827,6 +838,100 @@ class TestPlanLint(unittest.TestCase):
                 self.assertEqual(result["errors"], [])
                 self.assertEqual(_codes(result["warnings"]), [code])
 
+    def test_fenced_title_and_parent_marker_are_ignored(self) -> None:
+        text = (
+            "```markdown\n# Example Title\n<!-- bong-parent: #99 -->\n```\n\n"
+            "# Real Title\n\n## Tickets\n\n" + ticket_block("T1")
+        )
+        parsed = bong_tracker.parse_plan_markdown(text)
+        self.assertEqual(parsed["title"], "Real Title")
+        self.assertIsNone(parsed["parent_issue"])
+
+    def test_real_ticket_keeps_its_fenced_block_in_the_body(self) -> None:
+        text = (
+            "# Lint Plan\n\n## Tickets\n\n"
+            "### Ticket T1: Title T1\n"
+            "- Labels: ticket, ready-for-agent\n"
+            "- Blocked by: none\n"
+            "- Touches: src/a.py\n"
+            "- Verification: pytest tests/test_a.py\n\n"
+            "**Scope**\n"
+            "- Example of a plan entry:\n"
+            "```markdown\n"
+            "### Ticket T9: Example\n"
+            "- Touches: example/only.py\n"
+            "<!-- bong-issue: #9 -->\n"
+            "```\n\n"
+            "**Acceptance Criteria**\n"
+            "- [ ] Works\n"
+        )
+        self.assertEqual(bong_tracker.lint_plan(text), {"status": "ok", "tickets": 1, "errors": [], "warnings": []})
+        ticket = bong_tracker.parse_plan_markdown(text)["tickets"][0]
+        self.assertEqual(ticket["touches"], ["src/a.py"])
+        self.assertIsNone(ticket["issue_number"])
+        body = bong_tracker.format_ticket_issue_body(ticket, 1, [])
+        self.assertEqual(
+            body,
+            "Parent: #1\nBlocked by: none\nTouches: src/a.py\n\n- Verification: pytest tests/test_a.py\n\n"
+            "**Scope**\n- Example of a plan entry:\n```markdown\n### Ticket T9: Example\n"
+            "- Touches: example/only.py\n<!-- bong-issue: #9 -->\n```\n\n"
+            "**Acceptance Criteria**\n- [ ] Works\n",
+        )
+
+    def test_two_ticket_blocker_cycle_is_reported_once_and_names_both(self) -> None:
+        text = plan_with(ticket_block("T1", blocked_by="T2"), ticket_block("T2", blocked_by="T1"))
+        result = bong_tracker.lint_plan(text)
+        self.assertEqual(result["status"], "fail")
+        self.assertEqual(_codes(result["errors"]), ["blocker-cycle"])
+        self.assertEqual(
+            result["errors"],
+            [
+                {
+                    "ticket": "T1",
+                    "line": text.splitlines().index("- Blocked by: T2") + 1,
+                    "code": "blocker-cycle",
+                    "message": "blocker cycle: T1 is blocked by T2, T2 is blocked by T1; "
+                    "the tickets cannot be ordered for publishing",
+                }
+            ],
+        )
+
+    def test_self_blocker_is_a_cycle(self) -> None:
+        result = bong_tracker.lint_plan(plan_with(ticket_block("T1", blocked_by="T1")))
+        self.assertEqual(result["status"], "fail")
+        self.assertEqual(_codes(result["errors"]), ["blocker-cycle"])
+        self.assertEqual(
+            result["errors"][0]["message"],
+            "blocker cycle: T1 is blocked by T1; the tickets cannot be ordered for publishing",
+        )
+
+    def test_cycle_names_only_its_tickets_not_one_that_waits_on_it(self) -> None:
+        text = plan_with(
+            ticket_block("T1", blocked_by="T3"),
+            ticket_block("T2", blocked_by="T3"),
+            ticket_block("T3", blocked_by="T2"),
+        )
+        lines = text.splitlines()
+        t2_blocked_by_line = lines.index("- Blocked by: T3", lines.index("### Ticket T2: Title T2")) + 1
+        result = bong_tracker.lint_plan(text)
+        self.assertEqual(result["status"], "fail")
+        self.assertEqual(
+            result["errors"],
+            [
+                {
+                    "ticket": "T2",
+                    "line": t2_blocked_by_line,
+                    "code": "blocker-cycle",
+                    "message": "blocker cycle: T2 is blocked by T3, T3 is blocked by T2; "
+                    "the tickets cannot be ordered for publishing",
+                }
+            ],
+        )
+
+    def test_chain_of_three_blockers_lints_clean(self) -> None:
+        text = plan_with(ticket_block("T1"), ticket_block("T2", blocked_by="T1"), ticket_block("T3", blocked_by="T2"))
+        self.assertEqual(bong_tracker.lint_plan(text), {"status": "ok", "tickets": 3, "errors": [], "warnings": []})
+
 
 class TestPublishLint(unittest.TestCase):
     def test_lint_error_stops_publish_before_any_command_with_or_without_dry_run(self) -> None:
@@ -878,8 +983,29 @@ class TestPublishLint(unittest.TestCase):
         self.assertEqual(_create_count(fake), 2)
         self.assertEqual([t["status"] for t in json.loads(result.stdout)["tickets"]], ["created"])
 
+    def test_blocker_cycle_stops_publish_before_any_command(self) -> None:
+        plan = plan_with(ticket_block("T1", blocked_by="T2"), ticket_block("T2", blocked_by="T1"))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "plan.md"
+            path.write_text(plan, encoding="utf-8")
+            fake = FakeTracker()
+            result = run_tracker(tracker_config("gitea"), fake, ["publish-plan", str(path)])
+        self.assertEqual(result.exit_code, 1, result.stderr)
+        self.assertEqual(fake.calls, [])
+        self.assertEqual(_codes(json.loads(result.stdout)["errors"]), ["blocker-cycle"])
+
 
 class TestLintPlanCli(unittest.TestCase):
+    def test_fenced_example_ticket_is_not_counted(self) -> None:
+        text = plan_with(ticket_block("T1"), "```markdown\n" + ticket_block("T9") + "```\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "plan.md"
+            path.write_text(text, encoding="utf-8")
+            result = run_cli(bong_tracker, ["lint-plan", str(path)])
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        out = json.loads(result.stdout)
+        self.assertEqual((out["status"], out["tickets"]), ("ok", 1))
+
     def test_exit_code_and_json_result_on_stdout(self) -> None:
         cases = [
             (SAMPLE_PLAN, 0, "ok"),
@@ -1168,6 +1294,7 @@ class TestFinishSpec(unittest.TestCase):
                 "pushed": True,
                 "pr": PR_URL,
                 "label": "awaiting-merge",
+                "comment": "posted",
             },
         )
         writes = _writes(fake.calls)
@@ -1197,10 +1324,8 @@ class TestFinishSpec(unittest.TestCase):
                 self.assertEqual(result["status"], "ok")
                 self.assertEqual(result["pr"], "exists")
                 self.assertIn(["gh", "issue", "edit", "1", "--add-label", "awaiting-merge", "-R", "Bongbetic/demo"], fake.calls)
-                self.assertEqual(
-                    fake.comments,
-                    ["Spec branch bong/spec-1 pushed; its pull request waits for a person to merge."],
-                )
+                self.assertEqual(result["comment"], "skipped")
+                self.assertEqual(fake.comments, [])
 
     def test_other_create_failure_stops_before_label_and_comment(self) -> None:
         fake = FinishFake(CLOSED_CHILDREN, PARENT_VIEWS, create_rc=1, create_stdout="", create_stderr="HTTP 422: no commits")
@@ -1228,7 +1353,10 @@ class TestFinishSpec(unittest.TestCase):
         result = self._finish(fake, no_pr=True)
         self.assertEqual(
             result,
-            {"status": "ok", "parent": "1", "branch": "bong/spec-1", "base": "main", "pushed": True, "pr": "skipped", "label": "awaiting-merge"},
+            {
+                "status": "ok", "parent": "1", "branch": "bong/spec-1", "base": "main", "pushed": True,
+                "pr": "skipped", "label": "awaiting-merge", "comment": "posted",
+            },
         )
         self.assertEqual(
             _writes(fake.calls),
@@ -1295,14 +1423,59 @@ class TestFinishSpec(unittest.TestCase):
     def test_finish_spec_help_exits_zero(self) -> None:
         self.assertEqual(run_cli(bong_tracker, ["finish-spec", "--help"]).exit_code, 0)
 
+    def test_second_finish_run_posts_no_comment_and_exits_zero(self) -> None:
+        repo = self._repo(1)
+        first = FinishFake(CLOSED_CHILDREN, PARENT_VIEWS)
+        second = FinishFake(
+            CLOSED_CHILDREN,
+            PARENT_VIEWS,
+            create_rc=1,
+            create_stdout="",
+            create_stderr='a pull request already exists for "bong/spec-1"',
+        )
+        with mock.patch.object(bong_tracker, "find_repo_root", return_value=repo):
+            first_run = run_tracker(tracker_config("github"), first, ["finish-spec", "1"])
+            second_run = run_tracker(tracker_config("github"), second, ["finish-spec", "1"])
+        self.assertEqual(first_run.exit_code, 0, first_run.stderr)
+        self.assertEqual(len(first.comments), 1)
+        self.assertEqual(second_run.exit_code, 0, second_run.stderr)
+        self.assertEqual(second.comments, [])
+        self.assertEqual(json.loads(first_run.stdout)["comment"], "posted")
+        self.assertEqual(json.loads(second_run.stdout)["pr"], "exists")
+        self.assertEqual(json.loads(second_run.stdout)["comment"], "skipped")
+
+    def test_no_pr_finish_comments_only_until_the_parent_carries_the_label(self) -> None:
+        repo = self._repo(1)
+        labelled = {1: {**PARENT_VIEWS[1], "labels": [{"name": "spec"}, {"name": "awaiting-merge"}]}}
+        first = FinishFake(CLOSED_CHILDREN, PARENT_VIEWS)
+        second = FinishFake(CLOSED_CHILDREN, labelled)
+        first_result = self._finish(first, repo=repo, no_pr=True)
+        second_result = self._finish(second, repo=repo, no_pr=True)
+        self.assertEqual(len(first.comments), 1)
+        self.assertEqual(second.comments, [])
+        self.assertEqual((second_result["status"], second_result["comment"]), ("ok", "skipped"))
+        self.assertEqual(first_result["comment"], "posted")
+        # The label is read before the label step adds it, or the first run would look already labelled.
+        self.assertEqual(
+            [cmd[1:3] for cmd in first.calls if cmd[0] != "git"],
+            [["issue", "list"], ["issue", "view"], ["issue", "edit"], ["issue", "comment"]],
+        )
+
 
 def _rev(repo: Path, ref: str) -> str:
     proc = subprocess.run(["git", "rev-parse", ref], cwd=repo, check=True, capture_output=True, text=True)
     return proc.stdout.strip()
 
 
+# The record gate-ticket writes: a clean gate run ("dirty": false, "gate": true) is required by evidence_problems.
 def checks_text(head_sha: str, status: str = "pass") -> str:
-    return json.dumps({"ticket": "7", "head_sha": head_sha, "status": status, "results": []}) + "\n"
+    record = {"ticket": "7", "head_sha": head_sha, "status": status, "results": [], "dirty": False, "gate": True}
+    return json.dumps(record) + "\n"
+
+
+def checks_with_results(head_sha: str, results: list[dict]) -> str:
+    record = {"ticket": "7", "head_sha": head_sha, "status": "pass", "results": results, "dirty": False, "gate": True}
+    return json.dumps(record) + "\n"
 
 
 def review_text(head_sha: str, verdict: str = "PASS", rules_line: str | None = "Rules: none") -> str:
@@ -1569,6 +1742,110 @@ class TestTicketCloseEvidence(unittest.TestCase):
         self.assertEqual(result.exit_code, 1)
         self.assertIn("--no-evidence needs a non-empty reason", result.stderr)
         self.assertEqual(fake.calls, [])
+
+    def _write_rules(self, repo: Path, *lines: str) -> None:
+        (repo / "docs").mkdir(exist_ok=True)
+        (repo / "docs" / "rules.md").write_text("## Rules\n\n" + "\n".join(lines) + "\n", encoding="utf-8")
+
+    def test_must_rule_that_applies_refuses_a_review_that_lists_no_rules(self) -> None:
+        repo = self._repo()
+        self._write_passing(repo)
+        self._write_rules(repo, "- R1 [must] Use the shared logger")
+        fake = CloseFake()
+        fake.views[7] = make_issue(7, READY, "src/a.py")
+        with self.assertRaises(bong_tracker.EvidenceError) as ctx:
+            self._close(fake, repo)
+        self.assertEqual(
+            ctx.exception.problems,
+            ["review file .bong/handoffs/ticket-7-review.md does not list required rule R1"],
+        )
+        self.assertEqual(_writes(fake.calls), [])
+
+    def test_listed_rule_with_a_passing_rule_result_closes(self) -> None:
+        repo = self._repo()
+        head = _rev(repo, "bong/ticket-7")
+        self._write_rules(repo, "- R1 [must] Keep lint clean | check: make lint")
+        results = [{"name": "rule:R1", "cmd": "make lint", "exit": 0, "tail": ""}]
+        self._write_evidence(repo, checks_with_results(head, results), review_text(head, rules_line="Rules: R1 ok"))
+        fake = CloseFake()
+        fake.views[7] = make_issue(7, READY, "src/a.py")
+        result = self._close(fake, repo)
+        self.assertEqual(result["evidence"], "checked")
+        self.assertEqual(_writes(fake.calls), [CLOSE_CMD])
+
+    def test_rule_with_a_check_and_no_passing_rule_result_refuses(self) -> None:
+        repo = self._repo()
+        head = _rev(repo, "bong/ticket-7")
+        self._write_rules(repo, "- R1 [must] Keep lint clean | check: make lint")
+        self._write_evidence(repo, checks_text(head), review_text(head, rules_line="Rules: R1 ok"))
+        fake = CloseFake()
+        fake.views[7] = make_issue(7, READY, "src/a.py")
+        with self.assertRaises(bong_tracker.EvidenceError) as ctx:
+            self._close(fake, repo)
+        self.assertEqual(
+            ctx.exception.problems,
+            [
+                "checks file .bong/handoffs/ticket-7-checks.json has no passing rule:R1 result; "
+                "the rules changed after the gate ran, rerun gate-ticket"
+            ],
+        )
+        self.assertEqual(_writes(fake.calls), [])
+
+    def test_rules_file_error_refuses_the_close(self) -> None:
+        repo = self._repo()
+        self._write_passing(repo)
+        self._write_rules(repo, "- R1 [maybe] Use the shared logger")
+        fake = CloseFake()
+        fake.views[7] = make_issue(7, READY, "src/a.py")
+        with self.assertRaises(bong_tracker.EvidenceError) as ctx:
+            self._close(fake, repo)
+        self.assertEqual(
+            ctx.exception.problems,
+            ["docs/rules.md line 3: rule R1 level 'maybe' must be must or should"],
+        )
+        self.assertEqual(_writes(fake.calls), [])
+
+    def test_unreadable_issue_refuses_when_a_must_rule_is_in_the_file(self) -> None:
+        repo = self._repo()
+        self._write_passing(repo)
+        self._write_rules(repo, "- R1 [must] Use the shared logger")
+        fake = CloseFake()
+        with self.assertRaises(bong_tracker.EvidenceError) as ctx:
+            self._close(fake, repo)
+        self.assertEqual(len(ctx.exception.problems), 1, ctx.exception.problems)
+        self.assertTrue(
+            ctx.exception.problems[0].startswith("cannot read ticket #7 for its Touches: "),
+            ctx.exception.problems,
+        )
+        self.assertEqual(_writes(fake.calls), [])
+
+    def test_no_must_rule_closes_with_no_issue_read(self) -> None:
+        cases = (
+            ("no rules file", None),
+            ("only should rules", ["- R2 [should] Prefer small functions"]),
+        )
+        for name, rules in cases:
+            with self.subTest(case=name):
+                repo = self._repo()
+                self._write_passing(repo)
+                if rules is not None:
+                    self._write_rules(repo, *rules)
+                fake = CloseFake()
+                with mock.patch.object(bong_tracker, "ticket_view", wraps=bong_tracker.ticket_view) as spy:
+                    result = self._close(fake, repo)
+                self.assertEqual(result["evidence"], "checked")
+                spy.assert_not_called()
+                self.assertEqual(_writes(fake.calls), [CLOSE_CMD])
+
+    def test_no_evidence_closes_with_a_must_rule_and_reads_no_issue(self) -> None:
+        repo = self._repo(branch=False)
+        self._write_rules(repo, "- R1 [must] Use the shared logger")
+        fake = CloseFake()
+        with mock.patch.object(bong_tracker, "ticket_view", wraps=bong_tracker.ticket_view) as spy:
+            result = self._close(fake, repo, no_evidence="prototype approved")
+        self.assertEqual(result["evidence"], "skipped")
+        spy.assert_not_called()
+        self.assertIn(CLOSE_CMD, _writes(fake.calls))
 
 
 PLATFORMS = ("github", "gitea", "gitlab")
@@ -1986,6 +2263,18 @@ class TestTrackerCliPerPlatform(CliTestCase):
         self.assertEqual(out["tickets"][1]["id"], "T2")
         self.assertEqual(out["tickets"][1]["cmd"][:-2], CREATE_COMMANDS["github"][1][:-2])
         self.assertEqual(out["tickets"][1]["status"], "dry-run")
+
+    def test_fenced_example_ticket_is_not_published_in_a_dry_run(self) -> None:
+        plan_text = plan_with(ticket_block("T1"), "```markdown\n" + ticket_block("T9") + "```\n")
+        repo = self.repo_for("github")
+        with tempfile.TemporaryDirectory() as tmp:
+            plan = Path(tmp) / "plan.md"
+            plan.write_text(plan_text, encoding="utf-8")
+            result = self.cli(repo, CliFake(), ["publish-plan", str(plan), "--dry-run"])
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        tickets = json.loads(result.stdout)["tickets"]
+        self.assertEqual([t["id"] for t in tickets], ["T1"])
+        self.assertIn("[T1] Title T1", tickets[0]["cmd"])
 
 
 class TestTrackerCliErrors(CliTestCase):

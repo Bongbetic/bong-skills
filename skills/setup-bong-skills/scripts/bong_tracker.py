@@ -23,7 +23,6 @@ from bong_common import (
     DEFAULT_CONFIG_PATH,
     add_common_args,
     emit,
-    evidence_problems,
     find_repo_root,
     load_config,
     normalize_remote_url,
@@ -199,13 +198,47 @@ def parse_csv_items(raw: str) -> list[str]:
     return out
 
 
+_FENCE_RE = re.compile(r"(`{3,}|~{3,})")
+
+
+def _fenced_lines(lines: list[str]) -> list[bool]:
+    """For each line, whether it sits inside a fenced code block, fence lines included.
+
+    A fence opens on a line that starts with three or more backticks or tildes, and closes on the next line that
+    repeats that opening run exactly. A shorter or longer fence line inside it is content.
+    """
+    flags: list[bool] = []
+    fence = ""
+    for line in lines:
+        stripped = line.strip()
+        if not fence:
+            m = _FENCE_RE.match(stripped)
+            fence = m.group(1) if m else ""
+            flags.append(m is not None)
+            continue
+        flags.append(True)
+        if stripped == fence:
+            fence = ""
+    return flags
+
+
+def _masked_lines(lines: list[str]) -> list[str]:
+    """The lines with every fenced line blanked, so headings and fields are read from prose only; indexes are kept."""
+    return ["" if inside else line for line, inside in zip(lines, _fenced_lines(lines))]
+
+
 def parse_plan_markdown(text: str) -> dict[str, Any]:
-    """Parse structured spec plan markdown into parent metadata and ordered tickets."""
+    """Parse structured spec plan markdown into parent metadata and ordered tickets.
+
+    Headings, markers and field lines inside fenced code blocks are not read. A fenced block inside a ticket
+    stays part of that ticket's body.
+    """
     lines = text.splitlines()
+    masked = _masked_lines(lines)
     title = ""
     parent_issue: int | None = None
 
-    for line in lines:
+    for line in masked:
         if not title and line.startswith("# "):
             title = line[2:].strip()
         m_parent = re.search(r"<!--\s*bong-parent:\s*#?(\d+)\s*-->", line)
@@ -216,7 +249,7 @@ def parse_plan_markdown(text: str) -> dict[str, Any]:
         raise ValueError("Plan markdown must start with a '# <Title>' heading.")
 
     ticket_indices: list[tuple[int, str, str]] = []
-    for idx, line in enumerate(lines):
+    for idx, line in enumerate(masked):
         m = TICKET_HEADING_RE.match(line)
         if m:
             ticket_indices.append((idx, m.group(1).strip(), m.group(2).strip()))
@@ -231,10 +264,11 @@ def parse_plan_markdown(text: str) -> dict[str, Any]:
     for pos, (start_idx, tid, ttitle) in enumerate(ticket_indices):
         end_idx = ticket_indices[pos + 1][0] if pos + 1 < len(ticket_indices) else len(lines)
         block_lines = lines[start_idx + 1 : end_idx]
+        block_masked = masked[start_idx + 1 : end_idx]
         block_text = "\n".join(block_lines).strip()
 
         issue_num: int | None = None
-        m_issue = re.search(r"<!--\s*bong-issue:\s*#?(\d+)\s*-->", block_text)
+        m_issue = re.search(r"<!--\s*bong-issue:\s*#?(\d+)\s*-->", "\n".join(block_masked))
         if m_issue:
             issue_num = int(m_issue.group(1))
 
@@ -244,7 +278,7 @@ def parse_plan_markdown(text: str) -> dict[str, Any]:
         verification = ""
         field_lines: dict[str, int] = {}  # 1-based file line of each field that is present
 
-        for lineno, bl in enumerate(block_lines, start=start_idx + 2):
+        for lineno, bl in enumerate(block_masked, start=start_idx + 2):
             stripped = bl.strip()
             m_lbl = re.match(r"^(?:-\s*)?Labels:\s*(.+)$", stripped, re.IGNORECASE)
             if m_lbl:
@@ -294,8 +328,12 @@ def parse_plan_markdown(text: str) -> dict[str, Any]:
     }
 
 
-def topological_sort_tickets(tickets: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Sort tickets so symbolic blockers always precede dependents; detect cycles."""
+def _order_tickets(tickets: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[str]]:
+    """Order tickets by their symbolic blockers. Return the ordered tickets and the ids left over.
+
+    Blockers that name no ticket of this plan are ignored here; topological_sort_tickets rejects the unknown ones.
+    The ids left over are the tickets of a cycle and the tickets that wait on one.
+    """
     by_id = {t["id"]: t for t in tickets}
     order_index = {t["id"]: i for i, t in enumerate(tickets)}
     in_degree: dict[str, int] = {t["id"]: 0 for t in tickets}
@@ -304,15 +342,9 @@ def topological_sort_tickets(tickets: list[dict[str, Any]]) -> list[dict[str, An
     for ticket in tickets:
         tid = ticket["id"]
         for dep in ticket.get("blocked_by", []):
-            dep_clean = dep.lstrip("#")
             if dep in by_id:
                 dependents[dep].append(tid)
                 in_degree[tid] += 1
-            elif dep_clean.isdigit():
-                # External existing issue number, not a symbolic ticket in this plan.
-                continue
-            else:
-                raise ValueError(f"Ticket '{tid}' declares unknown symbolic blocker '{dep}'.")
 
     ready = deque(sorted([tid for tid, deg in in_degree.items() if deg == 0], key=lambda x: order_index[x]))
     sorted_list: list[dict[str, Any]] = []
@@ -325,10 +357,50 @@ def topological_sort_tickets(tickets: list[dict[str, Any]]) -> list[dict[str, An
                 ready.append(nxt)
                 ready = deque(sorted(ready, key=lambda x: order_index[x]))
 
+    stuck = [tid for tid, deg in in_degree.items() if deg > 0]
+    return sorted_list, stuck
+
+
+def topological_sort_tickets(tickets: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Sort tickets so symbolic blockers always precede dependents; detect cycles."""
+    known = {t["id"] for t in tickets}
+    for ticket in tickets:
+        for dep in ticket.get("blocked_by", []):
+            # An issue number is an existing issue outside this plan; any other name must be a ticket of it.
+            if dep not in known and not dep.lstrip("#").isdigit():
+                raise ValueError(f"Ticket '{ticket['id']}' declares unknown symbolic blocker '{dep}'.")
+
+    sorted_list, stuck = _order_tickets(tickets)
     if len(sorted_list) != len(tickets):
-        stuck = [tid for tid, deg in in_degree.items() if deg > 0]
         raise ValueError(f"Dependency cycle detected among tickets: {', '.join(stuck)}")
     return sorted_list
+
+
+def _blocker_cycles(tickets: list[dict[str, Any]], stuck: list[str]) -> list[list[str]]:
+    """One list per distinct cycle among the stuck tickets, each starting at its earliest ticket in the plan.
+
+    Every stuck ticket waits on another stuck ticket, so following blockers from any of them must come back to a
+    ticket already on the path. The ticket list from that repeat on is the cycle.
+    """
+    by_id = {t["id"]: t for t in tickets}
+    order_index = {t["id"]: i for i, t in enumerate(tickets)}
+    waiting = set(stuck)
+    cycles: list[list[str]] = []
+    seen: set[frozenset[str]] = set()
+    for start in stuck:
+        path = [start]
+        while True:
+            nxt = next(dep for dep in by_id[path[-1]].get("blocked_by", []) if dep in waiting)
+            if nxt in path:
+                break
+            path.append(nxt)
+        cycle = path[path.index(nxt):]
+        if frozenset(cycle) in seen:
+            continue
+        seen.add(frozenset(cycle))
+        first = cycle.index(min(cycle, key=order_index.__getitem__))
+        cycles.append(cycle[first:] + cycle[:first])
+    return cycles
 
 
 def parse_created_issue_number(platform: str, stdout: str) -> int:
@@ -438,13 +510,14 @@ def _link_gitlab_blockers(cli: str, repo: str, issue_num: int, blocker_nums: lis
 def _insert_marker_after_heading(plan_path: Path, heading_re: re.Pattern[str], key: str, marker: str) -> None:
     """Insert marker on the line after the heading whose heading_re group 1 equals key, unless marker is present.
 
-    The file is re-read and scanned on every call, so earlier inserts do not shift the search.
+    The file is re-read and scanned on every call, so earlier inserts do not shift the search. Fenced lines are
+    skipped, so a marker never lands in a code block.
     """
-    text = plan_path.read_text(encoding="utf-8")
-    if marker in text:
+    lines = plan_path.read_text(encoding="utf-8").splitlines()
+    masked = _masked_lines(lines)
+    if any(marker in line for line in masked):
         return
-    lines = text.splitlines()
-    for i, line in enumerate(lines):
+    for i, line in enumerate(masked):
         m = heading_re.match(line)
         if m and m.group(1) == key:
             lines.insert(i + 1, marker)
@@ -467,14 +540,14 @@ def format_ticket_issue_body(
     if ticket.get("touches"):
         lines.append("Touches: " + ", ".join(ticket["touches"]))
 
-    raw = ticket["raw_body"]
-    # Strip duplicate metadata lines already rendered at top or marker comments.
+    raw_lines = ticket["raw_body"].splitlines()
+    # Strip duplicate metadata lines already rendered at top or marker comments. Lines in a fenced block are body text.
     cleaned_lines = []
-    for line in raw.splitlines():
+    for line, inside_fence in zip(raw_lines, _fenced_lines(raw_lines)):
         s = line.strip()
-        if re.match(r"^<!--\s*bong-issue:.*-->$", s):
-            continue
-        if re.match(r"^(?:-\s*)?(?:Parent|Blocked\s*by|Touches|Labels):\s*", s, re.IGNORECASE):
+        is_marker = re.match(r"^<!--\s*bong-issue:.*-->$", s)
+        is_field = re.match(r"^(?:-\s*)?(?:Parent|Blocked\s*by|Touches|Labels):\s*", s, re.IGNORECASE)
+        if not inside_fence and (is_marker or is_field):
             continue
         cleaned_lines.append(line)
     body_rest = "\n".join(cleaned_lines).strip()
@@ -489,8 +562,8 @@ def _finding(ticket_id: str | None, line: int | None, code: str, message: str) -
 
 
 def _plan_has_title(lines: list[str]) -> bool:
-    """Same rule as parse_plan_markdown: the first '# ' line with text after it."""
-    return any(line.startswith("# ") and line[2:].strip() for line in lines)
+    """Same rule as parse_plan_markdown: the first '# ' line with text after it, outside fenced blocks."""
+    return any(line.startswith("# ") and line[2:].strip() for line in _masked_lines(lines))
 
 
 def _near_miss_indexes(lines: list[str]) -> list[int]:
@@ -500,19 +573,10 @@ def _near_miss_indexes(lines: list[str]) -> list[int]:
     heading that parses, or when no heading parses. Above that point, an id-less heading such as
     '### Ticket state' is spec text, so it is not reported.
     """
-    first_ticket = next((idx for idx, line in enumerate(lines) if TICKET_HEADING_RE.match(line)), None)
+    masked = _masked_lines(lines)
+    first_ticket = next((idx for idx, line in enumerate(masked) if TICKET_HEADING_RE.match(line)), None)
     found: list[int] = []
-    fence: str | None = None
-    for idx, line in enumerate(lines):
-        stripped = line.strip()
-        if fence is not None:
-            if stripped == fence:
-                fence = None
-            continue
-        fence_open = re.match(r"(`{3,}|~{3,})", stripped)
-        if fence_open:
-            fence = fence_open.group(1)
-            continue
+    for idx, line in enumerate(masked):
         m = LOOSE_TICKET_HEADING_RE.match(line)
         if not m or TICKET_HEADING_RE.match(line):
             continue
@@ -607,6 +671,20 @@ def _ticket_warnings(ticket: dict[str, Any]) -> list[dict[str, Any]]:
     return out
 
 
+def _cycle_errors(tickets: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """One blocker-cycle finding per cycle of Blocked by links, naming its tickets in the order they block each other."""
+    by_id = {t["id"]: t for t in tickets}
+    _, stuck = _order_tickets(tickets)
+    out: list[dict[str, Any]] = []
+    for cycle in _blocker_cycles(tickets, stuck):
+        ticket = by_id[cycle[0]]
+        links = [f"{tid} is blocked by {cycle[(i + 1) % len(cycle)]}" for i, tid in enumerate(cycle)]
+        message = f"blocker cycle: {', '.join(links)}; the tickets cannot be ordered for publishing"
+        line = ticket["field_lines"].get("blocked_by", ticket["header_line"] + 1)
+        out.append(_finding(cycle[0], line, "blocker-cycle", message))
+    return out
+
+
 def lint_plan(source: Path | str) -> dict[str, Any]:
     """Check a plan before publishing. A Path is read from disk; a str is the plan text.
 
@@ -622,16 +700,20 @@ def lint_plan(source: Path | str) -> dict[str, Any]:
     if not has_title:
         errors.append(_finding(None, None, "no-title", "plan has no '# <Title>' heading"))
     tickets: list[dict[str, Any]] = []
-    if has_title and any(TICKET_HEADING_RE.match(line) for line in lines):
+    if has_title and any(TICKET_HEADING_RE.match(line) for line in _masked_lines(lines)):
         tickets = parse_plan_markdown(text)["tickets"]
     elif has_title:
         errors.append(_finding(None, None, "no-tickets", "plan has no '### Ticket <ID>: <Title>' section"))
 
-    errors.extend(_duplicate_id_errors(tickets))
+    duplicates = _duplicate_id_errors(tickets)
+    errors.extend(duplicates)
     ids = {t["id"] for t in tickets}
     for ticket in tickets:
         errors.extend(_ticket_errors(ticket, ids))
         warnings.extend(_ticket_warnings(ticket))
+    if not duplicates:
+        # With a repeated id the blocker graph is ambiguous; the duplicate-id error is the one to fix first.
+        errors.extend(_cycle_errors(tickets))
     for idx in _near_miss_indexes(lines):
         errors.append(
             _finding(
@@ -1196,7 +1278,7 @@ def ticket_comment(config: dict[str, Any], repo_root: Path, ticket_id: str, body
 
 
 class EvidenceError(ValueError):
-    """ticket_close refused: the ticket's evidence files do not show a passing check and review at its head."""
+    """ticket_close refused: the ticket's evidence files or rule results do not pass at its head."""
 
     def __init__(self, ticket: str, problems: list[str]) -> None:
         super().__init__(f"Refusing to close ticket #{ticket}: " + "; ".join(problems))
@@ -1204,8 +1286,24 @@ class EvidenceError(ValueError):
         self.problems = problems
 
 
-def _check_ticket_evidence(repo_root: Path, tid: str) -> str:
-    """Return the head of bong/ticket-<tid> when its evidence is acceptable; raise EvidenceError otherwise."""
+def _rule_evidence_problems(config: dict[str, Any], repo_root: Path, tid: str, head: str) -> list[str]:
+    """Problems that block closing a ticket at head: the rules file, the evidence files and the rule results.
+
+    This is the check land-ticket and close-wave make (bong_flow), read from the main checkout's rules.
+    """
+    # bong_flow imports this module when it loads, so it is imported here, when both are loaded.
+    import bong_flow
+
+    parsed = bong_flow.load_rules(repo_root)
+    try:
+        applied = bong_flow._ticket_applying_must(config, repo_root, int(tid), parsed)
+    except (RuntimeError, ValueError, OSError) as exc:
+        return [f"cannot read ticket #{tid} for its Touches: {bong_flow._one_line(exc)}"]
+    return bong_flow._ticket_evidence_problems(repo_root, int(tid), head, parsed, applied)
+
+
+def _check_ticket_evidence(config: dict[str, Any], repo_root: Path, tid: str) -> str:
+    """Return the head of bong/ticket-<tid> when its evidence and rule results pass; raise EvidenceError otherwise."""
     branch = f"bong/ticket-{tid}"
     if not _ref_exists(repo_root, f"refs/heads/{branch}"):
         raise EvidenceError(
@@ -1213,7 +1311,7 @@ def _check_ticket_evidence(repo_root: Path, tid: str) -> str:
             [f"ticket branch {branch} was not found; a ticket without code needs --no-evidence \"<reason>\""],
         )
     head = ticket_head_sha(repo_root, tid)
-    problems = evidence_problems(repo_root, tid, head)
+    problems = _rule_evidence_problems(config, repo_root, tid, head)
     if problems:
         raise EvidenceError(tid, problems)
     return head
@@ -1245,7 +1343,7 @@ def ticket_close(
     platform, cli, repo, _ = get_remote_spec(config)
 
     if reason is None:
-        evidence: dict[str, Any] = {"evidence": "checked", "head_sha": _check_ticket_evidence(repo_root, tid)}
+        evidence: dict[str, Any] = {"evidence": "checked", "head_sha": _check_ticket_evidence(config, repo_root, tid)}
     else:
         evidence = {"evidence": "skipped"}
 
@@ -1415,6 +1513,8 @@ def finish_spec(
 
     Nothing here closes the parent. The merge of the pull request closes it through the body's "Closes #<parent>".
     A refusal (an open child, or no commits ahead of the base) pushes nothing. dry_run runs only the read-only steps.
+    The parent gets a comment only when this run opened the pull request (with no_pr, when the parent did not yet
+    carry awaiting-merge), so a rerun posts nothing new; the result's "comment" says "posted" or "skipped".
     """
     parent = validate_id(parent_id)
     base = _remote_base(config)
@@ -1447,10 +1547,15 @@ def finish_spec(
 
     run_cmd(push_cmd, cwd=repo_root)
     pr, url = "skipped", ""
-    if not no_pr:
+    if no_pr:
+        # Read the labels before the label step adds awaiting-merge, or every run would look already labelled.
+        announce = FINISH_SPEC_LABEL not in _extract_labels(ticket_view(config, repo_root, parent))
+    else:
         pr, url = _create_pr(platform, cli, repo, base, branch, pr_title, body, draft, repo_root)
+        announce = pr != "exists"
     ticket_label(config, repo_root, parent, [FINISH_SPEC_LABEL], [])
-    ticket_comment(config, repo_root, parent, _finish_comment(branch, pr, url))
+    if announce:
+        ticket_comment(config, repo_root, parent, _finish_comment(branch, pr, url))
     return {
         "status": "ok",
         "parent": parent,
@@ -1459,6 +1564,7 @@ def finish_spec(
         "pushed": True,
         "pr": pr,
         "label": FINISH_SPEC_LABEL,
+        "comment": "posted" if announce else "skipped",
     }
 
 
