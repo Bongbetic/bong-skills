@@ -75,16 +75,54 @@ npx -y skills@latest remove setup-bong-skills bong-plan bong-prototype bong-tria
 - **Prototype-first UI gate:** GUI work pauses behind `bong-prototype` until interactive prototype(s) are user-approved and locked into `docs/design.md`.
 - **Anti-drift living context:** Capped ~100-line `docs/context.md` keeps active spec/ticket focus, architecture snapshot, dated ADRs, and known gotchas synced on every wave.
 
-## Skills Included
+## When to Trigger Each Skill
 
-| Skill | Role |
-|---|---|
-| `setup-bong-skills` | Locks remote/tracker, configures Context7, Herdr/subagent mode, Orchestrator/Worker/Researcher/Advisor models & effort, gathers 7-domain context, scaffolds `.bong/` + `docs/`, and hands off to `bong-plan`. |
-| `bong-plan` | Runs read-only Research + Context7 (`npx ctx7@latest`), grills unresolved branches, writes `docs/plans/YYYY-MM-DD-topic.md`, gets approval on ticket count/waves, and publishes parent + child tickets. |
-| `bong-prototype` | Builds interactive GUI prototype(s) for visual approval, locks tokens/components/states/accessibility in `docs/design.md`, and unblocks UI tickets. |
-| `bong-triage` | Researches untriaged/`needs-grilling` issues, grills ambiguities, and enforces `ready-for-agent`, `needs-human`, or `needs-grilling` labels. |
-| `bong-orchestrate` | Executes a parent spec ticket end-to-end via conflict-free parallel waves, worktrees, TDD, `bong-review`, >3-failure Advisor escalation, and `docs/context.md` sync. |
-| `bong-review` | Independent multi-lens review against Spec/ACs/`Touches:`, Pragmatic & Karpathy engineering craft, Context7 APIs, and `docs/design.md`. |
+| Skill | Triggered by | When to trigger | What it does |
+|---|---|---|---|
+| `setup-bong-skills` | User (or `AGENTS.md` setup gate) | First run in a repo, or when `.bong/config.json` / `docs/rules.md` is missing | Locks remote/tracker, configures Context7, Herdr/subagent runtime, and role models/effort; runs 7-domain interview; scaffolds `.bong/` + `docs/`; hands off to `bong-plan`. |
+| `bong-plan` | User or auto-handoff from `setup-bong-skills` | New project, epic, multi-file feature, or multi-module refactor | Runs read-only Research + Context7, grills ambiguities, writes `docs/plans/YYYY-MM-DD-topic.md` with `Touches:` + ACs, inserts `prototype` gate if GUI, publishes parent + child tickets. |
+| `bong-prototype` | User or `bong-orchestrate` | Project adds/changes GUI screens or `prototype` gate ticket is open | Builds interactive HTML/route prototype(s), iterates until approved, locks tokens/components/states/accessibility in `docs/design.md`, and closes the gate ticket. |
+| `bong-triage` | User or `bong-orchestrate` | Backlog has untriaged issues or `needs-grilling` tickets | Grounds issues in code + Context7, grills open decisions, writes `Touches:` + ACs, and transitions issues to `ready-for-agent`, `needs-human`, or `needs-grilling`. |
+| `bong-orchestrate` | User | Executing a published Parent Spec issue `#N` end-to-end | Schedules conflict-free parallel waves, creates isolated worktrees, dispatches Herdr/subagent Workers, runs checks + `bong-review`, escalates >3 failures to Advisor, merges, syncs `docs/context.md`, closes verified tickets. |
+| `bong-review` | `bong-orchestrate` (auto before every merge) or User | Before merging a ticket, branch, or PR | Independent fresh-context review across Spec/ACs/`Touches:`, Pragmatic & Karpathy craft, Context7 APIs, and `docs/design.md`. Outputs `PASS` or `BLOCKED`. |
+
+### 3-Tier Scale Gate (`AGENTS.md`)
+
+- **Trivial (single file, obvious small fix):** Direct surgical edit, run relevant checks, report. Skip `bong-plan` and `bong-orchestrate`.
+- **Focused (small feature or bug, 1-2 slices):** Ensure one `ready-for-agent` ticket with ACs and tests, implement, run `bong-review`, close `--verified`.
+- **Epic / New Project / Multi-file Refactor:** Full pipeline: `setup-bong-skills` (if unset) -> `bong-plan` -> `bong-prototype` (if UI) -> `bong-orchestrate`.
+
+## How Automation Works
+
+### Human Approval Gates (Never Bypassed)
+
+1. **Setup & Context:** Approve locked remote/tracker, role model/effort matrix, `docs/rules.md`, and `docs/context.md`.
+2. **Plan & Ticket Breakdown:** Approve total ticket count, `Touches:` wave layout, and Acceptance Criteria before publishing issues.
+3. **GUI Prototype Lock (`bong-prototype`):** Approve interactive prototype(s) before any production UI ticket runs.
+4. **Human-in-the-Loop (`needs-human`):** Execute external actions agents cannot touch (API keys, secrets, DNS, billing, OAuth, prod cutovers) and close the ticket.
+5. **Post-Advisor Failure Cap:** If a ticket fails >3 times, consults the Advisor, and still fails after `max_post_advisor_retries` (default `2`), execution pauses for human decision.
+6. **Final Merge / PR:** Orchestrator leaves a verified integration branch `bong/spec-<parent>` ready for your review and merge.
+
+### Automated Execution Loop (`/bong-orchestrate`)
+
+Once you approve the plan and trigger `/bong-orchestrate` on Parent `#N`, the Orchestrator drives everything deterministically via `.bong/scripts/*.py`:
+
+1. **Lock & Branch:** Runs `bong_tracker.py verify` (checks `origin` lock + tracker auth), `bong_herdr.py check` (if Herdr mode), and `bong_worktree.py prepare-spec <N>` (`bong/spec-<N>`).
+2. **Conflict-Free Scheduling:** Calls `bong_tracker.py ready-wave --parent <N>`, picking only open `ready-for-agent` tickets whose `Blocked by:` issues are closed and whose `Touches:` paths/globs and shared manifests (`package.json`, `pyproject.toml`, `migrations/`, etc.) do not overlap active or sibling wave tickets. Surfaces any `needs-human` or `needs-grilling` items while running unblocked branches.
+3. **Isolation & Grounding:** Creates `.bong/worktrees/ticket-<T>` per wave ticket (`bong_worktree.py create-ticket`), gathers a Researcher + Context7 Context Pack when unfamiliar APIs/modules appear, and marks tickets `in-progress`.
+4. **Parallel Workers:** Dispatches Workers concurrently — either in live Herdr panes (`bong_herdr.py spawn worker --name worker-<k>` + `ask` with `blocked` UI protection) or via parallel subagents in their isolated worktrees (with sequential fallback in `single` mode).
+5. **Automated Quality Gate & Lazy Advisor Escalation:**
+   - Enforces file allowlist via `bong_worktree.py verify-touches`.
+   - Runs ticket verification + independent `bong-review` in fresh context.
+   - Any failure calls `bong_herdr.py record-failure`: failures 1-3 retry directly with error context; **failure #4 (>3)** triggers `bong_herdr.py escalate`, lazily spawning the higher-end **Advisor** to write a root-cause fix plan (`.bong/handoffs/ticket-<T>-advisor.md`), capped at 2 post-Advisor retries.
+6. **Merge, Full Checks, Context Sync & Close:** Approved branches merge into `bong/spec-<N>` (`bong_worktree.py merge-ticket`), full project checks run on the merged wave, `docs/context.md` updates with architecture changes and ADRs, verified tickets close (`bong_tracker.py ticket-close --verified`), worktrees clean up, and the loop advances to the next wave until Parent `#N` closes after E2E verification.
+
+## Ticket Labels & Script Backbone
+
+- **Standard Labels (auto-created by `ensure-labels`):** `spec`, `ticket`, `prototype`, `needs-triage`, `needs-grilling`, `needs-human`, `ready-for-agent`, `in-progress`, `in-review`, `blocked`, `advisor-consulted`.
+- **`.bong/scripts/bong_tracker.py`:** Unified CLI over `gh` (GitHub), `gt` v2+ (Gitea), and `glab` (GitLab) — remote-lock verification, crash-safe idempotent `publish-plan`, `ready-wave` conflict scheduler, triage queue, and `--verified` close guard.
+- **`.bong/scripts/bong_herdr.py`:** Herdr TUI pane lifecycle (`HERDR_ENV=1`), per-agent model/effort CLI adapters, `blocked` UI guard, and persistent failure/Advisor state in `.bong/state.json`.
+- **`.bong/scripts/bong_worktree.py`:** Git worktree isolation, `verify-touches` scope enforcement, dirty-main-safe spec integration merges, and merge-checked branch cleanup.
 
 ## Quick Start in Any Project
 
