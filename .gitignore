@@ -5,3 +5,4 @@ ref/
 .bong/prototypes/
 __pycache__/
 *.pyc
+.bong/state.lock

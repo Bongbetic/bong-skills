@@ -3,18 +3,31 @@
 
 from __future__ import annotations
 
+import argparse
+import contextlib
 import fnmatch
 import json
 import os
 import re
 import subprocess
+from collections.abc import Callable, Iterator
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+try:
+    import fcntl
+except ImportError:  # Non-POSIX platform: state updates run unlocked.
+    fcntl = None
+
+BONG_VERSION = 2
 DEFAULT_CONFIG_PATH = ".bong/config.json"
 DEFAULT_STATE_PATH = ".bong/state.json"
+DEFAULT_WORKER_TIMEOUT_MS = 1800000
+CONFIG_PLATFORMS = ("github", "gitea", "gitlab")
+CONFIG_RUNTIME_MODES = ("herdr", "subagents", "single")
+_ID_PATTERN = re.compile(r"#?[0-9]+")
 
 EXCLUSIVE_GROUPS: dict[str, tuple[str, ...]] = {
     "js-manifest": ("package.json", "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb"),
@@ -98,6 +111,44 @@ def save_state(state: dict[str, Any], state_path: str | Path = DEFAULT_STATE_PAT
     """Persist ephemeral runtime state atomically."""
     resolved = resolve_repo_path(state_path, repo_root)
     save_json_atomic(resolved, state)
+
+
+@contextlib.contextmanager
+def _state_lock(lock_path: Path) -> Iterator[None]:
+    """Hold an exclusive flock on lock_path. The lock file is never deleted; without fcntl this does nothing."""
+    if fcntl is None:
+        yield
+        return
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+def update_state(
+    mutate: Callable[[dict[str, Any]], dict[str, Any] | None],
+    state_path: str | Path = DEFAULT_STATE_PATH,
+    repo_root: Path | None = None,
+) -> dict[str, Any]:
+    """Load the state under an exclusive lock, apply mutate, save atomically and return the saved state.
+
+    mutate receives the loaded state. A dict it returns becomes the new state; otherwise the
+    mutated state is saved. If mutate raises, nothing is saved. The lock file sits next to the
+    state file with a .lock suffix (.bong/state.json -> .bong/state.lock).
+    """
+    resolved = resolve_repo_path(state_path, repo_root)
+    with _state_lock(resolved.with_suffix(".lock")):
+        state = load_state(resolved, repo_root)
+        result = mutate(state)
+        new_state = result if isinstance(result, dict) else state
+        save_state(new_state, resolved, repo_root)
+    return new_state
 
 
 def run_cmd(
@@ -283,3 +334,107 @@ def paths_conflict(touches_a: list[str] | tuple[str, ...], touches_b: list[str] 
                 return True
 
     return False
+
+
+def _is_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _optional_object(parent: dict[str, Any], key: str, problems: list[str]) -> dict[str, Any]:
+    """Return parent[key] if it is an object, {} if absent, and record a problem otherwise."""
+    if key not in parent:
+        return {}
+    value = parent[key]
+    if not isinstance(value, dict):
+        problems.append(f"{key} must be an object")
+        return {}
+    return value
+
+
+def _check_min_int(section: dict[str, Any], dotted: str, minimum: int, problems: list[str]) -> None:
+    """Record a problem when section[last segment of dotted], if present, is not an int >= minimum."""
+    key = dotted.rsplit(".", 1)[-1]
+    if key not in section:
+        return
+    value = section[key]
+    if not _is_int(value) or value < minimum:
+        problems.append(f"{dotted} must be an integer >= {minimum} (got {value!r})")
+
+
+def validate_config(config: Any) -> None:
+    """Raise one ValueError that lists every problem found in a config dict.
+
+    Unknown keys are ignored, so older configs that still carry removed keys pass.
+    """
+    if not isinstance(config, dict):
+        raise ValueError(f"config must be a JSON object, got {type(config).__name__}")
+    problems: list[str] = []
+
+    remote = config.get("remote")
+    if not isinstance(remote, dict):
+        problems.append("remote must be an object")
+    else:
+        platform = remote.get("platform")
+        normalized = platform.strip().lower() if isinstance(platform, str) else None
+        if normalized not in CONFIG_PLATFORMS:
+            problems.append(
+                f"remote.platform must be one of {', '.join(CONFIG_PLATFORMS)} (got {platform!r})"
+            )
+
+    runtime = _optional_object(config, "runtime", problems)
+    if "mode" in runtime:
+        mode = runtime["mode"]
+        normalized_mode = mode.lower() if isinstance(mode, str) else None
+        if normalized_mode not in CONFIG_RUNTIME_MODES:
+            problems.append(
+                f"runtime.mode must be one of {', '.join(CONFIG_RUNTIME_MODES)} (got {mode!r})"
+            )
+    _check_min_int(runtime, "runtime.max_parallel_workers", 1, problems)
+    _check_min_int(runtime, "runtime.worker_timeout_ms", 1, problems)
+
+    roles = _optional_object(config, "roles", problems)
+    for name, role in roles.items():
+        if not isinstance(role, dict):
+            problems.append(f"roles.{name} must be an object")
+            continue
+        if name == "advisor" and role.get("enabled") is not True:
+            continue  # The advisor needs an agent only when it is enabled.
+        agent = role.get("agent")
+        if not isinstance(agent, str) or not agent.strip():
+            problems.append(f"roles.{name}.agent must be a non-empty string")
+
+    advisor = roles.get("advisor")
+    if isinstance(advisor, dict):
+        _check_min_int(advisor, "roles.advisor.trigger_after_failures", 1, problems)
+        _check_min_int(advisor, "roles.advisor.max_post_advisor_retries", 0, problems)
+
+    if problems:
+        raise ValueError("invalid config: " + "; ".join(problems))
+
+
+def validate_id(value: Any) -> str:
+    """Return the digits of a ticket or issue id.
+
+    Accepts an int or a string of ASCII digits with an optional leading '#' and surrounding
+    whitespace. Anything else (paths, separators, signs, decimals, bools, empty) raises ValueError.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
+        raise ValueError(f"invalid id {value!r}: expected digits with an optional leading '#'")
+    text = str(int(value)) if isinstance(value, int) else value.strip()
+    if not _ID_PATTERN.fullmatch(text):
+        raise ValueError(f"invalid id {value!r}: expected digits with an optional leading '#'")
+    return text.removeprefix("#")
+
+
+def emit(obj: Any, pretty: bool = False) -> None:
+    """Print obj as JSON on stdout: compact by default, indented by two spaces when pretty is True."""
+    if pretty:
+        print(json.dumps(obj, indent=2, ensure_ascii=False))
+    else:
+        print(json.dumps(obj, separators=(",", ":"), ensure_ascii=False))
+
+
+def add_common_args(parser: argparse.ArgumentParser) -> None:
+    """Add the flags every CLI accepts: --pretty (indented JSON) and --version."""
+    parser.add_argument("--pretty", action="store_true", help="Indent JSON output")
+    parser.add_argument("--version", action="version", version=f"bong-skills {BONG_VERSION}")

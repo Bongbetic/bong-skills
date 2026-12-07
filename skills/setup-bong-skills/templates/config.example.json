@@ -12,7 +12,8 @@
   },
   "runtime": {
     "mode": "herdr",
-    "max_parallel_workers": 3
+    "max_parallel_workers": 3,
+    "worker_timeout_ms": 1800000
   },
   "roles": {
     "orchestrator": {
@@ -31,8 +32,6 @@
       "agent": "claude",
       "model": "claude-sonnet-4-6",
       "effort": "medium",
-      "spawn": "lazy",
-      "readonly": true,
       "extra_args": []
     },
     "advisor": {
@@ -40,7 +39,6 @@
       "agent": "claude",
       "model": "claude-opus-4-6",
       "effort": "max",
-      "spawn": "lazy",
       "trigger_after_failures": 3,
       "max_post_advisor_retries": 2,
       "extra_args": []

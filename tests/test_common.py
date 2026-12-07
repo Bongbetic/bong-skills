@@ -1,13 +1,51 @@
 #!/usr/bin/env python3
-"""Tests for bong_common: remote URL normalization and path conflicts."""
+"""Tests for bong_common: remote URL normalization, path conflicts, state lock, config and id checks, output."""
 
 from __future__ import annotations
 
+import argparse
+import contextlib
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import textwrap
+import time
 import unittest
+from pathlib import Path
+from typing import Any
 
 # helpers puts the scripts directory on sys.path; import it before bong_common.
 import helpers  # noqa: F401
 import bong_common
+
+# The child gets the scripts dir and an absolute state path through argv, so it needs no helpers import.
+CHILD_CODE = textwrap.dedent(
+    """
+    import os
+    import sys
+    import time
+
+    scripts_dir, state_path, ready_path, go_path, lock_off = sys.argv[1:6]
+    sys.path.insert(0, scripts_dir)
+    import bong_common
+
+    if lock_off == "1":
+        bong_common.fcntl = None
+
+    def bump(state):
+        counter = state.get("counter", 0)
+        time.sleep(0.05)
+        state["counter"] = counter + 1
+
+    open(ready_path, "w").close()
+    while not os.path.exists(go_path):
+        time.sleep(0.005)
+    bong_common.update_state(bump, state_path=state_path)
+    """
+)
 
 
 class TestCommonAndConflicts(unittest.TestCase):
@@ -35,6 +73,280 @@ class TestCommonAndConflicts(unittest.TestCase):
         self.assertTrue(bong_common.paths_conflict(["migrations/001.sql"], ["migrations/002.sql"]))
         self.assertFalse(bong_common.paths_conflict(["package.json"], ["pyproject.toml"]))
         self.assertTrue(bong_common.paths_conflict([], ["src/a.py"]))
+
+
+class _StateTempDir(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory(prefix="bong-state-")
+        self.addCleanup(tmp.cleanup)
+        self.work = Path(tmp.name)
+
+    def assert_lock_free(self, lock_path: Path) -> None:
+        """Fail if another flock holder still owns lock_path (probe without blocking)."""
+        fcntl = bong_common.fcntl
+        if fcntl is None:
+            self.skipTest("fcntl is unavailable on this platform")
+        fd = os.open(lock_path, os.O_RDWR)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+class TestUpdateStateConcurrency(_StateTempDir):
+    def run_children(self, state_path: Path, lock_off: bool, count: int = 8) -> None:
+        """Start count processes that each call update_state once, released together by a go file."""
+        go_path = self.work / "go"
+        ready = [self.work / f"ready-{i}" for i in range(count)]
+        procs: list[subprocess.Popen[str]] = []
+        outputs: list[tuple[str, str]] = []
+        try:
+            for ready_path in ready:
+                procs.append(
+                    subprocess.Popen(
+                        [
+                            sys.executable,
+                            "-c",
+                            CHILD_CODE,
+                            str(helpers.SCRIPTS_DIR),
+                            str(state_path),
+                            str(ready_path),
+                            str(go_path),
+                            "1" if lock_off else "0",
+                        ],
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                    )
+                )
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline and not all(path.exists() for path in ready):
+                if any(proc.poll() is not None for proc in procs):
+                    break
+                time.sleep(0.01)
+            go_path.touch()
+            outputs = [proc.communicate(timeout=60) for proc in procs]
+        finally:
+            for proc in procs:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.communicate()
+        for proc, (_, err) in zip(procs, outputs):
+            self.assertEqual(proc.returncode, 0, err)
+
+    def test_eight_processes_with_lock_count_every_update(self) -> None:
+        state_path = self.work / ".bong" / "state.json"
+        self.run_children(state_path, lock_off=False)
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        self.assertEqual(state["counter"], 8)
+        self.assertTrue((self.work / ".bong" / "state.lock").exists())
+
+    def test_eight_processes_without_lock_lose_updates(self) -> None:
+        """Control for the test above: with the lock disabled the same race loses updates."""
+        state_path = self.work / ".bong" / "state.json"
+        self.run_children(state_path, lock_off=True)
+        counter = json.loads(state_path.read_text(encoding="utf-8"))["counter"]
+        self.assertGreaterEqual(counter, 1)
+        self.assertLess(counter, 8)
+
+
+class TestUpdateState(_StateTempDir):
+    def test_missing_state_file_is_created_with_defaults(self) -> None:
+        path = self.work / ".bong" / "state.json"
+
+        def add_ticket(state: dict[str, Any]) -> None:
+            state["tickets"]["1"] = {"status": "open"}
+
+        saved = bong_common.update_state(add_ticket, state_path=path)
+        expected = {"panes": {}, "tickets": {"1": {"status": "open"}}}
+        self.assertEqual(saved, expected)
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8")), expected)
+        self.assertTrue((self.work / ".bong" / "state.lock").exists())
+
+    def test_returned_dict_replaces_state(self) -> None:
+        path = self.work / ".bong" / "state.json"
+        replacement = {"panes": {"p1": {"role": "worker"}}, "tickets": {}}
+        saved = bong_common.update_state(lambda state: replacement, state_path=path)
+        self.assertEqual(saved, replacement)
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8")), replacement)
+
+    def test_mutate_error_saves_nothing_and_releases_lock(self) -> None:
+        path = self.work / ".bong" / "state.json"
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps({"panes": {}, "tickets": {"7": {"status": "open"}}}), encoding="utf-8")
+        before = path.read_bytes()
+
+        def fail(state: dict[str, Any]) -> None:
+            state["tickets"]["7"]["status"] = "closed"
+            raise RuntimeError("boom")
+
+        with self.assertRaisesRegex(RuntimeError, "boom"):
+            bong_common.update_state(fail, state_path=path)
+        self.assertEqual(path.read_bytes(), before)
+        self.assert_lock_free(path.parent / "state.lock")
+
+
+class TestValidateConfig(unittest.TestCase):
+    def example(self) -> dict[str, Any]:
+        return json.loads(helpers.CONFIG_TEMPLATE.read_text(encoding="utf-8"))
+
+    def test_example_config_passes(self) -> None:
+        bong_common.validate_config(self.example())
+
+    def test_bogus_mode_and_missing_agent_are_reported_together(self) -> None:
+        config = self.example()
+        config["runtime"]["mode"] = "bogus"
+        del config["roles"]["worker"]["agent"]
+        with self.assertRaises(ValueError) as ctx:
+            bong_common.validate_config(config)
+        message = str(ctx.exception)
+        self.assertIn("runtime.mode", message)
+        self.assertIn("bogus", message)
+        self.assertIn("roles.worker.agent", message)
+
+    def test_every_problem_is_listed(self) -> None:
+        config = self.example()
+        config["remote"]["platform"] = "svn"
+        config["runtime"]["max_parallel_workers"] = 0
+        config["roles"]["advisor"]["trigger_after_failures"] = 0
+        with self.assertRaises(ValueError) as ctx:
+            bong_common.validate_config(config)
+        message = str(ctx.exception)
+        for fragment in ("remote.platform", "runtime.max_parallel_workers", "roles.advisor.trigger_after_failures"):
+            self.assertIn(fragment, message)
+
+    def test_bool_is_not_an_integer(self) -> None:
+        config = self.example()
+        config["runtime"]["max_parallel_workers"] = True
+        with self.assertRaisesRegex(ValueError, "max_parallel_workers"):
+            bong_common.validate_config(config)
+
+    def test_advisor_disabled_needs_no_agent(self) -> None:
+        config = self.example()
+        config["roles"]["advisor"]["enabled"] = False
+        del config["roles"]["advisor"]["agent"]
+        bong_common.validate_config(config)
+
+    def test_advisor_enabled_needs_agent(self) -> None:
+        config = self.example()
+        del config["roles"]["advisor"]["agent"]
+        with self.assertRaisesRegex(ValueError, "roles.advisor.agent"):
+            bong_common.validate_config(config)
+
+    def test_advisor_integers_are_checked_even_when_disabled(self) -> None:
+        config = self.example()
+        config["roles"]["advisor"]["enabled"] = False
+        config["roles"]["advisor"]["max_post_advisor_retries"] = -1
+        with self.assertRaisesRegex(ValueError, "max_post_advisor_retries"):
+            bong_common.validate_config(config)
+
+    def test_optional_keys_may_be_absent(self) -> None:
+        config = self.example()
+        for key in ("mode", "max_parallel_workers", "worker_timeout_ms"):
+            del config["runtime"][key]
+        bong_common.validate_config(config)
+
+    def test_mode_and_platform_match_case_insensitively_and_unknown_keys_pass(self) -> None:
+        config = self.example()
+        config["runtime"]["mode"] = "HERDR"
+        config["remote"]["platform"] = " GitHub "
+        config["roles"]["researcher"]["spawn"] = "lazy"
+        config["roles"]["researcher"]["readonly"] = True
+        config["legacy_key"] = {"anything": 1}
+        bong_common.validate_config(config)
+
+    def test_non_object_role_is_reported(self) -> None:
+        config = self.example()
+        config["roles"]["worker"] = "codex"
+        with self.assertRaisesRegex(ValueError, "roles.worker must be an object"):
+            bong_common.validate_config(config)
+
+    def test_non_object_config_is_rejected(self) -> None:
+        with self.assertRaises(ValueError):
+            bong_common.validate_config(["not", "an", "object"])
+
+
+class TestValidateId(unittest.TestCase):
+    def test_accepts_int_and_digit_strings(self) -> None:
+        self.assertEqual(bong_common.validate_id(7), "7")
+        self.assertEqual(bong_common.validate_id("7"), "7")
+        self.assertEqual(bong_common.validate_id("#7"), "7")
+        self.assertEqual(bong_common.validate_id(" 12 "), "12")
+
+    def test_rejects_everything_else_and_names_the_value(self) -> None:
+        for bad in ("../../evil", "1;2", "", "#", "-5", "1.5", "##7", "# 7", True, -5, 1.5, None):
+            with self.subTest(value=bad), self.assertRaises(ValueError) as ctx:
+                bong_common.validate_id(bad)
+            self.assertIn(repr(bad), str(ctx.exception))
+
+
+class TestEmit(unittest.TestCase):
+    OBJ = {"a": 1, "b": [1, 2], "c": {"d": "x"}}
+
+    def capture(self, *args: Any, **kwargs: Any) -> str:
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            bong_common.emit(*args, **kwargs)
+        return buf.getvalue()
+
+    def test_default_is_compact(self) -> None:
+        self.assertEqual(self.capture(self.OBJ), '{"a":1,"b":[1,2],"c":{"d":"x"}}\n')
+
+    def test_pretty_is_indented(self) -> None:
+        expected = '{\n  "a": 1,\n  "b": [\n    1,\n    2\n  ],\n  "c": {\n    "d": "x"\n  }\n}\n'
+        self.assertEqual(self.capture(self.OBJ, pretty=True), expected)
+
+    def test_non_ascii_is_not_escaped(self) -> None:
+        self.assertEqual(self.capture({"n": "é"}), '{"n":"é"}\n')
+
+
+class TestCommonArgs(unittest.TestCase):
+    def make_parser(self) -> argparse.ArgumentParser:
+        parser = argparse.ArgumentParser(prog="bong-test")
+        bong_common.add_common_args(parser)
+        return parser
+
+    def test_version_constant(self) -> None:
+        self.assertEqual(bong_common.BONG_VERSION, 2)
+
+    def test_pretty_flag(self) -> None:
+        self.assertTrue(self.make_parser().parse_args(["--pretty"]).pretty)
+        self.assertFalse(self.make_parser().parse_args([]).pretty)
+
+    def test_version_flag_exits_zero_and_prints_version(self) -> None:
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), self.assertRaises(SystemExit) as ctx:
+            self.make_parser().parse_args(["--version"])
+        self.assertEqual(ctx.exception.code, 0)
+        self.assertEqual(buf.getvalue().strip(), f"bong-skills {bong_common.BONG_VERSION}")
+
+
+class TestExampleConfig(unittest.TestCase):
+    def test_timeout_present_and_removed_keys_gone(self) -> None:
+        config = json.loads(helpers.CONFIG_TEMPLATE.read_text(encoding="utf-8"))
+        self.assertEqual(config["runtime"]["worker_timeout_ms"], 1800000)
+        self.assertEqual(bong_common.DEFAULT_WORKER_TIMEOUT_MS, 1800000)
+        for name, role in config["roles"].items():
+            self.assertNotIn("spawn", role, name)
+            self.assertNotIn("readonly", role, name)
+
+
+class TestStateLockProbe(_StateTempDir):
+    def test_probe_detects_a_held_lock(self) -> None:
+        """Guard for assert_lock_free: a lock held by another open file must be reported as busy."""
+        fcntl = bong_common.fcntl
+        if fcntl is None:
+            self.skipTest("fcntl is unavailable on this platform")
+        lock_path = self.work / "held.lock"
+        holder = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o644)
+        try:
+            fcntl.flock(holder, fcntl.LOCK_EX)
+            with self.assertRaises(BlockingIOError):
+                self.assert_lock_free(lock_path)
+        finally:
+            fcntl.flock(holder, fcntl.LOCK_UN)
+            os.close(holder)
 
 
 if __name__ == "__main__":
