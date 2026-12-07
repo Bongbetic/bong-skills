@@ -1,44 +1,60 @@
 ---
 name: bong-prototype
-description: >-
-  Build interactive GUI prototypes first for visual review, iterate until the user
-  approves, lock approved design tokens, components, states, and accessibility rules
-  into docs/design.md, and unblock downstream production UI tickets.
+description: Use when a UI screen or flow is new or changing and docs/design.md has no approved prototype for it, or a prototype gate ticket is open.
 ---
 
-# `bong-prototype` — Prototype-First GUI Gate
+# bong-prototype
 
-Never build production UI code before an interactive prototype is approved and locked in `docs/design.md`.
+Write no production UI before the user approves the prototype and `docs/design.md` is `Status: active`.
 
-## Step 1: Ground Requirements
+## Step 1: Preflight
 
-1. Read `docs/rules.md`, `docs/context.md`, `docs/design.md`, and the active prototype ticket (if any).
-2. Identify target flows, user roles, data density, responsive breakpoints, and required states (`default`, `loading`, `empty`, `validation error`, `failure`).
+```bash
+python3 .bong/scripts/bong_flow.py preflight --need 2
+```
 
-## Step 2: Build Interactive Prototype(s)
+Stop if the script is missing or preflight fails: tell the user to run `setup-bong-skills`.
 
-- Generate a self-contained clickable prototype under `.bong/prototypes/<slug>.html` (or an isolated preview route when the project already has a running frontend framework, keeping prototype files cleanly separated).
-- When visual direction is undecided, present **2-3 distinct layout/aesthetic directions** toggleable in the prototype so the user can compare concrete tradeoffs instead of guessing from prose.
-- Wire realistic interactive transitions (switching tabs, triggering loading/empty/error states, opening dialogs/forms) so layout hierarchy and edge states can be verified before locking tokens.
-- Keep prototypes lightweight and fast to iterate; do not build backend persistence inside the prototype.
+Read `docs/rules.md`, `docs/context.md`, `docs/design.md` and the open `prototype` ticket `<T>`, if any: `python3 .bong/scripts/bong_tracker.py ticket-view <T> --full`.
 
-## Step 3: Present & Iterate
+List flows, user roles, data density, breakpoints and states (`default`, `loading`, `empty`, `validation error`, `failure`). Ask gaps in plain chat. Continue when every flow is listed.
 
-1. Give the user the exact local path (e.g., `.bong/prototypes/<slug>.html`) or preview URL to open and test.
-2. Summarize the key design choices (layout structure, color palette, typography, interaction flow).
-3. Gather feedback and revise the prototype until the user explicitly approves a direction.
+## Step 2: Build
 
-## Step 4: Lock `docs/design.md` & Unblock UI Tickets
+- Write a self-contained clickable `.bong/prototypes/<slug>.html`, or a preview route if the project has a frontend framework. Keep it apart from production code.
+- If the visual direction is open, build 2 or 3 distinct directions the user can switch between.
+- Wire real transitions: tabs, loading, empty and error states, dialogs, forms. No backend persistence.
 
-Once the user approves the prototype:
-1. Update `docs/design.md` setting `Status: active` and filling every section directly from the approved prototype:
-   - **Approved Prototype:** exact file/route path + approval date.
-   - **Design Tokens:** exact colors (bg, surface, text, accent, semantic error/warn/ok), font families/sizes/weights, spacing scale, border radii, shadows.
-   - **Components & Layout Patterns:** navigation shell, grid/flex rules, reusable component anatomy.
-   - **Required Interactive States:** explicit styling/behavior for hover, focus-visible, loading, empty, validation error, and API error.
-   - **Responsive Breakpoints & Accessibility:** breakpoints and target standard (default `WCAG 2.2 AA`, keyboard navigation, contrast).
-2. Record the approved design decision in `docs/context.md`.
-3. If executed for a `prototype` gate ticket `#T`, close it with verification evidence so downstream UI tickets become eligible:
-   ```bash
-   python3 .bong/scripts/bong_tracker.py ticket-close <T> --verified --comment "Approved prototype <path> and locked docs/design.md."
-   ```
+Continue when every required state is clickable.
+
+## Step 3: Present and decide
+
+1. Give the user the exact path or URL and the key choices: layout, palette, typography, flow.
+2. Ask through the host question tool (`.bong/refs/protocol.md`): `Approve`, `Iterate`, `New direction`, recommended first. No question tool: numbered question in chat.
+3. On `Iterate` or `New direction`, change the prototype in step 2 and ask again.
+
+Continue only when the answer is `Approve`.
+
+## Step 4: Lock design.md
+
+Set `Status: active` in `docs/design.md`. Fill each placeholder from the approved prototype:
+
+- `## Approved Prototype`: path and approval date.
+- `## Design Tokens`: colors (background, surface, text, accent, semantic states), typography, spacing, radii, elevation.
+- `## Components & Layout Patterns`: navigation shell, grid rules, component anatomy.
+- `## Required Interactive States`: hover, focus-visible, loading, empty, validation error, failure.
+- `## Responsive Breakpoints & Accessibility`: breakpoints, keyboard, contrast; target `WCAG 2.2 AA` unless the user names another.
+
+Record the decision in `docs/context.md`. Continue when `docs/design.md` has no placeholder left.
+
+## Step 5: Close the gate ticket
+
+Close the `prototype` gate ticket `<T>` so its UI tickets can start:
+
+```bash
+python3 .bong/scripts/bong_tracker.py ticket-close <T> --verified --no-evidence "prototype approved by user"
+```
+
+If it exits 1, tell the user why and stop. Without a gate ticket, skip this step.
+
+Next: `bong-orchestrate`, or `bong-plan` when no spec exists yet.

@@ -219,7 +219,7 @@ Then T23: one real run of setup, plan and orchestrate on a throwaway repository.
 - [ ] T16 Rewrite `bong-orchestrate`
 - [ ] T17 Rewrite `bong-review`
 - [ ] T18 Rewrite `bong-triage`
-- [ ] T19 Rewrite `bong-prototype`
+- [x] T19 Rewrite `bong-prototype`
 - [ ] T20 Templates, README, AGENTS, drift and budget tests
 - [ ] T21 CI, changelog, trigger eval list
 - [ ] T22 Owner: LICENSE and default model ids
