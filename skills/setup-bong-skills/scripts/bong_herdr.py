@@ -36,6 +36,8 @@ from bong_common import (
 FAILURE_HISTORY_LIMIT = 5
 HERDR_FREE_MODES = ("subagents", "single")  # Modes in which no Herdr pane is needed.
 TAIL_LINES = 40
+ADVISOR_LOG_TAIL_LINES = 400
+MAX_UNANSWERED_ADVISOR_ATTEMPTS = 2
 _TIMEOUT_WORD = re.compile(r"\btimeout\b|timed out", re.IGNORECASE)
 
 
@@ -150,8 +152,8 @@ def _advisor_cfg(config: dict[str, Any]) -> dict[str, Any]:
 
 
 def advisor_enabled(config: dict[str, Any]) -> bool:
-    """The only reader of roles.advisor.enabled. A missing key means disabled."""
-    return bool(_advisor_cfg(config).get("enabled", False))
+    """The only reader of roles.advisor.enabled. Only JSON true enables it; a missing key, "true" or 1 do not."""
+    return _advisor_cfg(config).get("enabled", False) is True
 
 
 def runtime_mode(config: dict[str, Any]) -> str:
@@ -179,7 +181,13 @@ def worker_timeout_ms(config: dict[str, Any], timeout_ms: int | None = None) -> 
 
 
 def _new_ticket() -> dict[str, Any]:
-    return {"consecutive_failures": 0, "advisor_consultations": 0, "post_advisor_failures": 0, "history": []}
+    return {
+        "consecutive_failures": 0,
+        "advisor_consultations": 0,
+        "post_advisor_failures": 0,
+        "advisor_attempts_unanswered": 0,
+        "history": [],
+    }
 
 
 def _ticket_entry(state: dict[str, Any], key: str) -> dict[str, Any]:
@@ -192,6 +200,44 @@ def _failure_history(entry: dict[str, Any]) -> list[Any]:
     return list(history) if isinstance(history, list) else []
 
 
+def _log_tail(log_text: str) -> str:
+    """The last ADVISOR_LOG_TAIL_LINES lines of a failure log, after a line that says how many were cut."""
+    lines = log_text.splitlines()
+    cut = len(lines) - ADVISOR_LOG_TAIL_LINES
+    if cut <= 0:
+        return log_text
+    kept = "\n".join(lines[cut:])
+    return f"[{cut} lines cut; the last {ADVISOR_LOG_TAIL_LINES} lines follow]\n{kept}\n"
+
+
+def _advisor_brief(ticket_id: str, entry: dict[str, Any], log_text: str, handoff_path: Path) -> str:
+    """The Advisor brief file: ticket, failure history and the log tail."""
+    history = "\n".join(
+        f"- {item.get('timestamp', '')}: {item.get('reason', '')}"
+        for item in _failure_history(entry)
+        if isinstance(item, dict)
+    )
+    return (
+        f"Advisor consultation for ticket #{ticket_id} after {entry['consecutive_failures']} consecutive failures.\n"
+        "Inspect the failure log below, current git diff, and docs/context.md.\n"
+        "Do NOT implement production edits yourself. Write a concrete root-cause diagnosis and step-by-step "
+        f"fix plan to {handoff_path} and reply with the path.\n\n"
+        f"--- FAILURE HISTORY ---\n{history}\n\n"
+        f"--- FAILURE LOG ---\n{_log_tail(log_text)}"
+    )
+
+
+def _herdr_consult_prompt(ticket_id: str, entry: dict[str, Any], brief_path: Path, handoff_path: Path) -> str:
+    """Short prompt for a Herdr Advisor pane. The brief file holds the log, so the command argument stays small."""
+    return (
+        f"Advisor consultation for ticket #{ticket_id} after {entry['consecutive_failures']} consecutive failures. "
+        f"Read the brief at {brief_path}; it holds the failure history and the tail of the failure log. "
+        "Also inspect the current git diff and docs/context.md. "
+        "Do NOT implement production edits yourself. Write a concrete root-cause diagnosis and step-by-step fix plan "
+        f"to {handoff_path} and reply with the path."
+    )
+
+
 def _close_pane(pane_id: str, root: Path) -> str:
     """Close a Herdr pane. Return "" when it closed, otherwise why it did not close."""
     try:
@@ -202,6 +248,20 @@ def _close_pane(pane_id: str, root: Path) -> str:
         return ""
     detail = (proc.stderr or proc.stdout or "").strip()
     return f"exit {proc.returncode}" + (f": {detail}" if detail else "")
+
+
+def _require_reusable_pane(agent_name: str, existing: dict[str, Any], role: str, target_cwd: Path) -> None:
+    """Raise when a live tracked pane was recorded for another role or working directory."""
+    recorded_role = existing.get("role")
+    recorded_cwd = existing.get("cwd")
+    same_dir = isinstance(recorded_cwd, str) and Path(recorded_cwd).resolve() == target_cwd
+    if recorded_role == role and same_dir:
+        return
+    raise RuntimeError(
+        f"Pane {existing['pane_id']} already runs agent {agent_name!r} with role {recorded_role!r} and cwd "
+        f"{recorded_cwd!r}; this request needs role {role!r} and cwd {str(target_cwd)!r}. "
+        f"Run `stop --name {agent_name}` first or use another --name."
+    )
 
 
 def spawn_agent_pane(
@@ -232,6 +292,7 @@ def spawn_agent_pane(
             info = _parse_json_output(probe.stdout)
             lifecycle = _extract_agent_state(info)
             if lifecycle in {"idle", "done", "working", "blocked"}:
+                _require_reusable_pane(agent_name, existing, role, target_cwd)
                 return {
                     "status": "reused",
                     "mode": mode,
@@ -253,27 +314,13 @@ def spawn_agent_pane(
     )
 
     caller_pane = os.environ.get("HERDR_PANE_ID", "")
-    layout_cmd = ["herdr", "pane", "layout"]
-    if caller_pane:
-        layout_cmd.extend(["--pane", caller_pane])
-    else:
-        layout_cmd.append("--current")
-    layout_proc = run_cmd(layout_cmd, cwd=root, check=False)
+    pane_target = ["--pane", caller_pane] if caller_pane else ["--current"]
+    layout_proc = run_cmd(["herdr", "pane", "layout", *pane_target], cwd=root, check=False)
     layout_json = _parse_json_output(layout_proc.stdout) if layout_proc.returncode == 0 else {}
     direction = _choose_split_direction(layout_json)
 
     split_proc = run_cmd(
-        [
-            "herdr",
-            "pane",
-            "split",
-            "--current",
-            "--direction",
-            direction,
-            "--cwd",
-            str(target_cwd),
-            "--no-focus",
-        ],
+        ["herdr", "pane", "split", *pane_target, "--direction", direction, "--cwd", str(target_cwd), "--no-focus"],
         cwd=root,
     )
     pane_id = _extract_pane_id(_parse_json_output(split_proc.stdout))
@@ -326,6 +373,27 @@ def _command_failed(cmd: list[str], proc: subprocess.CompletedProcess[str]) -> R
     return RuntimeError(f"Command failed ({proc.returncode}): {' '.join(cmd)}\n{detail}")
 
 
+def _agent_lifecycle(agent_name: str, root: Path) -> str:
+    """Lifecycle state herdr reports for an agent (herdr agent get)."""
+    proc = run_cmd(["herdr", "agent", "get", agent_name], cwd=root)
+    return _extract_agent_state(_parse_json_output(proc.stdout))
+
+
+def _blocked_result(agent_name: str, mode: str, root: Path) -> dict[str, Any]:
+    read_proc = run_cmd(
+        ["herdr", "agent", "read", agent_name, "--source", "recent-unwrapped", "--lines", "80"],
+        cwd=root,
+        check=False,
+    )
+    return {
+        "status": "blocked",
+        "mode": mode,
+        "agent": agent_name,
+        "message": "Target agent is waiting at an approval or question prompt. Surface to human before sending input.",
+        "terminal_output": read_proc.stdout,
+    }
+
+
 def ask_agent_pane(
     agent_name: str,
     prompt_text: str,
@@ -338,27 +406,14 @@ def ask_agent_pane(
 
     timeout_ms None means DEFAULT_WORKER_TIMEOUT_MS; callers resolve runtime.worker_timeout_ms first.
     A timeout from herdr returns status "timeout" with the last TAIL_LINES lines of the pane.
+    A pane blocked before or after the prompt returns status "blocked": no answer came back.
     """
     root = repo_root or find_repo_root()
     check_herdr_env(root, mode)
     wait_ms = DEFAULT_WORKER_TIMEOUT_MS if timeout_ms is None else timeout_ms
 
-    get_proc = run_cmd(["herdr", "agent", "get", agent_name], cwd=root)
-    info = _parse_json_output(get_proc.stdout)
-    lifecycle = _extract_agent_state(info)
-    if lifecycle == "blocked":
-        read_proc = run_cmd(
-            ["herdr", "agent", "read", agent_name, "--source", "recent-unwrapped", "--lines", "80"],
-            cwd=root,
-            check=False,
-        )
-        return {
-            "status": "blocked",
-            "mode": mode,
-            "agent": agent_name,
-            "message": "Target agent is waiting at an approval or question prompt. Surface to human before sending input.",
-            "terminal_output": read_proc.stdout,
-        }
+    if _agent_lifecycle(agent_name, root) == "blocked":
+        return _blocked_result(agent_name, mode, root)
 
     prompt_cmd = ["herdr", "agent", "prompt", agent_name, prompt_text, "--wait", "--timeout", str(wait_ms)]
     prompt_proc = run_cmd(prompt_cmd, cwd=root, check=False)
@@ -378,6 +433,10 @@ def ask_agent_pane(
             "tail": tail_proc.stdout,
         }
 
+    # --wait also returns on blocked, so a dialog reached after the prompt is not an answer.
+    if _agent_lifecycle(agent_name, root) == "blocked":
+        return _blocked_result(agent_name, mode, root)
+
     read_proc = run_cmd(
         ["herdr", "agent", "read", agent_name, "--source", "recent-unwrapped", "--lines", "160"],
         cwd=root,
@@ -394,6 +453,29 @@ def ask_agent_pane(
         "terminal_output": read_proc.stdout,
         "handoff_path": str(handoff_path) if handoff_path else "",
         "handoff_content": handoff_content,
+    }
+
+
+def _escalation_flags(
+    entry: dict[str, Any],
+    enabled: bool,
+    trigger_after: int,
+    max_post_retries: int,
+) -> dict[str, bool]:
+    """Advisor and human flags for a ticket record.
+
+    Human escalation is required at the post-Advisor cap and after MAX_UNANSWERED_ADVISOR_ATTEMPTS
+    consultations the Advisor did not answer. With the Advisor disabled it is required past trigger_after failures.
+    """
+    consulted = entry["advisor_consultations"] > 0
+    unanswered_cap = entry["advisor_attempts_unanswered"] >= MAX_UNANSWERED_ADVISOR_ATTEMPTS
+    if not enabled:
+        human = unanswered_cap or entry["consecutive_failures"] > trigger_after
+        return {"advisor_required": False, "human_escalation_required": human}
+    post_cap = consulted and entry["post_advisor_failures"] >= max_post_retries
+    return {
+        "advisor_required": entry["consecutive_failures"] > trigger_after and not consulted and not unanswered_cap,
+        "human_escalation_required": post_cap or unanswered_cap,
     }
 
 
@@ -426,19 +508,6 @@ def record_failure(
     saved = update_state(apply_failure, state_path=state_path, repo_root=root)
     entry = _ticket_entry(saved, key)
 
-    advisor_required = (
-        enabled
-        and entry["consecutive_failures"] > trigger_after
-        and entry["advisor_consultations"] == 0
-    )
-    if enabled:
-        human_required = (
-            entry["advisor_consultations"] > 0
-            and entry["post_advisor_failures"] >= max_post_retries
-        )
-    else:
-        human_required = entry["consecutive_failures"] > trigger_after
-
     return {
         "ticket_id": key,
         "consecutive_failures": entry["consecutive_failures"],
@@ -447,8 +516,7 @@ def record_failure(
         "advisor_consultations": entry["advisor_consultations"],
         "post_advisor_failures": entry["post_advisor_failures"],
         "max_post_advisor_retries": max_post_retries,
-        "advisor_required": advisor_required,
-        "human_escalation_required": human_required,
+        **_escalation_flags(entry, enabled, trigger_after, max_post_retries),
     }
 
 
@@ -469,6 +537,37 @@ def reset_failures(
 
     update_state(forget, state_path=state_path, repo_root=root)
     return {"ticket_id": key, "reset": True, "had_history": existed}
+
+
+def _human_escalation_result(key: str, entry: dict[str, Any], max_post_retries: int) -> dict[str, Any]:
+    if entry["advisor_consultations"] > 0 and entry["post_advisor_failures"] >= max_post_retries:
+        reason = f"reached max post-Advisor retries ({max_post_retries})"
+    else:
+        reason = f"got no Advisor answer {MAX_UNANSWERED_ADVISOR_ATTEMPTS} times"
+    return {
+        "status": "human_escalation_required",
+        "ticket_id": key,
+        "message": f"Ticket #{key} {reason}. Stop autonomous retries and escalate to the user.",
+        "advisor_required": False,
+        "human_escalation_required": True,
+    }
+
+
+def _already_consulted_result(key: str, entry: dict[str, Any], max_post_retries: int) -> dict[str, Any]:
+    return {
+        "status": "already_consulted",
+        "ticket_id": key,
+        "consecutive_failures": entry["consecutive_failures"],
+        "advisor_consultations": entry["advisor_consultations"],
+        "post_advisor_failures": entry["post_advisor_failures"],
+        "max_post_advisor_retries": max_post_retries,
+        "advisor_required": False,
+        "human_escalation_required": False,
+        "message": (
+            f"Ticket #{key} already has an answered Advisor consultation; not consulting again. "
+            "Use --force to consult again."
+        ),
+    }
 
 
 def escalate_to_advisor(
@@ -500,32 +599,20 @@ def escalate_to_advisor(
             f"Advisor triggers only after >{trigger_after} failures."
         )
 
-    if entry["advisor_consultations"] > 0 and entry["post_advisor_failures"] >= max_post_retries:
-        return {
-            "status": "human_escalation_required",
-            "ticket_id": key,
-            "message": (
-                f"Ticket #{key} reached max post-Advisor retries ({max_post_retries}). "
-                "Stop autonomous retries and escalate to the user."
-            ),
-        }
+    flags = _escalation_flags(entry, True, trigger_after, max_post_retries)
+    if flags["human_escalation_required"]:
+        return _human_escalation_result(key, entry, max_post_retries)
+    if entry["advisor_consultations"] > 0 and not force:
+        return _already_consulted_result(key, entry, max_post_retries)
 
     log_text = log_file.read_text(encoding="utf-8") if log_file.exists() else ""
     out_handoff = handoff_path or (root / ".bong" / "handoffs" / f"ticket-{key}-advisor.md")
+    brief_path = root / ".bong" / "handoffs" / f"ticket-{key}-advisor-brief.md"
     out_handoff.parent.mkdir(parents=True, exist_ok=True)
-
-    prompt = (
-        f"Advisor consultation for ticket #{key} after {entry['consecutive_failures']} consecutive failures.\n"
-        f"Inspect the failure log below, current git diff, and docs/context.md.\n"
-        f"Do NOT implement production edits yourself. Write a concrete root-cause diagnosis and step-by-step "
-        f"fix plan to {out_handoff} and reply with the path.\n\n"
-        f"--- FAILURE LOG ---\n{log_text}\n"
-    )
+    brief_path.parent.mkdir(parents=True, exist_ok=True)
+    brief_path.write_text(_advisor_brief(key, entry, log_text, out_handoff), encoding="utf-8")
 
     if mode in HERDR_FREE_MODES:
-        brief_path = root / ".bong" / "handoffs" / f"ticket-{key}-advisor-brief.md"
-        brief_path.parent.mkdir(parents=True, exist_ok=True)
-        brief_path.write_text(prompt, encoding="utf-8")
         # subagents and single need no Herdr pane. The brief is the consultation itself: the orchestrator hands it to the Advisor.
         answered = True
         result = {
@@ -538,6 +625,7 @@ def escalate_to_advisor(
         }
     else:
         spawn_info = spawn_agent_pane(config, "advisor", name="advisor", cwd=root, state_path=state_path, repo_root=root)
+        prompt = _herdr_consult_prompt(key, entry, brief_path, out_handoff)
         ask_res = ask_agent_pane("advisor", prompt, handoff_path=out_handoff, timeout_ms=wait_ms, repo_root=root)
         answered = ask_res["status"] == "ok"
         result = {
@@ -546,18 +634,21 @@ def escalate_to_advisor(
             "ticket_id": key,
             "spawn": spawn_info,
             "response": ask_res,
+            "brief_path": str(brief_path),
             "handoff_path": str(out_handoff),
         }
 
-    if answered:
+    def record_outcome(locked: dict[str, Any]) -> None:
+        recorded = _ticket_entry(locked, key)
+        if answered:
+            recorded["advisor_consultations"] += 1
+            recorded["post_advisor_failures"] = 0
+        else:
+            recorded["advisor_attempts_unanswered"] += 1
+        locked["tickets"][key] = recorded
 
-        def record_consultation(locked: dict[str, Any]) -> None:
-            consulted = _ticket_entry(locked, key)
-            consulted["advisor_consultations"] += 1
-            consulted["post_advisor_failures"] = 0
-            locked["tickets"][key] = consulted
-
-        update_state(record_consultation, state_path=state_path, repo_root=root)
+    saved = update_state(record_outcome, state_path=state_path, repo_root=root)
+    result.update(_escalation_flags(_ticket_entry(saved, key), True, trigger_after, max_post_retries))
     return result
 
 
@@ -721,7 +812,8 @@ def main(argv: list[str] | None = None) -> int:
                 return 2
 
         emit(out, pretty=args.pretty)
-        return 0
+        consulted_already = args.command == "escalate" and out["status"] == "already_consulted"
+        return 1 if consulted_already else 0
     except Exception as exc:
         print(json.dumps({"error": str(exc)}), file=sys.stderr)
         return 1

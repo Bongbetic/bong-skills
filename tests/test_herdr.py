@@ -68,6 +68,8 @@ def _herdr_fake(calls: list[list[str]], options: dict) -> Callable[..., subproce
             code, stderr = 1, "close boom"
         elif cmd[:3] == ["herdr", "agent", "read"]:
             stdout = "advisor reply"
+        if cmd[:3] == ["herdr", "agent", "prompt"] and code == 0 and options.get("state_after_prompt"):
+            options["agent_state"] = options["state_after_prompt"]
         if check and code != 0:
             raise RuntimeError(f"Command failed ({code}): {' '.join(cmd)}\n{stderr}")
         return subprocess.CompletedProcess(cmd, code, stdout=stdout, stderr=stderr)
@@ -604,7 +606,7 @@ class TestHerdrSubcommands(_HerdrCliRepo):
             [
                 ["herdr", "status"],
                 ["herdr", "pane", "layout", "--pane", "w1:p1"],
-                ["herdr", "pane", "split", "--current", "--direction", "right", "--cwd", cwd, "--no-focus"],
+                ["herdr", "pane", "split", "--pane", "w1:p1", "--direction", "right", "--cwd", cwd, "--no-focus"],
                 [
                     "herdr", "agent", "start", "worker-1", "--kind", "codex", "--pane", "w1:p9",
                     "--", "-m", "gpt-5.4", "-c", "model_reasoning_effort=medium",
@@ -847,6 +849,283 @@ class TestHerdrSubcommands(_HerdrCliRepo):
         self.assertEqual(json.loads(result.stdout), {"closed": [], "failed": []})
         self.assertEqual(self.calls, [])
         self.assertEqual(sorted(self.state()["panes"]), ["worker-1"])
+
+
+class TestBlockedAfterPrompt(_HerdrCliRepo):
+    """The agent is idle before the prompt and stops at an approval dialog after it: no answer came back."""
+
+    def stop_at_dialog_after_prompt(self) -> None:
+        self.herdr["agent_state"] = "idle"
+        self.herdr["state_after_prompt"] = "blocked"
+
+    def test_ask_reports_blocked_when_the_agent_stops_at_a_dialog(self) -> None:
+        self.stop_at_dialog_after_prompt()
+        result = self.run_main(self.config(), "ask", "worker-1", "--prompt", "hi")
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        out = json.loads(result.stdout)
+        self.assertEqual(out["status"], "blocked")
+        self.assertEqual(out["terminal_output"], "advisor reply")
+
+    def test_escalate_returns_blocked_and_counts_no_consultation(self) -> None:
+        cfg = self.config()
+        self.record_failures(cfg, 4)
+        self.stop_at_dialog_after_prompt()
+        result = bong_herdr.escalate_to_advisor(cfg, "21", self.log_file, repo_root=self.root)
+        self.assertEqual(result["status"], "blocked")
+        self.assertEqual(self.state()["tickets"]["21"]["advisor_consultations"], 0)
+
+    def test_blocked_forced_escalate_keeps_the_consultation_and_post_failure_counts(self) -> None:
+        cfg = self.config()
+        self.write_state(
+            {
+                "panes": {},
+                "tickets": {
+                    "21": {"consecutive_failures": 5, "advisor_consultations": 1, "post_advisor_failures": 1, "history": []}
+                },
+            }
+        )
+        self.stop_at_dialog_after_prompt()
+        result = bong_herdr.escalate_to_advisor(cfg, "21", self.log_file, force=True, repo_root=self.root)
+        self.assertEqual(result["status"], "blocked")
+        ticket = self.state()["tickets"]["21"]
+        self.assertEqual(ticket["advisor_consultations"], 1)
+        self.assertEqual(ticket["post_advisor_failures"], 1)
+
+
+class TestAdvisorBriefFile(_HerdrRepo):
+    def test_herdr_prompt_is_short_and_the_brief_holds_the_log_tail(self) -> None:
+        cfg = self.config()
+        self.record_failures(cfg, 4)
+        lines = [f"line {i:06d} " + "x" * 90 for i in range(3000)]  # about 300 KB
+        self.log_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        handoff_dir = self.root / ".bong" / "handoffs"
+        bong_herdr.escalate_to_advisor(cfg, "21", self.log_file, repo_root=self.root)
+        prompts = [cmd for cmd in self.calls if cmd[:3] == ["herdr", "agent", "prompt"]]
+        self.assertEqual(len(prompts), 1)
+        prompt_text = prompts[0][4]
+        self.assertLess(len(prompt_text), 4000)
+        self.assertIn(str(handoff_dir / "ticket-21-advisor-brief.md"), prompt_text)
+        self.assertIn(str(handoff_dir / "ticket-21-advisor.md"), prompt_text)
+        brief = (handoff_dir / "ticket-21-advisor-brief.md").read_text(encoding="utf-8")
+        self.assertIn("2600 lines cut", brief)
+        self.assertIn(lines[2600], brief)
+        self.assertIn(lines[-1], brief)
+        self.assertNotIn(lines[2599], brief)
+        self.assertNotIn(lines[0], brief)
+        self.assertIn("fail 1", brief)
+
+
+class TestSpawnReuseMatch(_HerdrCliRepo):
+    """A live tracked pane is reused only for the same role and working directory."""
+
+    def test_same_role_and_cwd_is_reused_without_a_split(self) -> None:
+        self.seed_panes({"worker-1": "w1:p2"})
+        result = self.run_main(self.config(), "spawn", "worker", "--name", "worker-1", "--cwd", str(self.root))
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["status"], "reused")
+        self.assertEqual(self.calls, [["herdr", "status"], ["herdr", "agent", "get", "worker-1"]])
+
+    def test_recorded_cwd_given_as_a_symlink_to_the_same_directory_is_reused(self) -> None:
+        links = tempfile.TemporaryDirectory(prefix="bong-herdr-link-")
+        self.addCleanup(links.cleanup)
+        link = Path(links.name) / "repo-link"
+        os.symlink(self.root, link)
+        self.write_state(
+            {
+                "panes": {
+                    "worker-1": {"pane_id": "w1:p2", "role": "worker", "kind": "codex", "model": "", "effort": "", "cwd": str(link)}
+                },
+                "tickets": {},
+            }
+        )
+        result = self.run_main(self.config(), "spawn", "worker", "--name", "worker-1", "--cwd", str(self.root))
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["status"], "reused")
+
+    def test_different_cwd_is_refused_and_splits_no_pane(self) -> None:
+        self.seed_panes({"worker-1": "w1:p2"})
+        other = self.root / "other"
+        other.mkdir()
+        result = self.run_main(self.config(), "spawn", "worker", "--name", "worker-1", "--cwd", str(other))
+        error = self.assert_json_error(result)
+        self.assertIn("Pane w1:p2", error)
+        self.assertIn(f"cwd '{self.root}'", error)
+        self.assertIn("role 'worker'", error)
+        self.assertIn("stop --name worker-1", error)
+        self.assertFalse(any(cmd[:3] == ["herdr", "pane", "split"] for cmd in self.calls))
+        self.assertEqual(self.state()["panes"]["worker-1"]["pane_id"], "w1:p2")
+
+    def test_different_role_is_refused_and_splits_no_pane(self) -> None:
+        self.seed_panes({"worker-1": "w1:p2"})
+        result = self.run_main(self.config(), "spawn", "advisor", "--name", "worker-1")
+        error = self.assert_json_error(result)
+        self.assertIn("Pane w1:p2", error)
+        self.assertIn("role 'worker'", error)
+        self.assertIn("stop --name worker-1", error)
+        self.assertFalse(any(cmd[:3] == ["herdr", "pane", "split"] for cmd in self.calls))
+
+
+class TestSplitTargetsCallerPane(_HerdrCliRepo):
+    """herdr pane split takes --pane <ID>: the new pane goes beside the pane whose layout was measured."""
+
+    def split_command(self) -> list[str]:
+        return next(cmd for cmd in self.calls if cmd[:3] == ["herdr", "pane", "split"])
+
+    def test_split_carries_the_pane_id_that_was_measured(self) -> None:
+        with mock.patch.dict(os.environ, {"HERDR_PANE_ID": "w1:p7"}):
+            result = self.run_main(self.config(), "spawn", "worker", "--name", "worker-1", "--cwd", str(self.root))
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        self.assertIn(["herdr", "pane", "layout", "--pane", "w1:p7"], self.calls)
+        self.assertEqual(
+            self.split_command(),
+            [
+                "herdr", "pane", "split", "--pane", "w1:p7", "--direction", "right",
+                "--cwd", str(self.root.resolve()), "--no-focus",
+            ],
+        )
+
+    def test_split_uses_current_only_when_no_pane_id_is_known(self) -> None:
+        with mock.patch.dict(os.environ, {"HERDR_PANE_ID": ""}):
+            result = self.run_main(self.config(), "spawn", "worker", "--name", "worker-1", "--cwd", str(self.root))
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        self.assertIn(["herdr", "pane", "layout", "--current"], self.calls)
+        self.assertIn("--current", self.split_command())
+
+
+class TestAdvisorEnabledIsJsonTrue(unittest.TestCase):
+    """validate_config enables the advisor only for JSON true; advisor_enabled must agree."""
+
+    def test_only_json_true_enables_the_advisor(self) -> None:
+        cases = [("false", False), ("true", False), (1, False), (True, True), (False, False)]
+        for value, expected in cases:
+            with self.subTest(enabled=value):
+                cfg = {"roles": {"advisor": {"enabled": value, "agent": "claude"}}}
+                self.assertIs(bong_herdr.advisor_enabled(cfg), expected)
+
+    def test_missing_enabled_key_is_disabled(self) -> None:
+        self.assertIs(bong_herdr.advisor_enabled({"roles": {"advisor": {"agent": "claude"}}}), False)
+        self.assertIs(bong_herdr.advisor_enabled({}), False)
+
+
+class TestUnansweredAdvisorAttempts(_HerdrCliRepo):
+    """Two consultations the Advisor did not answer (timeout or blocked) end autonomous retries."""
+
+    def prompts_sent(self) -> int:
+        return len([cmd for cmd in self.calls if cmd[:3] == ["herdr", "agent", "prompt"]])
+
+    def test_two_unanswered_consultations_require_human_escalation(self) -> None:
+        cfg = self.config()
+        self.record_failures(cfg, 4)
+        self.herdr["prompt_fail"] = (1, PROMPT_TIMEOUT_STDERR)
+        first = bong_herdr.escalate_to_advisor(cfg, "21", self.log_file, repo_root=self.root)
+        self.assertEqual(first["status"], "timeout")
+        self.assertEqual(self.state()["tickets"]["21"]["advisor_attempts_unanswered"], 1)
+        self.assertFalse(first["human_escalation_required"])
+
+        second = bong_herdr.escalate_to_advisor(cfg, "21", self.log_file, repo_root=self.root)
+        self.assertEqual(second["status"], "timeout")
+        self.assertEqual(self.state()["tickets"]["21"]["advisor_attempts_unanswered"], 2)
+        self.assertTrue(second["human_escalation_required"])
+        self.assertFalse(second["advisor_required"])
+
+        record = bong_herdr.record_failure(cfg, "21", "fail 5", repo_root=self.root)
+        self.assertTrue(record["human_escalation_required"])
+        self.assertFalse(record["advisor_required"])
+
+        third = bong_herdr.escalate_to_advisor(cfg, "21", self.log_file, repo_root=self.root)
+        self.assertEqual(third["status"], "human_escalation_required")
+        self.assertEqual(self.prompts_sent(), 2)
+
+    def test_one_blocked_and_one_timeout_both_count_as_unanswered(self) -> None:
+        cfg = self.config()
+        self.record_failures(cfg, 4)
+        self.herdr["state_after_prompt"] = "blocked"
+        blocked = bong_herdr.escalate_to_advisor(cfg, "21", self.log_file, repo_root=self.root)
+        self.assertEqual(blocked["status"], "blocked")
+        self.assertEqual(self.state()["tickets"]["21"]["advisor_attempts_unanswered"], 1)
+        self.assertFalse(blocked["human_escalation_required"])
+
+        self.herdr["state_after_prompt"] = None
+        self.herdr["agent_state"] = "idle"
+        self.herdr["prompt_fail"] = (1, PROMPT_TIMEOUT_STDERR)
+        timed_out = bong_herdr.escalate_to_advisor(cfg, "21", self.log_file, repo_root=self.root)
+        self.assertEqual(timed_out["status"], "timeout")
+        self.assertEqual(self.state()["tickets"]["21"]["advisor_attempts_unanswered"], 2)
+        self.assertTrue(timed_out["human_escalation_required"])
+        self.assertFalse(timed_out["advisor_required"])
+
+    def test_force_does_not_bypass_the_unanswered_cap(self) -> None:
+        cfg = self.config()
+        self.record_failures(cfg, 4)
+        self.herdr["prompt_fail"] = (1, PROMPT_TIMEOUT_STDERR)
+        bong_herdr.escalate_to_advisor(cfg, "21", self.log_file, repo_root=self.root)
+        bong_herdr.escalate_to_advisor(cfg, "21", self.log_file, repo_root=self.root)
+        forced = bong_herdr.escalate_to_advisor(cfg, "21", self.log_file, force=True, repo_root=self.root)
+        self.assertEqual(forced["status"], "human_escalation_required")
+        self.assertEqual(self.prompts_sent(), 2)
+        self.assertEqual(self.state()["tickets"]["21"]["advisor_attempts_unanswered"], 2)
+
+    def test_reset_failures_clears_the_unanswered_counter(self) -> None:
+        cfg = self.config()
+        self.record_failures(cfg, 4)
+        self.herdr["prompt_fail"] = (1, PROMPT_TIMEOUT_STDERR)
+        bong_herdr.escalate_to_advisor(cfg, "21", self.log_file, repo_root=self.root)
+        bong_herdr.reset_failures("21", repo_root=self.root)
+        self.assertEqual(self.state()["tickets"], {})
+        self.record_failures(cfg, 4)
+        result = bong_herdr.escalate_to_advisor(cfg, "21", self.log_file, repo_root=self.root)
+        self.assertEqual(result["status"], "timeout")
+        self.assertEqual(self.state()["tickets"]["21"]["advisor_attempts_unanswered"], 1)
+
+
+class TestAnsweredConsultationOnce(_HerdrCliRepo):
+    """After an answered consultation, escalate does not consult again unless --force is given."""
+
+    def test_escalate_without_force_after_an_answer_does_not_consult_again(self) -> None:
+        cfg = self.config()
+        self.record_failures(cfg, 4)
+        first = self.run_main(cfg, "escalate", "21", "--log-file", str(self.log_file))
+        self.assertEqual(first.exit_code, 0, first.stderr)
+        bong_herdr.record_failure(cfg, "21", "post 1", repo_root=self.root)
+
+        second = self.run_main(cfg, "escalate", "21", "--log-file", str(self.log_file))
+        self.assertEqual(second.exit_code, 1, second.stderr)
+        out = json.loads(second.stdout)
+        self.assertEqual(out["status"], "already_consulted")
+        self.assertEqual(out["consecutive_failures"], 5)
+        self.assertEqual(out["advisor_consultations"], 1)
+        self.assertEqual(out["post_advisor_failures"], 1)
+        ticket = self.state()["tickets"]["21"]
+        self.assertEqual(ticket["advisor_consultations"], 1)
+        self.assertEqual(ticket["post_advisor_failures"], 1)
+        self.assertEqual(len([cmd for cmd in self.calls if cmd[:3] == ["herdr", "agent", "prompt"]]), 1)
+
+    def test_post_advisor_cap_is_reached_when_escalate_runs_between_failures(self) -> None:
+        cfg = self.config()
+        self.record_failures(cfg, 4)
+        answered = bong_herdr.escalate_to_advisor(cfg, "21", self.log_file, repo_root=self.root)
+        self.assertEqual(answered["status"], "escalated")
+        bong_herdr.record_failure(cfg, "21", "post 1", repo_root=self.root)
+        between = bong_herdr.escalate_to_advisor(cfg, "21", self.log_file, repo_root=self.root)
+        self.assertEqual(between["status"], "already_consulted")
+
+        capped = bong_herdr.record_failure(cfg, "21", "post 2", repo_root=self.root)
+        self.assertEqual(capped["post_advisor_failures"], 2)
+        self.assertTrue(capped["human_escalation_required"])
+        self.assertFalse(capped["advisor_required"])
+        stop = bong_herdr.escalate_to_advisor(cfg, "21", self.log_file, repo_root=self.root)
+        self.assertEqual(stop["status"], "human_escalation_required")
+
+    def test_forced_escalate_consults_again_and_resets_post_failures(self) -> None:
+        cfg = self.config()
+        self.record_failures(cfg, 4)
+        bong_herdr.escalate_to_advisor(cfg, "21", self.log_file, repo_root=self.root)
+        bong_herdr.record_failure(cfg, "21", "post 1", repo_root=self.root)
+        forced = bong_herdr.escalate_to_advisor(cfg, "21", self.log_file, force=True, repo_root=self.root)
+        self.assertEqual(forced["status"], "escalated")
+        ticket = self.state()["tickets"]["21"]
+        self.assertEqual(ticket["advisor_consultations"], 2)
+        self.assertEqual(ticket["post_advisor_failures"], 0)
 
 
 if __name__ == "__main__":
