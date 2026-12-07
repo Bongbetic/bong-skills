@@ -1,49 +1,32 @@
 ---
 name: bong-plan
-description: >-
-  Research the codebase and Context7 docs, grill ambiguities, write a structured
-  spec in docs/plans/YYYY-MM-DD-topic.md, partition work into conflict-free
-  parent/child tickets with Touches ownership and binary Acceptance Criteria,
-  and publish to GitHub, Gitea (gt), or GitLab.
+description: Use when the user wants a feature or project planned, specified, or broken into tickets before any coding starts.
 ---
 
-# `bong-plan` — Spec & Conflict-Free Ticket Breakdown
+# bong-plan
 
-Turn project requirements into an approved spec and a conflict-free ticket DAG locked to the issue tracker.
+1. Run `python3 .bong/scripts/bong_flow.py preflight --need 2`. Continue on `status` `ok`. On a missing script or `fail`, stop and tell the user to run `setup-bong-skills`.
+2. Scale gate: a trivial or focused change (one file, one obvious fix, no design decision) needs no spec. Say so in one line, then stop: make the change directly, or let the user decide.
+3. Create one task per remaining step. Mirror the steps in the host task-list tool; without one, keep `.bong/handoffs/tasks.md`.
+4. Read `docs/context.md`, `docs/rules.md` and `docs/design.md`. If one is missing, stop and run `setup-bong-skills`.
+5. Research before asking. Dispatch the Researcher role (read-only, or a Herdr `researcher` pane) to map affected files, types, tests and call sites. Follow `.bong/refs/context7.md` for library docs. Save non-trivial findings in `docs/research/YYYY-MM-DD-<topic>.md` with `file:line` and pinned versions.
+6. Grill open decisions through the host question tool (`.bong/refs/protocol.md`), one cluster per call: at most 3 questions, 2 or 3 options each, recommended option first. Open-ended questions go in chat. Record each settled decision as a dated one-line entry in `docs/context.md`.
+7. Draft `docs/plans/YYYY-MM-DD-<topic>.md` in the template below:
+   - Shared contracts (schemas, types, migrations) go in early blocking tickets, so parallel tickets do not collide.
+   - Parallel tickets have disjoint `Touches:`, never empty.
+   - UI screens change without an approved prototype in `docs/design.md`: the first UI ticket is a prototype gate (`Labels: ticket, prototype, needs-human`) blocking every production UI ticket; `bong-prototype` handles it.
+   - Credentials, dashboards, DNS, billing and production actions: `needs-human` tickets with numbered steps and a command that checks the result.
+   - `ready-for-agent` tickets have one goal, `Touches`, `Blocked by`, Scope, Out of Scope, binary `- [ ]` Acceptance Criteria and one exact Verification command.
+   - An open design question: `Labels: ticket, needs-grilling`.
+   - Blockers: `Blocked by: T1, T2` or `Blocked by: none`.
+   - Verification runs without a shell: wrap shell syntax in `sh -c '...'`.
+8. Check the rules: run `python3 .bong/scripts/bong_flow.py rules --touches <glob>` with each ticket's Touches. List each ticket that breaks a rule. The user resolves each: changes the ticket or the rule in `docs/rules.md`. Continue when the list is empty.
+9. Run `python3 .bong/scripts/bong_tracker.py lint-plan docs/plans/<file>.md`. Fix every error; rerun until it exits `0`.
+10. Approval gate. Show the ticket count by label, the wave order (what runs together, what waits), and each ticket's title, Touches, blockers and Acceptance Criteria. Ask through the host question tool: Approve, Adjust, Cancel. Get the user's explicit approval before creating any issue. Adjust: change the draft, go to step 8. Cancel: stop.
+11. Publish: `python3 .bong/scripts/bong_tracker.py publish-plan docs/plans/<file>.md`. `--dry-run` prints the commands only. It writes `<!-- bong-parent: #N -->` and `<!-- bong-issue: #M -->` markers into the plan, so a rerun after a partial failure creates nothing twice.
+12. Set **Active Focus** in `docs/context.md` to parent `#<N>` and open tickets. Ask through the host question tool what comes next: `bong-prototype` (when a prototype gate ticket exists) or `bong-orchestrate`.
 
-## Step 1: Pre-Flight Context Check
-
-1. Confirm `.bong/config.json`, `docs/rules.md`, and `docs/context.md` exist. If missing, stop and run `setup-bong-skills` first.
-2. Run `python3 .bong/scripts/bong_tracker.py verify`.
-3. Read `docs/context.md`, `docs/rules.md`, and `docs/design.md`.
-
-## Step 2: Research First (Read-Only + Context7)
-
-Before grilling the user on things code or docs already settle:
-- Dispatch the **Researcher** role (read-only subagent or Herdr `researcher` pane via `bong_herdr.py spawn researcher`, fallback direct read-only inspection) to map relevant existing files, types, tests, and call sites.
-- For every external library/SDK/framework involved, query live documentation via Context7 (when enabled in `.bong/config.json`):
-  ```bash
-  npx ctx7@latest library "<LibraryName>" "<specific topic>"
-  npx ctx7@latest docs "/<org>/<project>" "<specific question>"
-  ```
-  Rules: max 3 lookups per library question; never include secrets or proprietary code; run outside network-restricted sandboxes. If Context7 fails or quota is exhausted, inspect installed source/types or official docs and note the fallback explicitly.
-- Save non-trivial findings in `docs/research/YYYY-MM-DD-<topic>.md` (or `.bong/handoffs/`) and cite exact `file:line` and pinned versions.
-
-## Step 3: Grill Unresolved Decisions
-
-Walk remaining product, architecture, and edge-case forks with the user one focused cluster at a time, giving a concrete recommended default for each question. Do not silently assume behavior.
-Record settled decisions as dated one-line ADRs in `docs/context.md`.
-
-## Step 4: Draft the Spec (`docs/plans/YYYY-MM-DD-<short-topic>.md`)
-
-Design the breakdown so parallel execution is fast and conflict-free:
-- **Foundation / shared contracts first:** Schemas, shared types, interfaces, and migrations land in early blocking tickets so later feature tickets do not touch the same files.
-- **Disjoint `Touches:` per parallel branch:** Partition files/directories explicitly (`src/auth/**`, `src/billing/**`) so sibling tickets can run simultaneously in separate worktrees without overlap. Never leave `Touches:` blank on parallel tickets.
-- **GUI Prototype Gate:** If the feature introduces or changes GUI screens/flows and `docs/design.md` does not yet lock an approved prototype for it, make the first UI ticket a `prototype` gate (`Labels: ticket, prototype, needs-human`) blocking all production UI tickets (`bong-prototype`).
-- **HITL tickets (`needs-human`):** Extract credentials, external dashboard setup, DNS, billing, or prod actions into explicit `needs-human` tickets containing numbered steps + a machine-checkable verification command.
-- **Readiness bar:** Every autonomous ticket (`Labels: ticket, ready-for-agent`) must have: single goal, explicit `Touches:`, `Blocked by:`, `Scope`, `Out of Scope`, binary `Acceptance Criteria` (`- [ ]`), and exact `Verification` command(s). Any ticket with unresolved design questions gets `Labels: ticket, needs-grilling`.
-
-Use this exact structure in `docs/plans/YYYY-MM-DD-<short-topic>.md` (required for `bong_tracker.py publish-plan`):
+## Plan template
 
 ```markdown
 # <Spec Title>
@@ -70,22 +53,3 @@ Use this exact structure in `docs/plans/YYYY-MM-DD-<short-topic>.md` (required f
 **Acceptance Criteria**
 - [ ] ...
 ```
-
-## Step 5: Ticket Count & Breakdown Approval Gate
-
-Before creating any tracker issue, present to the user:
-1. Total ticket count and breakdown by classification (`ready-for-agent`, `prototype`, `needs-human`, `needs-grilling`).
-2. Proposed parallel wave order (which tickets run concurrently without `Touches:` conflict, which wait on blockers).
-3. Each ticket's title, `Touches:`, blockers, and Acceptance Criteria.
-
-Wait for explicit user approval (adjust scope/splits if requested).
-
-## Step 6: Publish to Locked Tracker
-
-1. Run dry-run preview first if needed, then publish:
-   ```bash
-   python3 .bong/scripts/bong_tracker.py publish-plan docs/plans/YYYY-MM-DD-<short-topic>.md
-   ```
-   The script writes `<!-- bong-parent: #N -->` and `<!-- bong-issue: #M -->` back into the plan file immediately after each issue creation, making retries safe after partial network failures.
-2. Update `docs/context.md` **Active Focus** with the new Parent Spec `#N` and open child queue.
-3. Ask whether to start execution now with `bong-orchestrate` (or `bong-prototype` first if a prototype gate was created).

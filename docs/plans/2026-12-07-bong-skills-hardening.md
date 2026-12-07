@@ -215,7 +215,7 @@ Then T23: one real run of setup, plan and orchestrate on a throwaway repository.
 - [x] T13 Shared reference files
 - [x] T24 Skill checker: drift, budget, must-keep rules
 - [ ] T14 Rewrite `setup-bong-skills`
-- [ ] T15 Rewrite `bong-plan`
+- [x] T15 Rewrite `bong-plan`
 - [ ] T16 Rewrite `bong-orchestrate`
 - [ ] T17 Rewrite `bong-review`
 - [ ] T18 Rewrite `bong-triage`
