@@ -1314,7 +1314,8 @@ def _in_spec_branch(repo_root: Path, head: str, branch: str | None = None) -> bo
 def _landing_spec_branch(config: dict[str, Any], repo_root: Path, tid: str, parent: str | int | None) -> str | None:
     """The bong/spec-<P> a ticket must be landed in to close: P from the caller, else from its issue; None if neither.
 
-    The issue is read only when the caller gave no parent.
+    Only close_wave passes a parent, after bong_flow._not_closable has checked that the issue names it. The CLI
+    never does, so it reads the parent from the issue. The issue is read only when the caller gave no parent.
     """
     if parent is not None:
         return f"bong/spec-{validate_id(parent)}"
@@ -1356,7 +1357,8 @@ def ticket_close(
 ) -> dict[str, Any]:
     """Close an issue ONLY when --verified is asserted and its evidence passes, or no_evidence gives a reason.
 
-    parent is the spec whose branch must contain the ticket head; without it, the parent the issue names.
+    parent is the spec whose branch must contain the ticket head. Only close_wave passes it, and it has already
+    checked that the issue names that parent (bong_flow._not_closable); without it, the issue's parent is read.
 
     The close command runs first and the closing comment after it, so a failed close leaves no comment. A failed
     comment after a successful close is reported in the result ("comment": "failed") and not raised: the ticket
@@ -1662,12 +1664,6 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_cls.add_argument("ticket_id", help="Issue number")
     p_cls.add_argument("--verified", action="store_true", help="Confirm checks and bong-review passed")
-    p_cls.add_argument(
-        "--parent",
-        default=None,
-        metavar="N",
-        help="Parent spec issue number whose bong/spec-<N> branch must hold the ticket (default: the issue's parent)",
-    )
     comment_source = p_cls.add_mutually_exclusive_group()
     comment_source.add_argument("--comment", default=None, help="Optional closing comment")
     comment_source.add_argument("--comment-file", default=None, help="File containing closing comment")
@@ -1764,13 +1760,7 @@ def main(argv: list[str] | None = None) -> int:
             tid = validate_id(args.ticket_id)
             text = _read_text_arg(args.comment, args.comment_file)
             out = ticket_close(
-                config,
-                repo_root,
-                tid,
-                args.verified,
-                comment_text=text,
-                no_evidence=args.no_evidence,
-                parent=args.parent,
+                config, repo_root, tid, args.verified, comment_text=text, no_evidence=args.no_evidence
             )
         elif args.command == "finish-spec":
             result = finish_spec(

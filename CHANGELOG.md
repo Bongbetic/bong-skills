@@ -53,7 +53,7 @@ All notable changes to bong-skills are listed here. The format follows [Keep a C
 - `gate-ticket` records the Touches, Verification and applying `must` rule ids it ran under; `land-ticket` refuses checks that ran under other values, so after `start-ticket --refresh` the ticket passes `gate-ticket` and review again.
 - A rule binds the tickets gated after it was added: `land-ticket` needs evidence for every applying `must` rule; closing a landed ticket needs it only for the rules in force at its gate.
 - `ticket-close --verified` refuses a ticket whose branch is not merged into its spec branch; `land-ticket` comes first. `--no-evidence` is unaffected.
-- `start-ticket`, `gate-ticket`, `land-ticket` and `close-wave` refuse a ticket whose issue names another parent spec; `ticket-close --verified` checks the merge into the ticket's own spec branch and takes an optional `--parent`.
+- `start-ticket`, `gate-ticket`, `land-ticket` and `close-wave` refuse a ticket whose issue names another parent spec; `ticket-close --verified` checks the merge into the ticket's own spec branch.
 - `gate-ticket` on a ticket that is already merged reports stage `landed` and records no failure; `resume` gives such a ticket `close`, or `human` with a `note` when its evidence files are missing.
 - `bong-triage` closes a ready issue with no parent spec after a direct change, when the user confirms it, with `--no-evidence`.
 

@@ -1959,12 +1959,24 @@ class TestTicketCloseEvidence(unittest.TestCase):
         self.assertEqual(self._close_by_issue(fake, repo)["evidence"], "checked")
         self.assertEqual(_writes(fake.calls), [CLOSE_CMD])
 
-    def test_cli_parent_flag_checks_that_spec_branch(self) -> None:
+    def test_cli_parent_flag_is_a_usage_error_and_closes_nothing(self) -> None:
         repo = self._repo(landed=False)
         self._write_passing(repo)
-        _git(repo, "branch", "bong/spec-2", "bong/ticket-7")
+        _git(repo, "branch", "bong/spec-99", "bong/ticket-7")
         fake = CloseFake()
-        result = self._close_cli(repo, fake, ["7", "--verified", "--parent", "1"])
+        fake.views[7] = make_issue(7, READY, "src/a.py", parent=1)
+        result = self._close_cli(repo, fake, ["7", "--verified", "--parent", "99"])
+        self.assertEqual(result.exit_code, 2, result.stdout)
+        self.assertIn("unrecognized arguments: --parent 99", result.stderr)
+        self.assertEqual(_writes(fake.calls), [])
+
+    def test_cli_close_takes_the_parent_from_the_issue_and_refuses_a_head_only_in_another_spec(self) -> None:
+        repo = self._repo(landed=False)
+        self._write_passing(repo)
+        _git(repo, "branch", "bong/spec-99", "bong/ticket-7")
+        fake = CloseFake()
+        fake.views[7] = make_issue(7, READY, "src/a.py", parent=1)
+        result = self._close_cli(repo, fake, ["7", "--verified"])
         self.assertEqual(result.exit_code, 1, result.stderr)
         self.assertEqual(
             result.stdout,
@@ -2330,7 +2342,8 @@ class TestTrackerCliPerPlatform(CliTestCase):
     def test_ticket_close_with_passing_evidence_through_the_cli(self) -> None:
         repo, head = self._repo_with_passing_evidence()
         fake = CliFake()
-        result = self.cli(repo, fake, ["ticket-close", "7", "--verified", "--parent", "42", "--comment", "Done"])
+        fake.views[7] = make_issue(7, READY, "src/a.py", parent=42)
+        result = self.cli(repo, fake, ["ticket-close", "7", "--verified", "--comment", "Done"])
         self.assertEqual(result.exit_code, 0, result.stderr)
         self.assertEqual(
             json.loads(result.stdout),
@@ -2348,9 +2361,8 @@ class TestTrackerCliPerPlatform(CliTestCase):
             comment = Path(tmp) / "close.md"
             comment.write_text("Closed by CI\n", encoding="utf-8")
             fake = CliFake()
-            result = self.cli(
-                repo, fake, ["ticket-close", "7", "--verified", "--parent", "42", "--comment-file", str(comment)]
-            )
+            fake.views[7] = make_issue(7, READY, "src/a.py", parent=42)
+            result = self.cli(repo, fake, ["ticket-close", "7", "--verified", "--comment-file", str(comment)])
         self.assertEqual(result.exit_code, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout)["comment"], "posted")
         self.assertEqual(fake.comments, ["Closed by CI\n"])
