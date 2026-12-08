@@ -302,6 +302,13 @@ def _wrong_parent_reason(issue: dict[str, Any], parent: int) -> str:
     return f"ticket #{bong_tracker._issue_num(issue)} belongs to spec #{named}, not #{parent}"
 
 
+def _closed_reason(issue: dict[str, Any], ticket: int) -> str:
+    """Why start-ticket must not start a closed issue; '' when the issue is open."""
+    if bong_tracker._issue_state(issue) != "closed":
+        return ""
+    return f"ticket #{ticket} is closed; start-ticket works on open tickets only"
+
+
 def _landed_in_spec(repo_root: Path, ticket: int, parent: int) -> bool:
     """True when land-ticket merged the ticket's head into bong/spec-<parent>.
 
@@ -904,8 +911,12 @@ def start_ticket(
     """Create the ticket worktree, record its Touches and Verification, set in-progress and return the brief.
 
     The record is what gate-ticket and land-ticket compare the live issue with. refresh replaces it.
+    A closed issue is refused first, before any write, refresh included.
     """
     issue = bong_tracker.ticket_view(config, repo_root, str(ticket))
+    closed = _closed_reason(issue, ticket)
+    if closed:
+        return {"status": "fail", "ticket": ticket, "parent": parent, "reason": closed}
     wrong = _wrong_parent_reason(issue, parent)
     if wrong:
         return {"status": "fail", "ticket": ticket, "parent": parent, "reason": wrong}
@@ -1266,11 +1277,18 @@ def close_wave(
             continue
         comment = f"Closed by close-wave: ticket head {ticket_head_sha(repo_root, ticket)[:12]}, {comment_tail}"
         try:
-            bong_tracker.ticket_close(config, repo_root, str(ticket), True, comment_text=comment, parent=parent)
+            close_result = bong_tracker.ticket_close(
+                config, repo_root, str(ticket), True, comment_text=comment, parent=parent
+            )
         except (RuntimeError, ValueError, OSError) as exc:
             close_errors.append({"ticket": ticket, "error": f"close failed: {_one_line(exc)}"})
             continue
         closed.append(ticket)
+        if close_result.get("labels") == "failed":
+            label_error = _one_line(close_result.get("labels_error", ""))
+            close_errors.append(
+                {"ticket": ticket, "error": f"closed, but its state labels were not removed: {label_error}"}
+            )
         cleanup_error = _cleanup_closed(repo_root, parent, ticket, state_path)
         if cleanup_error:
             close_errors.append({"ticket": ticket, "error": cleanup_error})

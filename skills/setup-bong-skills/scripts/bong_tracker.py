@@ -23,6 +23,7 @@ from bong_common import (
     DEFAULT_CONFIG_PATH,
     add_common_args,
     emit,
+    error_detail,
     find_repo_root,
     load_config,
     normalize_remote_url,
@@ -147,7 +148,7 @@ def verify_tracker_auth(config: dict[str, Any], repo_root: Path | None = None) -
     cli = lock_info["cli"]
     proc = run_cmd([cli, "auth", "status"], cwd=repo_root or find_repo_root(), check=False)
     if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout or "").strip()
+        detail = error_detail(proc)
         raise RuntimeError(f"Tracker CLI '{cli} auth status' failed:\n{detail}")
     return {"status": "ok", **lock_info}
 
@@ -184,7 +185,7 @@ def ensure_labels(config: dict[str, Any], repo_root: Path | None = None) -> list
         if proc.returncode != 0:
             msg = (proc.stderr or proc.stdout or "").lower()
             if "already exists" not in msg and "has already been taken" not in msg:
-                raise RuntimeError(f"Failed creating label '{name}': {(proc.stderr or proc.stdout).strip()}")
+                raise RuntimeError(f"Failed creating label '{name}': {error_detail(proc)}")
         ensured.append(name)
     return ensured
 
@@ -504,7 +505,7 @@ def _link_gitlab_blockers(cli: str, repo: str, issue_num: int, blocker_nums: lis
             check=False,
         )
         if proc.returncode != 0:
-            detail = " ".join((proc.stderr or proc.stdout or "").split()) or "no output"
+            detail = " ".join(error_detail(proc).split()) or "no output"
             failures.append(f"#{b_num}: exit {proc.returncode}: {detail}")
     if failures:
         return "failed: " + "; ".join(failures)
@@ -1395,6 +1396,21 @@ def _check_ticket_evidence(
     return head
 
 
+def _clear_state_labels(config: dict[str, Any], repo_root: Path, tid: str) -> dict[str, str]:
+    """Remove every workflow state label and needs-triage from a closed issue in one edit, and report the outcome.
+
+    The ticket is already closed when this runs, so a failed edit is reported ("labels": "failed") and not raised.
+    The caller has already verified the remote lock.
+    """
+    platform, cli, repo, _ = get_remote_spec(config)
+    cmd = build_label_edit_cmd(platform, cli, repo, tid, [], [*TICKET_STATE_LABELS, "needs-triage"])
+    try:
+        run_cmd(cmd, cwd=repo_root)
+    except (RuntimeError, OSError) as exc:
+        return {"labels": "failed", "labels_error": str(exc)}
+    return {"labels": "cleared"}
+
+
 def ticket_close(
     config: dict[str, Any],
     repo_root: Path,
@@ -1409,9 +1425,11 @@ def ticket_close(
     parent is the spec whose branch must contain the ticket head. Only close_wave passes it, and it has already
     checked that the issue names that parent (bong_flow._not_closable); without it, the issue's parent is read.
 
-    The close command runs first and the closing comment after it, so a failed close leaves no comment. A failed
-    comment after a successful close is reported in the result ("comment": "failed") and not raised: the ticket
-    is already closed, and a raise would make the caller retry the close.
+    The close command runs first; a failed close leaves no label edit and no comment. Then one label edit removes
+    every workflow state label and needs-triage, and the closing comment goes last. A failed label edit is reported
+    in the result ("labels": "failed", with "labels_error") and not raised. A failed comment is reported in the
+    result ("comment": "failed") and not raised. The ticket is already closed by then, and a raise would make the
+    caller retry the close.
     """
     if not verified:
         raise ValueError("Refusing to close ticket without --verified flag after passing checks and bong-review.")
@@ -1446,6 +1464,7 @@ def ticket_close(
     run_cmd(cmd, cwd=repo_root)
 
     result: dict[str, Any] = {"ticket": int(tid), "closed": True, "verified": True, **evidence}
+    result.update(_clear_state_labels(config, repo_root, tid))
     lines = [comment_text] if comment_text else []
     if reason is not None:
         lines.append(f"Closed without evidence files: {reason}")
@@ -1574,7 +1593,7 @@ def _create_pr(
     if proc.returncode != 0:
         if "already exists" in f"{proc.stdout or ''}\n{proc.stderr or ''}".lower():
             return "exists", ""
-        detail = (proc.stderr or proc.stdout or "").strip()
+        detail = error_detail(proc)
         raise RuntimeError(f"Pull request create failed ({proc.returncode}): {' '.join(cmd)}\n{detail}")
     url = _last_url(proc.stdout or "")
     return (url or "created"), url

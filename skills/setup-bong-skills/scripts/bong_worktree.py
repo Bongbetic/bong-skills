@@ -20,6 +20,7 @@ from bong_common import (
     DEFAULT_CONFIG_PATH,
     add_common_args,
     emit,
+    error_detail,
     find_repo_root,
     load_config,
     normalize_pattern,
@@ -286,7 +287,7 @@ def _merge_failure(
         for p in run_cmd(["git", "diff", "--name-only", "-z", "--diff-filter=U"], cwd=spec_wt).stdout.split("\0")
         if p
     ]
-    detail = (merge_proc.stderr or merge_proc.stdout or "").strip() or (
+    detail = error_detail(merge_proc) or (
         f"git merge exited with status {merge_proc.returncode}"
     )
     if not conflict_files:

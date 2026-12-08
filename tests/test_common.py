@@ -772,5 +772,101 @@ class TestTicketHeadSha(unittest.TestCase):
             bong_common.ticket_head_sha(repo, "8")
 
 
+GH_CLASH_STDERR = """specify only one of --comments or --json
+
+Display the title, body, and other information about an issue.
+
+When `--comments` is used, terminal output includes the issue details and comments.
+When output is piped or redirected, only the comments are printed.
+
+With `--web` flag, open the issue in a web browser instead.
+
+For more information about output formatting flags, see `gh help formatting`.
+
+USAGE
+  gh issue view {<number> | <url>} [flags]
+
+FLAGS
+  -c, --comments[=true|false]   View issue comments
+  -q, --jq expression           Filter JSON output using a jq expression
+      --json fields             Output JSON with the specified fields
+  -t, --template string         Format JSON output using a Go template; see "gh help formatting"
+  -w, --web[=true|false]        Open an issue in the browser
+
+INHERITED FLAGS
+      --help[=true|false]        Show help for command
+  -R, --repo [HOST/]OWNER/REPO   Select another repository using the [HOST/]OWNER/REPO format
+
+JSON FIELDS
+  assignees, author, blockedBy, blocking, body, closed, closedAt,
+  closedByPullRequestsReferences, comments, createdAt, id, isPinned, issueType,
+  labels, milestone, number, parent, projectCards, projectItems, reactionGroups,
+  state, stateReason, subIssues, subIssuesSummary, title, updatedAt, url
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`
+
+"""
+
+GT_CLASH_STDERR = """Error: --comments cannot be combined with --json, --jq or --csv; use gt issue comment list <number> --json
+"""
+
+
+GT_CLASH_LINE = "Error: --comments cannot be combined with --json, --jq or --csv; use gt issue comment list <number> --json"
+GIT_CONFLICT_OUTPUT = (
+    "Auto-merging a.py\n"
+    "CONFLICT (content): Merge conflict in a.py\n"
+    "\n"
+    "Automatic merge failed; fix conflicts and then commit the result.\n"
+)
+
+
+class TestErrorDetail(unittest.TestCase):
+    @staticmethod
+    def proc(stdout: str = "", stderr: str = "") -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(["tool"], 1, stdout=stdout, stderr=stderr)
+
+    def test_gh_usage_error_keeps_only_the_decisive_line(self) -> None:
+        detail = bong_common.error_detail(self.proc(stderr=GH_CLASH_STDERR))
+        self.assertEqual(detail, "specify only one of --comments or --json")
+
+    def test_gt_one_line_error_is_returned_unchanged(self) -> None:
+        self.assertEqual(bong_common.error_detail(self.proc(stderr=GT_CLASH_STDERR)), GT_CLASH_LINE)
+
+    def test_output_without_a_help_heading_is_returned_whole(self) -> None:
+        detail = bong_common.error_detail(self.proc(stderr=GIT_CONFLICT_OUTPUT))
+        self.assertEqual(
+            detail,
+            "Auto-merging a.py\nCONFLICT (content): Merge conflict in a.py\n\nAutomatic merge failed; "
+            "fix conflicts and then commit the result.",
+        )
+
+    def test_a_line_that_only_starts_like_a_heading_is_not_one(self) -> None:
+        detail = bong_common.error_detail(self.proc(stderr="fatal: bad value\noptions: x is invalid\n"))
+        self.assertEqual(detail, "fatal: bad value\noptions: x is invalid")
+
+    def test_cobra_error_before_usage_keeps_the_error_line(self) -> None:
+        stderr = "Error: unknown flag: --x\nUsage:\n  tool cmd [flags]\n\nFlags:\n  -h\n"
+        self.assertEqual(bong_common.error_detail(self.proc(stderr=stderr)), "Error: unknown flag: --x")
+
+    def test_help_before_the_error_returns_the_last_paragraph(self) -> None:
+        stderr = "Usage: tool [flags]\n\nFlags:\n  -h\n\ntool: error: bad value\n"
+        self.assertEqual(bong_common.error_detail(self.proc(stderr=stderr)), "tool: error: bad value")
+
+    def test_stdout_is_used_when_stderr_is_empty(self) -> None:
+        self.assertEqual(bong_common.error_detail(self.proc(stdout="out line\n", stderr="")), "out line")
+
+    def test_run_cmd_failure_ends_with_the_decisive_line_and_omits_the_help(self) -> None:
+        code = "import sys; sys.stderr.write(sys.stdin.read()); sys.exit(1)"
+        with self.assertRaises(RuntimeError) as ctx:
+            bong_common.run_cmd([sys.executable, "-c", code], input_text=GH_CLASH_STDERR)
+        message = str(ctx.exception)
+        self.assertTrue(message.endswith("\nspecify only one of --comments or --json"), message)
+        self.assertNotIn("USAGE", message)
+
+
 if __name__ == "__main__":
     unittest.main()

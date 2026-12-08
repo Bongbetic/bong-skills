@@ -198,9 +198,47 @@ def run_cmd(
     )
     if check and proc.returncode != 0:
         joined = " ".join(cmd)
-        detail = (proc.stderr or proc.stdout or "").strip()
-        raise RuntimeError(f"Command failed ({proc.returncode}): {joined}\n{detail}")
+        raise RuntimeError(f"Command failed ({proc.returncode}): {joined}\n{error_detail(proc)}")
     return proc
+
+
+# Lines that open a help text, matched against a whole stripped line. Usage also takes a tail after its colon.
+_HELP_HEADING_RE = re.compile(
+    r"(?:usage(?::.*)?|flags:?|inherited flags|options:?|commands:?|available commands:|global flags:)",
+    re.IGNORECASE,
+)
+
+
+def error_detail(proc: subprocess.CompletedProcess[str]) -> str:
+    """The failed command's stderr (stdout when stderr is empty), without a help text the CLI appended.
+
+    Some CLIs print their help after an error, and some print it before the error. Output with no help heading
+    is returned whole, so git and check output keep every line. Otherwise the first paragraph before the first
+    heading is returned, or the last paragraph of the output when that first paragraph is empty.
+    """
+    text = (proc.stderr or proc.stdout or "").strip()
+    lines = text.splitlines()
+    heading = next((i for i, line in enumerate(lines) if _HELP_HEADING_RE.fullmatch(line.strip())), None)
+    if heading is None:
+        return text
+    return _first_paragraph(lines[:heading]) or _last_paragraph(lines)
+
+
+def _first_paragraph(lines: list[str]) -> str:
+    """The lines before the first blank line, stripped."""
+    paragraph: list[str] = []
+    for line in lines:
+        if not line.strip():
+            break
+        paragraph.append(line)
+    return "\n".join(paragraph).strip()
+
+
+def _last_paragraph(lines: list[str]) -> str:
+    """The lines after the last blank line, stripped; all the lines when there is no blank line."""
+    blank_lines = [i for i, line in enumerate(lines) if not line.strip()]
+    start = blank_lines[-1] + 1 if blank_lines else 0
+    return "\n".join(lines[start:]).strip()
 
 
 def normalize_remote_url(url: str) -> str:

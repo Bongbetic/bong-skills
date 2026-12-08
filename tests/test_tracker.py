@@ -1490,12 +1490,16 @@ def review_text(head_sha: str, verdict: str = "PASS", rules_line: str | None = "
 
 
 class CloseFake(FinishFake):
-    """FinishFake that also answers issue close. close_fails or comment_fails make that command raise, as check=True does."""
+    """FinishFake that also answers issue close. close_fails, comment_fails or label_edit_fails make that command raise.
 
-    def __init__(self, *, close_fails: bool = False, comment_fails: bool = False) -> None:
+    The raise happens as check=True does; with check=False the command returns exit code 1 instead.
+    """
+
+    def __init__(self, *, close_fails: bool = False, comment_fails: bool = False, label_edit_fails: bool = False) -> None:
         super().__init__()
         self.close_fails = close_fails
         self.comment_fails = comment_fails
+        self.label_edit_fails = label_edit_fails
 
     def __call__(self, cmd, cwd=None, input_text=None, check=True):
         if cmd[1:3] == ["issue", "close"]:
@@ -1504,6 +1508,9 @@ class CloseFake(FinishFake):
         if cmd[1:3] == ["issue", "comment"] and self.comment_fails:
             self.calls.append(list(cmd))
             return self._fail(cmd, check, "comment rejected")
+        if cmd[1:3] == ["issue", "edit"] and self.label_edit_fails:
+            self.calls.append(list(cmd))
+            return self._fail(cmd, check, "label edit refused")
         return super().__call__(cmd, cwd=cwd, input_text=input_text, check=check)
 
     def _fail(self, cmd: list[str], check: bool, detail: str) -> subprocess.CompletedProcess:
@@ -1515,6 +1522,18 @@ class CloseFake(FinishFake):
 CHECKS_FILE = ".bong/handoffs/ticket-7-checks.json"
 REVIEW_FILE = ".bong/handoffs/ticket-7-review.md"
 CLOSE_CMD = ["gh", "issue", "close", "7", "-R", "Bongbetic/demo"]
+# The one label edit after the close: every state label and needs-triage removed, nothing added.
+CLEAR_CMD = [
+    "gh", "issue", "edit", "7",
+    "--remove-label", "ready-for-agent",
+    "--remove-label", "in-progress",
+    "--remove-label", "in-review",
+    "--remove-label", "blocked",
+    "--remove-label", "needs-human",
+    "--remove-label", "needs-grilling",
+    "--remove-label", "needs-triage",
+    "-R", "Bongbetic/demo",
+]
 
 
 class TestTicketCloseEvidence(unittest.TestCase):
@@ -1619,10 +1638,11 @@ class TestTicketCloseEvidence(unittest.TestCase):
                 "verified": True,
                 "evidence": "checked",
                 "head_sha": head,
+                "labels": "cleared",
                 "comment": "none",
             },
         )
-        self.assertEqual(_writes(fake.calls), [CLOSE_CMD])
+        self.assertEqual(_writes(fake.calls), [CLOSE_CMD, CLEAR_CMD])
 
     def test_no_evidence_closes_without_evidence_files_and_comments_the_reason(self) -> None:
         repo = self._repo(branch=False)
@@ -1630,11 +1650,18 @@ class TestTicketCloseEvidence(unittest.TestCase):
         result = self._close(fake, repo, no_evidence="prototype approved")
         self.assertEqual(
             result,
-            {"ticket": 7, "closed": True, "verified": True, "evidence": "skipped", "comment": "posted"},
+            {
+                "ticket": 7,
+                "closed": True,
+                "verified": True,
+                "evidence": "skipped",
+                "labels": "cleared",
+                "comment": "posted",
+            },
         )
         self.assertEqual(
             _writes(fake.calls),
-            [CLOSE_CMD, ["gh", "issue", "comment", "7", "--body-file", "-", "-R", "Bongbetic/demo"]],
+            [CLOSE_CMD, CLEAR_CMD, ["gh", "issue", "comment", "7", "--body-file", "-", "-R", "Bongbetic/demo"]],
         )
         self.assertEqual(fake.comments, ["Closed without evidence files: prototype approved"])
 
@@ -1675,6 +1702,7 @@ class TestTicketCloseEvidence(unittest.TestCase):
                 "verified": True,
                 "evidence": "checked",
                 "head_sha": head,
+                "labels": "cleared",
                 "comment": "failed",
                 "comment_error": "Command failed (1): gh issue comment 7 --body-file - -R Bongbetic/demo\ncomment rejected",
             },
@@ -1690,9 +1718,37 @@ class TestTicketCloseEvidence(unittest.TestCase):
         self.assertEqual(result["comment"], "posted")
         self.assertEqual(
             [cmd[1:3] for cmd in _writes(fake.calls)],
-            [["issue", "close"], ["issue", "comment"]],
+            [["issue", "close"], ["issue", "edit"], ["issue", "comment"]],
         )
         self.assertEqual(fake.comments, ["Done"])
+
+    def test_failed_label_edit_is_reported_and_the_comment_still_posts(self) -> None:
+        repo = self._repo()
+        head = self._write_passing(repo)
+        fake = CloseFake(label_edit_fails=True)
+        result = self._close(fake, repo, comment_text="Done")
+        self.assertEqual(
+            result,
+            {
+                "ticket": 7,
+                "closed": True,
+                "verified": True,
+                "evidence": "checked",
+                "head_sha": head,
+                "labels": "failed",
+                "labels_error": "Command failed (1): " + " ".join(CLEAR_CMD) + "\nlabel edit refused",
+                "comment": "posted",
+            },
+        )
+        self.assertEqual(fake.comments, ["Done"])
+
+    def test_failed_close_command_attempts_no_label_edit(self) -> None:
+        repo = self._repo()
+        self._write_passing(repo)
+        fake = CloseFake(close_fails=True)
+        with self.assertRaisesRegex(RuntimeError, "close refused"):
+            self._close(fake, repo)
+        self.assertEqual([cmd for cmd in _writes(fake.calls) if cmd[1:3] == ["issue", "edit"]], [])
 
     def test_without_verified_the_existing_refusal_comes_first(self) -> None:
         repo = self._repo()
@@ -1742,7 +1798,14 @@ class TestTicketCloseEvidence(unittest.TestCase):
         self.assertEqual(result.exit_code, 0, result.stderr)
         self.assertEqual(
             json.loads(result.stdout),
-            {"ticket": 7, "closed": True, "verified": True, "evidence": "skipped", "comment": "posted"},
+            {
+                "ticket": 7,
+                "closed": True,
+                "verified": True,
+                "evidence": "skipped",
+                "labels": "cleared",
+                "comment": "posted",
+            },
         )
         self.assertEqual(fake.comments, ["Closed without evidence files: prototype approved"])
 
@@ -1782,7 +1845,7 @@ class TestTicketCloseEvidence(unittest.TestCase):
         fake.views[7] = make_issue(7, READY, "src/a.py")
         result = self._close(fake, repo)
         self.assertEqual(result["evidence"], "checked")
-        self.assertEqual(_writes(fake.calls), [CLOSE_CMD])
+        self.assertEqual(_writes(fake.calls), [CLOSE_CMD, CLEAR_CMD])
 
     def test_rule_with_a_check_and_no_passing_rule_result_refuses(self) -> None:
         repo = self._repo()
@@ -1846,7 +1909,7 @@ class TestTicketCloseEvidence(unittest.TestCase):
                     result = self._close(fake, repo)
                 self.assertEqual(result["evidence"], "checked")
                 spy.assert_called_once()
-                self.assertEqual(_writes(fake.calls), [CLOSE_CMD])
+                self.assertEqual(_writes(fake.calls), [CLOSE_CMD, CLEAR_CMD])
 
     def test_no_evidence_closes_with_a_must_rule_reading_the_issue_once_for_the_parent_marker(self) -> None:
         repo = self._repo(branch=False)
@@ -1890,7 +1953,7 @@ class TestTicketCloseEvidence(unittest.TestCase):
                 fake.views[7] = make_issue(7, READY, "src/a.py")
                 result = self._close(fake, repo)
                 self.assertEqual(result["evidence"], "checked")
-                self.assertEqual(_writes(fake.calls), [CLOSE_CMD])
+                self.assertEqual(_writes(fake.calls), [CLOSE_CMD, CLEAR_CMD])
 
     def test_rule_in_force_at_the_gate_with_a_fail_still_refuses_the_close(self) -> None:
         repo = self._repo()
@@ -1942,7 +2005,7 @@ class TestTicketCloseEvidence(unittest.TestCase):
         self.assertEqual(_writes(fake.calls), [])
         _git(repo, "branch", "bong/spec-2", "bong/ticket-7")
         self.assertEqual(self._close_by_issue(fake, repo)["evidence"], "checked")
-        self.assertEqual(_writes(fake.calls), [CLOSE_CMD])
+        self.assertEqual(_writes(fake.calls), [CLOSE_CMD, CLEAR_CMD])
 
     def test_issue_naming_no_parent_keeps_the_any_spec_branch_test(self) -> None:
         repo = self._repo(landed=False)
@@ -1957,7 +2020,7 @@ class TestTicketCloseEvidence(unittest.TestCase):
             "body": "Touches: src/a.py\n",
         }
         self.assertEqual(self._close_by_issue(fake, repo)["evidence"], "checked")
-        self.assertEqual(_writes(fake.calls), [CLOSE_CMD])
+        self.assertEqual(_writes(fake.calls), [CLOSE_CMD, CLEAR_CMD])
 
     def test_cli_parent_flag_is_a_usage_error_and_closes_nothing(self) -> None:
         repo = self._repo(landed=False)
@@ -2039,7 +2102,7 @@ class TestTicketCloseEvidence(unittest.TestCase):
         fake = CloseFake()
         fake.views[7] = make_issue(7, READY, "src/a.py", parent=1)
         self.assertEqual(self._close(fake, repo)["evidence"], "checked")
-        self.assertEqual(_writes(fake.calls), [CLOSE_CMD])
+        self.assertEqual(_writes(fake.calls), [CLOSE_CMD, CLEAR_CMD])
         repo = self._repo()
         fake = CloseFake()
         fake.views[7] = make_issue(7, READY, "src/a.py", parent=1)
@@ -2118,18 +2181,35 @@ COMMENT_COMMAND = {
     "gitea": ["gt", "issue", "comment", "5", "--no-input", "--body-file", "-", "-R", "Bongbetic/demo"],
     "gitlab": ["glab", "issue", "note", "5", "--message", "Looks good", "-R", "Bongbetic/demo"],
 }
-# (close, closing comment) per platform, for ticket-close --no-evidence "prototype approved".
+# (close, label edit, closing comment) per platform, for ticket-close --no-evidence "prototype approved".
 CLOSE_COMMANDS = {
     "github": (
         ["gh", "issue", "close", "7", "-R", "Bongbetic/demo"],
+        CLEAR_CMD,
         ["gh", "issue", "comment", "7", "--body-file", "-", "-R", "Bongbetic/demo"],
     ),
     "gitea": (
         ["gt", "issue", "close", "7", "--no-input", "-R", "Bongbetic/demo"],
+        [
+            "gt", "issue", "edit", "7", "--no-input",
+            "--remove-label", "ready-for-agent",
+            "--remove-label", "in-progress",
+            "--remove-label", "in-review",
+            "--remove-label", "blocked",
+            "--remove-label", "needs-human",
+            "--remove-label", "needs-grilling",
+            "--remove-label", "needs-triage",
+            "-R", "Bongbetic/demo",
+        ],
         ["gt", "issue", "comment", "7", "--no-input", "--body-file", "-", "-R", "Bongbetic/demo"],
     ),
     "gitlab": (
         ["glab", "issue", "close", "7", "-R", "Bongbetic/demo"],
+        [
+            "glab", "issue", "update", "7",
+            "--unlabel", "ready-for-agent,in-progress,in-review,blocked,needs-human,needs-grilling,needs-triage",
+            "-R", "Bongbetic/demo",
+        ],
         ["glab", "issue", "note", "7", "--message", "Closed without evidence files: prototype approved", "-R", "Bongbetic/demo"],
     ),
 }
@@ -2472,7 +2552,14 @@ class TestTrackerCliPerPlatform(CliTestCase):
                 self.assertEqual(result.exit_code, 0, result.stderr)
                 self.assertEqual(
                     json.loads(result.stdout),
-                    {"ticket": 7, "closed": True, "verified": True, "evidence": "skipped", "comment": "posted"},
+                    {
+                        "ticket": 7,
+                        "closed": True,
+                        "verified": True,
+                        "evidence": "skipped",
+                        "labels": "cleared",
+                        "comment": "posted",
+                    },
                 )
                 self.assertEqual(_writes(fake.calls), list(CLOSE_COMMANDS[platform]))
                 self.assertEqual(fake.comments, ["Closed without evidence files: prototype approved"])
@@ -2500,11 +2587,19 @@ class TestTrackerCliPerPlatform(CliTestCase):
         self.assertEqual(result.exit_code, 0, result.stderr)
         self.assertEqual(
             json.loads(result.stdout),
-            {"ticket": 7, "closed": True, "verified": True, "evidence": "checked", "head_sha": head, "comment": "posted"},
+            {
+                "ticket": 7,
+                "closed": True,
+                "verified": True,
+                "evidence": "checked",
+                "head_sha": head,
+                "labels": "cleared",
+                "comment": "posted",
+            },
         )
         self.assertEqual(
             _writes(fake.calls),
-            [CLOSE_CMD, ["gh", "issue", "comment", "7", "--body-file", "-", "-R", "Bongbetic/demo"]],
+            [CLOSE_CMD, CLEAR_CMD, ["gh", "issue", "comment", "7", "--body-file", "-", "-R", "Bongbetic/demo"]],
         )
         self.assertEqual(fake.comments, ["Done"])
 

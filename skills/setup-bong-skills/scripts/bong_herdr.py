@@ -24,6 +24,7 @@ from bong_common import (
     DEFAULT_WORKER_TIMEOUT_MS,
     add_common_args,
     emit,
+    error_detail,
     find_repo_root,
     load_config,
     load_state,
@@ -258,7 +259,7 @@ def _close_pane(pane_id: str, root: Path) -> str:
         return str(exc)
     if proc.returncode == 0:
         return ""
-    detail = (proc.stderr or proc.stdout or "").strip()
+    detail = error_detail(proc)
     return f"exit {proc.returncode}" + (f": {detail}" if detail else "")
 
 
@@ -381,7 +382,7 @@ def _names_timeout(proc: subprocess.CompletedProcess[str]) -> bool:
 
 def _command_failed(cmd: list[str], proc: subprocess.CompletedProcess[str]) -> RuntimeError:
     """The same error run_cmd raises for a failed command."""
-    detail = (proc.stderr or proc.stdout or "").strip()
+    detail = error_detail(proc)
     return RuntimeError(f"Command failed ({proc.returncode}): {' '.join(cmd)}\n{detail}")
 
 

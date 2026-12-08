@@ -114,6 +114,7 @@ class FakeTracker:
         self.fail_close: set[int] = set()
         self.close_parents: list[Any] = []
         self.state_error: Exception | None = None
+        self.label_errors: dict[int, str] = {}
 
     def add(self, *issues: dict[str, Any]) -> None:
         for issue in issues:
@@ -161,7 +162,15 @@ class FakeTracker:
             raise RuntimeError(f"close of #{number} refused by the tracker")
         self.closed.append(number)
         self.close_comments[number] = comment_text
-        return {"ticket": number, "closed": True, "verified": verified}
+        if number in self.label_errors:
+            return {
+                "ticket": number,
+                "closed": True,
+                "verified": verified,
+                "labels": "failed",
+                "labels_error": self.label_errors[number],
+            }
+        return {"ticket": number, "closed": True, "verified": verified, "labels": "cleared"}
 
     def verify_remote_lock(self, config: dict[str, Any], repo_root: Path | None = None) -> dict[str, str]:
         return {
@@ -897,6 +906,58 @@ class TestStartTicket(FlowRepoTestCase):
                 self.assertEqual(self.tracker.state_calls, [])
 
 
+    def test_closed_ticket_that_still_carries_in_review_is_refused_and_writes_nothing(self) -> None:
+        self.tracker.add(make_issue(701, ["ticket", "in-review"], issue_body(touches="src/**"), state="CLOSED"))
+        result = self._cli(["start-ticket", "42", "701"])
+        self.assertEqual(result.exit_code, 1, result.stdout)
+        self.assertEqual(
+            self._json(result),
+            {
+                "status": "fail",
+                "ticket": 701,
+                "parent": 42,
+                "reason": "ticket #701 is closed; start-ticket works on open tickets only",
+            },
+        )
+        self.assertFalse((self.repo / ".bong" / "worktrees" / "ticket-701").exists())
+        self.assertEqual(self._git(self.repo, "branch", "--list", "bong/ticket-701").strip(), "")
+        self.assertEqual(self.tracker.state_calls, [])
+        self.assertNotIn("701", self._state_file().get("briefs", {}))
+
+    def test_closed_ticket_with_no_state_label_gets_the_same_refusal(self) -> None:
+        self.tracker.add(make_issue(702, ["ticket"], issue_body(touches="src/**"), state="CLOSED"))
+        result = self._cli(["start-ticket", "42", "702"])
+        self.assertEqual(result.exit_code, 1, result.stdout)
+        out = self._json(result)
+        self.assertEqual(
+            (out["status"], out["reason"]),
+            ("fail", "ticket #702 is closed; start-ticket works on open tickets only"),
+        )
+        self.assertFalse((self.repo / ".bong" / "worktrees" / "ticket-702").exists())
+        self.assertEqual(self.tracker.state_calls, [])
+
+    def test_refresh_on_a_closed_ticket_gets_the_same_refusal_and_keeps_the_record(self) -> None:
+        self.tracker.add(make_issue(703, ["ticket", "in-review"], issue_body(touches="src/**"), state="CLOSED"))
+        result = self._cli(["start-ticket", "42", "703", "--refresh"])
+        self.assertEqual(result.exit_code, 1, result.stdout)
+        out = self._json(result)
+        self.assertEqual(
+            (out["status"], out["reason"]),
+            ("fail", "ticket #703 is closed; start-ticket works on open tickets only"),
+        )
+        self.assertFalse((self.repo / ".bong" / "worktrees" / "ticket-703").exists())
+        self.assertEqual(self.tracker.state_calls, [])
+        self.assertNotIn("703", self._state_file().get("briefs", {}))
+
+    def test_open_in_review_ticket_still_starts(self) -> None:
+        self.tracker.add(make_issue(704, ["ticket", "in-review"], issue_body(touches="src/**")))
+        result = self._cli(["start-ticket", "42", "704"])
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        self.assertEqual(self._json(result)["status"], "ok")
+        self.assertTrue((self.repo / ".bong" / "worktrees" / "ticket-704").is_dir())
+        self.assertEqual(self.tracker.state_calls, [(704, "in-progress")])
+
+
 class TestBriefRecord(FlowRepoTestCase):
     """start-ticket records the issue's Touches and Verification; gate and land compare the live issue with them."""
 
@@ -1325,6 +1386,43 @@ class TestCloseWave(FlowRepoTestCase):
         self.assertEqual(result.exit_code, 0, result.stdout)
         out = self._json(result)
         self.assertEqual((out["status"], out["closed"], out["skipped"]), ("ok", [504, 505], []))
+
+    def test_failed_label_edit_after_close_keeps_the_ticket_closed_and_is_partial(self) -> None:
+        self._land_ready(515)
+        self.assertEqual(self._cli(["land-ticket", "42", "515"]).exit_code, 0)
+        config = json.loads(config_text(PASS_CMD))
+        bong_herdr.record_failure(config, "515", "earlier failure", repo_root=self.repo)
+        self.assertIn("515", self._state_file()["tickets"])
+        self.tracker.label_errors[515] = "Command failed (1): gh issue edit 515\nlabel edit refused"
+        result = self._cli(["close-wave", "42", "515"])
+        self.assertEqual(result.exit_code, 1, result.stdout)
+        out = self._json(result)
+        self.assertEqual(out["status"], "partial")
+        self.assertEqual(out["closed"], [515])
+        self.assertEqual(out["skipped"], [])
+        self.assertEqual(
+            out["close_errors"],
+            [
+                {
+                    "ticket": 515,
+                    "error": "closed, but its state labels were not removed: "
+                    "Command failed (1): gh issue edit 515 label edit refused",
+                }
+            ],
+        )
+        self.assertNotIn("warnings", out)
+        self.assertEqual(self.tracker.closed, [515])
+        self.assertFalse((self.repo / ".bong" / "worktrees" / "ticket-515").exists())
+        self.assertNotIn("515", self._state_file()["tickets"])
+
+    def test_normal_close_wave_has_no_warnings_key_and_no_close_errors(self) -> None:
+        self._land_ready(516)
+        self.assertEqual(self._cli(["land-ticket", "42", "516"]).exit_code, 0)
+        result = self._cli(["close-wave", "42", "516"])
+        self.assertEqual(result.exit_code, 0, result.stdout)
+        out = self._json(result)
+        self.assertNotIn("warnings", out)
+        self.assertEqual(out["close_errors"], [])
 
     def test_failed_close_keeps_its_worktree_and_others_still_close(self) -> None:
         self._land_ready(506)
