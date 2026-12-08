@@ -1,4 +1,24 @@
-# `bong-skills`
+<div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/wordmark-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/wordmark-light.png" />
+    <img alt="Bongbetic" src="assets/wordmark-light.png" width="300" />
+  </picture>
+
+  <h1><code>bong-skills</code></h1>
+
+  <p><strong>Orchestrated, conflict-free software engineering skills for coding agents.</strong></p>
+
+  <p>
+    <a href="https://github.com/Bongbetic/bong-skills/actions/workflows/test.yml"><img alt="Tests" src="https://github.com/Bongbetic/bong-skills/actions/workflows/test.yml/badge.svg" /></a>
+    <a href="LICENSE"><img alt="License: GPL-3.0-or-later" src="https://img.shields.io/badge/license-GPL--3.0--or--later-FF3033" /></a>
+    <img alt="Python 3.10+ stdlib only" src="https://img.shields.io/badge/python-3.10%2B%20stdlib%20only-111111" />
+    <img alt="Trackers: GitHub | Gitea | GitLab" src="https://img.shields.io/badge/trackers-GitHub%20%7C%20Gitea%20%7C%20GitLab-111111" />
+    <img alt="skills.sh compatible" src="https://img.shields.io/badge/skills.sh-compatible-FF3033" />
+  </p>
+</div>
+
+---
 
 `bong-skills` is six agent skills and the Python scripts they run. An Orchestrator agent turns a feature into a parent spec issue with child tickets. Each ticket runs in its own git worktree, passes checks and a fresh-context review, and merges into one spec branch. It works with GitHub (`gh`), Gitea (`gt`) and GitLab (`glab`).
 
@@ -23,28 +43,33 @@ In an initialized project, `python3 .bong/scripts/bong_flow.py preflight --need 
 
 ## Install (`skills.sh`)
 
-### Interactive (Humans)
+### Recommended (Global Symlink + Auto-Detect Installed Agents)
+
+Installs all six skills globally once into `~/.agents/skills/`, **auto-detects the coding agents installed on your machine**, and registers them via **global symlinks** (never `--copy`):
 
 ```bash
-npx skills@latest add Bongbetic/bong-skills
+npx -y skills@latest add Bongbetic/bong-skills -g -s '*' -y
 ```
 
-### Non-Interactive (Coding Agents & CI)
+- `-g` installs globally (user-level).
+- `-s '*'` installs all six bundled skills.
+- Omitting `-a` auto-detects installed coding agents (avoid `--all`, which links into *every* supported agent directory even if not installed).
+- Omitting `--copy` uses global symlinks by default so every detected agent shares one copy.
 
-Avoid bare `npx skills@latest add` in automated shells, because it prompts for scope, skills, and target agents. Use non-interactive flags instead:
+### Interactive & Custom Options
 
 ```bash
-# 1. Inspect available skills without installing
+# Inspect available skills without installing
 npx -y skills@latest add Bongbetic/bong-skills -l
 
-# 2a. Install globally for all detected agents (recommended once per workstation)
-npx -y skills@latest add Bongbetic/bong-skills -g --all
+# Interactive prompt (choose scope, skills, and detected agents)
+npx skills@latest add Bongbetic/bong-skills -g
 
-# 2b. Install globally for specific agent(s) (e.g., claude-code, codex, antigravity-cli, cursor, opencode, gemini-cli, amp)
+# Target specific agent(s) globally via symlinks (e.g., claude-code, codex, antigravity-cli, cursor, opencode, gemini-cli, amp)
 npx -y skills@latest add Bongbetic/bong-skills -g -s '*' -a claude-code codex antigravity-cli -y
 
-# 2c. Install project-local into the current repository only
-npx -y skills@latest add Bongbetic/bong-skills -s '*' -a claude-code -y
+# Project-local install into the current repository only (alternative to -g)
+npx -y skills@latest add Bongbetic/bong-skills -s '*' -y
 ```
 
 > **Scope rule:** Install globally (`-g`) OR project-local for an agent, not both, so skills are not registered twice.
@@ -64,11 +89,19 @@ ls -la ~/.agents/skills/setup-bong-skills/scripts/bong_tracker.py
 
 ### Manual Install (No Node / No `npx`)
 
+Installs globally into `~/.agents/skills/`, auto-detects installed coding agent directories, and creates global symlinks:
+
 ```bash
 git clone https://github.com/Bongbetic/bong-skills.git /tmp/bong-skills
-mkdir -p ~/.agents/skills ~/.claude/skills
+mkdir -p ~/.agents/skills
 cp -R /tmp/bong-skills/skills/* ~/.agents/skills/
-ln -sfn ~/.agents/skills/* ~/.claude/skills/
+
+for dir in ~/.claude ~/.codex ~/.cursor ~/.gemini ~/.config/opencode ~/.config/amp; do
+  if [ -d "$dir" ]; then
+    mkdir -p "$dir/skills"
+    ln -sfn ~/.agents/skills/* "$dir/skills/"
+  fi
+done
 ```
 
 ### Update & Uninstall
@@ -202,3 +235,15 @@ python3 skills/setup-bong-skills/scripts/bong_worktree.py --help
 ## License
 
 bong-skills is free software under the GNU General Public License, version 3 or (at your option) any later version (SPDX `GPL-3.0-or-later`); see `LICENSE`.
+
+---
+
+<div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/icon-dark-512.png" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/icon-light-512.png" />
+    <img alt="Bongbetic" src="assets/icon-light-512.png" width="28" />
+  </picture>
+  <br />
+  <sub>Built by <strong>Bongbetic</strong></sub>
+</div>
