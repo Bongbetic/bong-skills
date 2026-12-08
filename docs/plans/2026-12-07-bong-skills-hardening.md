@@ -115,7 +115,7 @@ These cover the six approval gates of `README.md:97-104`.
 |---|---|---|
 | `bong-orchestrate/SKILL.md` | 8469 bytes | 6000 (raised from 5600 during implementation: the review fixes added the `ticket-changed`, `head_moved` and `--refresh` outcomes) |
 | `setup-bong-skills/SKILL.md` | 6016 | 4400 |
-| `bong-plan/SKILL.md` | 5120 | 4000 |
+| `bong-plan/SKILL.md` | 5120 | 4200 (raised from 4000 on 2026-12-08: step 12 asks to commit the plan, a gap the end-to-end run found; the file is 4184 bytes) |
 | `bong-review/SKILL.md` | 3405 | 3000 |
 | `bong-prototype/SKILL.md` | 2982 | 2800 |
 | `bong-triage/SKILL.md` | 2740 | 2800 (raised from 2600 during implementation: the rule for a ready issue with no parent spec) |
@@ -743,7 +743,7 @@ Rules for every task: Python 3 standard library only; no tool or vendor credit i
 
 **Done when**
 - [x] The drift test fails when a flag in the README is misspelled on purpose, then passes when restored.
-- [x] Every budget in the table is met and the whole suite is green. (Amended: byte budgets and the suite hold. The script-call budget counts `start-ticket`, `gate-ticket`, `land-ticket` and one `close-wave` per wave; T23 measured exactly that on 2026-12-08. `ready-wave` is a second call per wave and is not in the budget.)
+- [x] Every budget in the table is met and the whole suite is green. (Amended: byte budgets and the suite hold. The script-call budget counts `start-ticket`, `gate-ticket`, `land-ticket` and one `close-wave` per wave; T23 measured exactly that on 2026-12-08. `ready-wave` is a second call per wave and is not in the budget. The `bong-plan` budget was raised to 4200 after the end-to-end run; see the table.)
 
 ### T21: CI, changelog and trigger eval list
 - Depends on: T20, T25
@@ -794,8 +794,8 @@ Rules for every task: Python 3 standard library only; no tool or vendor credit i
 - Fixed: `ticket-view` passed `--comments` with `--json`; `gh` 2.106 and `gt` 2.0 refuse the pair, so `start-ticket` failed on a real tracker. The fake CLIs in the tests accepted it.
 - Fixed: `land-ticket` and `ticket-close --verified` said "the rules changed after the gate ran" for a rule check that had simply failed.
 - Fixed: on Gitea, `ticket-view --full` returned a comment count; it now reads the comments with `gt issue comment list` (checked read-only against `gt` 2.0.0; no Gitea end-to-end run was done).
-- Open: `bong-plan` never asks to commit the plan file or `docs/context.md`. Workers get the decisions only through the brief, and the plan is not in the pull request.
-- Open: a closed ticket keeps its `in-review` label.
-- Open: a failed tracker command puts the CLI's whole help text in the `error` value (about 1600 bytes for `gh issue view`).
-- Open: `bong-review` does not say what to write under `Blockers:` when there are none, where to confirm that a gated rule check passed (`ticket-<T>-checks.json`), or whether a missing boundary test is a Blocker.
-- Open: `rules --touches` is called once per ticket in `bong-plan` step 8 and returns the same rules when the tickets share a directory.
+- Fixed: `bong-plan` never asked to commit the plan file or `docs/context.md`, so workers got the decisions only through the brief and the plan was not in the pull request. Step 12 now asks, says why, and commits only on a yes (the spec branch is cut from the local base branch).
+- Fixed: a closed ticket kept its `in-review` label. `ticket-close` now removes the state labels after the close; a failed label edit is reported and `close-wave` lists it in `close_errors`. Checked on the throwaway repository with `gh` (ticket #3); not checked on Gitea or GitLab. `start-ticket` now refuses a closed ticket by its issue state.
+- Fixed: a failed tracker command put the CLI's whole help text in the `error` value (about 1600 bytes for `gh issue view`). The error now keeps only the error paragraph when the output has a help heading (101 bytes for the same call, checked with real `gh`); other output is unchanged.
+- Fixed: `bong-review` did not say what to write under `Blockers:` when there are none, where to confirm that a gated rule check passed, or whether a missing boundary test is a Blocker. It now says `none`, names `ticket-<T>-checks.json`, and counts a new boundary or failure path without a literal-value test as a Blocker (a decision made with this fix, in line with P24). Text only; not rerun with a reviewer.
+- Fixed: `rules --touches` was called once per ticket in `bong-plan` step 8 and returned the same rules when the tickets shared a directory. Step 8 now makes one call with every ticket's Touches; each rule's `applies` shows the tickets it binds. Text only; not rerun with a planner.

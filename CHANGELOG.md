@@ -82,6 +82,12 @@ All notable changes to bong-skills are listed here. The format follows [Keep a C
 - `ticket-view` and every command that reads one issue no longer pass `--comments` together with `--json` on GitHub and Gitea; `gh` 2.106 and `gt` 2.0 refuse that pair, so `start-ticket` failed on a real tracker. Found by the end-to-end run (T23).
 - `land-ticket` and `ticket-close --verified` say "has a failing rule:<ID> result; fix the rule break, then rerun gate-ticket" when a rule check failed at the gate, and keep "the rules changed after the gate ran" for a rule that has no result. Found by the end-to-end run (T23).
 - `ticket-view --full` on Gitea reads the comments with `gt issue comment list`; `gt issue view --json comments` gives only a count. Found by the end-to-end run (T23).
+- `ticket-close` removes the workflow state labels and `needs-triage` after it closes a ticket, so a closed ticket no longer keeps `in-review`. Its result has `"labels": "cleared"`, or `"labels": "failed"` with `labels_error`; `close-wave` lists a failed label edit in `close_errors`. Found by the end-to-end run (T23).
+- `start-ticket` refuses a closed ticket.
+- The error of a failed command no longer carries the help text that the CLI printed after it; only the error paragraph is kept. Output without a help heading is unchanged. Found by the end-to-end run (T23).
+- `bong-plan` asks whether to commit the plan, `docs/context.md` and new research files after publishing, so the spec branch, the workers and the pull request get them. Its size budget is 4200 bytes, raised from 4000 for this step. Found by the end-to-end run (T23).
+- `bong-plan` checks the rules with one `rules --touches` call for every ticket's Touches, not one call per ticket. Found by the end-to-end run (T23).
+- `bong-review` says to write `none` under `Blockers:` when there are none, names the checks file that holds a gated rule result, and counts a new boundary or failure path without a literal-value test as a Blocker. Found by the end-to-end run (T23).
 
 ### Upgrade notes
 
