@@ -6,6 +6,7 @@ Record pass or fail for each step, with the Herdr version and the version line o
 - A scratch project with the pack installed (`setup-bong-skills`), a parent spec `<N>` and one `ready-for-agent` ticket `<T>`, inside a Herdr session (`HERDR_ENV=1`).
 - `codex` and `claude` installed. In `.bong/config.json`: `runtime.mode` `herdr`, `roles.worker` `{"agent": "codex", "model": "", "effort": "medium"}`, `roles.reviewer` `{"agent": "claude", "model": "", "effort": "high"}`, `roles.advisor.enabled` `false`. Do not use `opencode` here: its interactive command has no model or effort flag, so both would be `dropped`.
 - Run every command from the main checkout.
+- Both harnesses already trust the scratch project folder. Start `codex` and then `claude` once by hand in the main checkout and accept each folder-trust prompt; Claude Code's prompt defaults to "No, exit", so choose the trust option on purpose. Ticket worktrees live under `.bong/worktrees/` in that folder; if a harness still asks there, step 2 says what to do.
 
 ## 1. Runtime block
 
@@ -29,6 +30,7 @@ python3 .bong/scripts/bong_herdr.py spawn worker --name worker-<T> --cwd <worktr
 - A Codex session is running in the new pane, in the ticket worktree.
 - In the record: `role` `worker`, `ticket` `"<T>"`, `start` `confirmed`, `argv` is the `herdr agent start` command with `-- -c model_reasoning_effort=medium`, `harness.version` equals the first line of `codex --version`, `timestamp` is now.
 - `effective.model` and `effective.effort` are `unverified`. The configured or default model never appears under `effective`. Note in your results the model the Codex pane itself shows; do not write it into the record.
+- If a folder-trust prompt appears anyway, `herdr agent start` fails with `agent_not_ready` and `spawn` exits 1 with `"route": "unconfirmed"`, `"reason": "start_unconfirmed"` and `"next_action": "observe_pane"`; the pane is kept and the record has `start` `unconfirmed`. That is correct pack behaviour, not a failure of this step. `observe worker-<T> --cwd <worktree_path>` reports `blocked` with the prompt text in `terminal_output`. A person accepts the prompt in the pane; then `observe` must report `ready`. The record keeps `start` `unconfirmed`. Note the prompt in your results and check the rest of the step against that record; a missing prompt text, or any status other than `ready` after the prompt is accepted, fails the step.
 
 ## 3. Duplicate-worker refusal
 
@@ -45,7 +47,7 @@ python3 .bong/scripts/bong_herdr.py spawn worker --name fixer-<T> --cwd <worktre
 python3 .bong/scripts/bong_herdr.py spawn reviewer --name reviewer-<T> --cwd <main checkout>
 ```
 
-- `spawned` with `kind` `claude`, alongside the live worker (the duplicate guard does not count reviewers).
+- `spawned` with `kind` `claude`, alongside the live worker (the duplicate guard does not count reviewers). If Claude Code shows its folder-trust prompt anyway, handle it as in step 2 with `observe reviewer-<T> --cwd <main checkout>`.
 - A Claude Code session is running in the new pane. Its record has `role` `reviewer`, `settings_from` `roles.reviewer`, `argv` ending in `-- --effort high`, `harness.version` equal to the first line of `claude --version`, and `effective.model` `unverified`.
 - `python3 .bong/scripts/bong_herdr.py observe reviewer-<T> --cwd <main checkout>` exits 0 with status `ready`.
 - With `roles.reviewer` set, the Orchestrator's review step (`bong-orchestrate` step 7) uses this pane even on a host with subagents; a host reviewer subagent here is a failure.

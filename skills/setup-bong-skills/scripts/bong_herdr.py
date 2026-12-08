@@ -721,17 +721,24 @@ def _agent_lifecycle(agent_name: str, root: Path) -> str:
 
 
 def _blocked_result(agent_name: str, mode: str, root: Path) -> dict[str, Any]:
-    read_proc = run_cmd(
-        ["herdr", "agent", "read", agent_name, "--source", "recent-unwrapped", "--lines", "80"],
-        cwd=root,
-        check=False,
-    )
+    """Blocked status with the prompt text. A full-screen prompt drawn on the alternate screen never reaches
+    scrollback, so an empty or failed recent read falls back to the visible screen."""
+    output = ""
+    for source in ("recent-unwrapped", "visible"):
+        read_proc = run_cmd(
+            ["herdr", "agent", "read", agent_name, "--source", source, "--lines", "80"],
+            cwd=root,
+            check=False,
+        )
+        output = (read_proc.stdout or "") if read_proc.returncode == 0 else ""
+        if output.strip():
+            break
     return {
         "status": "blocked",
         "mode": mode,
         "agent": agent_name,
         "message": "Target agent is waiting at an approval or question prompt. Surface to human before sending input.",
-        "terminal_output": read_proc.stdout,
+        "terminal_output": output,
     }
 
 

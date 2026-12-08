@@ -75,7 +75,9 @@ def _herdr_fake(calls: list[list[str]], options: dict) -> Callable[..., subproce
         elif cmd[:3] == ["herdr", "pane", "close"] and options["close_fails"]:
             code, stderr = 1, "close boom"
         elif cmd[:3] == ["herdr", "agent", "read"]:
-            stdout = "advisor reply"
+            # read_by_source maps a --source value to its stdout; other sources answer "advisor reply".
+            source = cmd[cmd.index("--source") + 1] if "--source" in cmd else "recent"
+            stdout = options.get("read_by_source", {}).get(source, "advisor reply")
             if options.get("read_fails"):
                 code, stderr = 1, "read boom"
         elif cmd[:3] == ["herdr", "pane", "split"] and options.get("split_fails"):
@@ -1510,6 +1512,31 @@ class TestTrackedWorkerRecovery(_HerdrCliRepo):
         self.assertIn("terminal_output", output)
         self.assertEqual(self.ask_worker("--retry")["status"], "blocked")
         self.assertEqual(sum(cmd[:3] == ["herdr", "agent", "prompt"] for cmd in self.calls), 1)
+
+    def test_observe_blocked_reads_visible_screen_when_recent_output_is_empty(self) -> None:
+        # A full-screen trust prompt on the alternate screen leaves no recent scrollback.
+        self.herdr.update(agent_state="blocked", read_by_source={"recent-unwrapped": "", "visible": "Trust this folder?"})
+        output = self.observe()
+        self.assertEqual((output["status"], output["terminal_output"]), ("blocked", "Trust this folder?"))
+        reads = [cmd for cmd in self.calls if cmd[:3] == ["herdr", "agent", "read"]]
+        self.assertEqual(
+            reads,
+            [
+                ["herdr", "agent", "read", "worker-7", "--source", "recent-unwrapped", "--lines", "80"],
+                ["herdr", "agent", "read", "worker-7", "--source", "visible", "--lines", "80"],
+            ],
+        )
+
+    def test_observe_blocked_keeps_recent_output_without_a_second_read(self) -> None:
+        self.herdr.update(agent_state="blocked", read_by_source={"recent-unwrapped": "Allow edit?", "visible": "x"})
+        self.assertEqual(self.observe()["terminal_output"], "Allow edit?")
+        self.assertEqual(sum(cmd[:3] == ["herdr", "agent", "read"] for cmd in self.calls), 1)
+
+    def test_observe_blocked_reads_visible_screen_when_the_recent_read_fails(self) -> None:
+        self.herdr.update(agent_state="blocked", read_fails=True)
+        output = self.observe()
+        self.assertEqual((output["status"], output["terminal_output"]), ("blocked", ""))
+        self.assertEqual(sum(cmd[:3] == ["herdr", "agent", "read"] for cmd in self.calls), 2)
 
     def test_settled_worker_with_stale_handoff_fails_until_explicit_rebrief(self) -> None:
         self.herdr["state_after_prompt"] = "done"

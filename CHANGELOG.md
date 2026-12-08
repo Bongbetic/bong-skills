@@ -108,6 +108,7 @@ All notable changes to bong-skills are listed here. The format follows [Keep a C
 
 ### Fixed
 
+- `bong_herdr.py` `blocked` results (`observe`, `ask`) fall back to the pane's visible screen when the recent read is empty or fails, so a full-screen prompt such as a harness's folder-trust question reaches `terminal_output`.
 - Spec creation uses the local configured base or its `origin` tracking ref. It refuses creation if a configured base is missing at both refs.
 - `ticket-close` keeps prototype gates open until the active approved design matches the spec branch or base and the existing branches and worktrees of open dependents, even with `--no-evidence`. Use `--approved-design` when the approved file is outside the main checkout.
 - Before closing a user-confirmed obsolete prototype gate, `bong-triage` retargets and verifies dependent blockers, then removes the `prototype` label.
