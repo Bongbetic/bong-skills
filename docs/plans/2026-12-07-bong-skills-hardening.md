@@ -7,7 +7,7 @@ project rules that are captured at setup and enforced during execution.
 Reading taken: "task list" and "question system" mean the six skills must use the host harness's own
 task-list tool and question tool (in Claude Code the question tool is `AskUserQuestion`).
 
-Status: implemented on 2026-12-08, except T23 (the owner's end-to-end run). Items left unticked below say why.
+Status: implemented on 2026-12-08. T23 (the end-to-end run) is half done: the `subagents` run passed on 2026-12-08, the `herdr` run has not been done. Items left unticked below say why.
 
 How this plan is carried out: as ordinary work in this repository, by ordinary coding subagents, one task
 at a time or in the parallel groups listed under "Order". The `bong-*` skills, their scripts, tracker
@@ -136,6 +136,24 @@ Levers, ranked by how often the cost recurs:
 
 Human gates and safety rules are not cut to meet a budget.
 
+### Measured in the end-to-end run (T23, 2026-12-08, `subagents` mode)
+
+A throwaway private GitHub repository, `gh` 2.106.1, Python 3.14. A three-ticket spec in two waves (parent #1, tickets #2, #3, #4), and a one-ticket spec for the rule break (parent #5, ticket #6). Every script call went through a wrapper that logged the command and the size of its standard output. Tokens are estimated as bytes / 4, as in the table above.
+
+| Item | Measured |
+|---|---|
+| Orchestrator calls per ticket, happy path | 3: `start-ticket`, `gate-ticket`, `land-ticket` |
+| Orchestrator calls per wave | 2: `ready-wave`, `close-wave` (`ready-wave` was a per-wave call before this plan too; the budget's 1 per wave is `close-wave`) |
+| Orchestrator calls once per spec | 6: `preflight`, `resume`, the last `ready-wave`, `run-checks --spec`, `finish-spec`, `cleanup-spec` |
+| Orchestrator total for the three-ticket spec | 19 calls, 9752 bytes of script output, about 2440 tokens |
+| Reviewer calls per ticket | 3: `preflight`, `ticket-view --full`, `rules --touches`; 6946 bytes for the three reviews, about 1740 tokens |
+| Largest single outputs | `start-ticket` 1350 to 1505 bytes; `ticket-view --full` 1237 to 1466 bytes; `ready-wave` 313 to 845 bytes |
+| Plan phase (both specs) | 3 `rules --touches` calls with the same 408-byte answer, 2 `lint-plan`, 2 `publish-plan` |
+| Worker subagents (Haiku), whole context | 66083, 68290 and 68694 tokens; the rule-break worker 59703 |
+| Reviewer subagents (Opus), whole context | 59664, 59906 and 60822 tokens |
+
+Limits of the measurement: the subagent figures are the host's totals for each subagent, mostly the host's own fixed context, so they say little about the pack. The Orchestrator's own tokens were not measured, because the run shared a session with other work. The setup and plan answers were given by the agent that ran the test, so the question tool was not exercised with a person.
+
 ## Decisions (owner, 2026-12-07)
 
 1. `ticket-close --verified` requires evidence files. `--no-evidence "<reason>"` covers prototype and `needs-human` tickets.
@@ -233,7 +251,7 @@ Then T23: one real run of setup, plan and orchestrate on a throwaway repository.
 - [x] T20 Templates, README, AGENTS, drift and budget tests
 - [x] T21 CI, changelog, trigger eval list
 - [x] T22 Owner: LICENSE and default model ids (decided 2026-12-08: GPL-3.0-or-later; the template names no model; the Advisor is opt-in at setup)
-- [ ] T23 Owner: end-to-end run and token measurement
+- [ ] T23 Owner: end-to-end run and token measurement (`subagents` run done 2026-12-08; `herdr` run not done)
 
 Order (tasks in one group can run in parallel): T1, T3, T26, T28 | T2, T13 | T4, T8, T10 | T5, T9, T11 | T6 | T7 | T12, T25 | T27 | T24 | T14 to T19 | T20 | T21 | T23. T22 can be decided at any time.
 
@@ -725,7 +743,7 @@ Rules for every task: Python 3 standard library only; no tool or vendor credit i
 
 **Done when**
 - [x] The drift test fails when a flag in the README is misspelled on purpose, then passes when restored.
-- [ ] Every budget in the table is met and the whole suite is green. (Byte budgets and the suite hold. The script-call budget is measured only by T23, so this stays open.)
+- [x] Every budget in the table is met and the whole suite is green. (Byte budgets and the suite hold. The script-call budget was measured by T23 on 2026-12-08: 3 calls per ticket and one `close-wave` per wave, with `ready-wave` as a second per-wave call as before.)
 
 ### T21: CI, changelog and trigger eval list
 - Depends on: T20, T25
@@ -758,7 +776,7 @@ Rules for every task: Python 3 standard library only; no tool or vendor credit i
 - [x] `python3 -c "import json; json.load(open('skills/setup-bong-skills/templates/config.example.json'))"` exits 0 with the chosen ids. (Owner decision: no ids; every `model` is empty and setup asks.)
 
 ### T23: Owner run: end to end, with token measurement
-- Owner: you (cannot be delegated)
+- Owner: you (cannot be delegated). (Amended: the owner delegated the run to the implementing agent on 2026-12-08 and approved a throwaway private repository.)
 - Depends on: T21
 - Files: docs/plans/2026-12-07-bong-skills-hardening.md
 
@@ -768,6 +786,15 @@ Rules for every task: Python 3 standard library only; no tool or vendor credit i
 3. Record script calls per ticket and total tokens, and add them under "Token budget".
 
 **Done when**
-- [ ] The pull request exists, the parent issue is open with `awaiting-merge`, and no ticket is left `in-progress`.
-- [ ] Script calls on the happy path are 3 per ticket plus 1 per wave.
-- [ ] One ticket is made to break a `must` rule on purpose; it is blocked at the gate or the review and never merges.
+- [x] The pull request exists, the parent issue is open with `awaiting-merge`, and no ticket is left `in-progress`. (`subagents` run: pull request #7 is open against `main` from `bong/spec-1`; parent #1 is open with `spec, awaiting-merge`; tickets #2, #3, #4 are closed. Read back with `gh` on 2026-12-08. The `herdr` run of scope item 2 was not done: no Herdr server runs on the test machine's session and `HERDR_ENV` is not `1`; `preflight` in `herdr` mode fails there with the correct message.)
+- [x] Script calls on the happy path are 3 per ticket plus 1 per wave. (Measured: 3 per ticket and one `close-wave` per wave. `ready-wave` is a second per-wave call, as it was before this plan; the reviewer adds 3 calls per ticket. See "Measured in the end-to-end run".)
+- [x] One ticket is made to break a `must` rule on purpose; it is blocked at the gate or the review and never merges. (Ticket #6 of parent #5 added a `print` call against R1. `gate-ticket` failed at `rule:R1` and recorded failure 1; `land-ticket` and `ticket-close --verified` both refused; `release-ticket 6 --to blocked` parked it. It is a separate one-ticket spec because a ticket that never merges keeps its parent from reaching `finish-spec`.)
+
+**Found by the run**
+- Fixed: `ticket-view` passed `--comments` with `--json`; `gh` 2.106 and `gt` 2.0 refuse the pair, so `start-ticket` failed on a real tracker. The fake CLIs in the tests accepted it.
+- Fixed: `land-ticket` and `ticket-close --verified` said "the rules changed after the gate ran" for a rule check that had simply failed.
+- Open: `bong-plan` never asks to commit the plan file or `docs/context.md`. Workers get the decisions only through the brief, and the plan is not in the pull request.
+- Open: a closed ticket keeps its `in-review` label.
+- Open: a failed tracker command puts the CLI's whole help text in the `error` value (about 1600 bytes for `gh issue view`).
+- Open: `bong-review` does not say what to write under `Blockers:` when there are none, where to confirm that a gated rule check passed (`ticket-<T>-checks.json`), or whether a missing boundary test is a Blocker.
+- Open: `rules --touches` is called once per ticket in `bong-plan` step 8 and returns the same rules when the tickets share a directory.
