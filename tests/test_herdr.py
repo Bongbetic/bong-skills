@@ -1324,5 +1324,48 @@ class TestReadFailureAfterPrompt(_HerdrCliRepo):
         self.assertEqual(ticket["advisor_attempts_unanswered"], 1)
 
 
+class TestHerdrConfigAndNormalization(_HerdrCliRepo):
+    def test_invalid_extra_args_and_thresholds_are_rejected(self) -> None:
+        cfg_extra = self.config()
+        cfg_extra["roles"]["worker"]["extra_args"] = "--verbose"
+        res_extra = self.run_main(cfg_extra, "spawn", "worker", "--name", "worker-1")
+        self.assertIn("extra_args must be a list of strings", self.assert_json_error(res_extra))
+        self.assertFalse(any(cmd[:3] == ["herdr", "pane", "split"] for cmd in self.calls))
+
+        cfg_effort = self.config()
+        cfg_effort["roles"]["worker"]["effort"] = 5
+        res_effort = self.run_main(cfg_effort, "spawn", "worker", "--name", "worker-1")
+        self.assertIn("effort must be a string", self.assert_json_error(res_effort))
+
+        cfg_trig = self.config(mode="subagents")
+        cfg_trig["roles"]["advisor"]["trigger_after_failures"] = 0
+        res_trig = self.run_main(cfg_trig, "record-failure", "21", "--reason", "boom")
+        self.assertIn("roles.advisor.trigger_after_failures", self.assert_json_error(res_trig))
+
+        cfg_post = self.config(mode="subagents")
+        cfg_post["roles"]["advisor"]["max_post_advisor_retries"] = -1
+        res_post = self.run_main(cfg_post, "record-failure", "21", "--reason", "boom")
+        self.assertIn("roles.advisor.max_post_advisor_retries", self.assert_json_error(res_post))
+
+    def test_ask_normalizes_mixed_case_agent_name(self) -> None:
+        result = self.run_main(self.config(), "ask", " Worker-1 ", "--prompt", "hi")
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        out = json.loads(result.stdout)
+        self.assertEqual(out["agent"], "worker-1")
+        self.assertIn(["herdr", "agent", "get", "worker-1"], self.calls)
+
+    def test_parallel_escalate_in_subagents_mode_consults_once(self) -> None:
+        import concurrent.futures
+
+        cfg = self.config(mode="subagents")
+        self.record_failures(cfg, 4)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(bong_herdr.escalate_to_advisor, cfg, "21", self.log_file, repo_root=self.root)
+            f2 = pool.submit(bong_herdr.escalate_to_advisor, cfg, "21", self.log_file, repo_root=self.root)
+            statuses = sorted([f1.result()["status"], f2.result()["status"]])
+        self.assertEqual(statuses, ["already_consulted", "brief_ready"])
+        self.assertEqual(self.state()["tickets"]["21"]["advisor_consultations"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()

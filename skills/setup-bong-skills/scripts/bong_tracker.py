@@ -24,8 +24,12 @@ from bong_common import (
     add_common_args,
     emit,
     error_detail,
+    fenced_lines,
     find_repo_root,
+    has_unwrapped_shell_syntax,
     load_config,
+    masked_lines,
+    matches_no_path,
     normalize_remote_url,
     paths_conflict,
     run_cmd,
@@ -203,33 +207,8 @@ def parse_csv_items(raw: str) -> list[str]:
     return out
 
 
-_FENCE_RE = re.compile(r"(`{3,}|~{3,})")
-
-
-def _fenced_lines(lines: list[str]) -> list[bool]:
-    """For each line, whether it sits inside a fenced code block, fence lines included.
-
-    A fence opens on a line that starts with three or more backticks or tildes, and closes on the next line that
-    repeats that opening run exactly. A shorter or longer fence line inside it is content.
-    """
-    flags: list[bool] = []
-    fence = ""
-    for line in lines:
-        stripped = line.strip()
-        if not fence:
-            m = _FENCE_RE.match(stripped)
-            fence = m.group(1) if m else ""
-            flags.append(m is not None)
-            continue
-        flags.append(True)
-        if stripped == fence:
-            fence = ""
-    return flags
-
-
-def _masked_lines(lines: list[str]) -> list[str]:
-    """The lines with every fenced line blanked, so headings and fields are read from prose only; indexes are kept."""
-    return ["" if inside else line for line, inside in zip(lines, _fenced_lines(lines))]
+_fenced_lines = fenced_lines
+_masked_lines = masked_lines
 
 
 def parse_plan_markdown(text: str) -> dict[str, Any]:
@@ -617,6 +596,25 @@ def _ticket_errors(ticket: dict[str, Any], ids: set[str]) -> list[dict[str, Any]
             out.append(
                 _finding(tid, field_lines.get("labels", header), "unknown-label", f"unknown label '{label}'; not a standard label")
             )
+    state_labels = [label for label in ticket["labels"] if label in TICKET_STATE_LABELS]
+    if len(state_labels) > 1:
+        out.append(
+            _finding(
+                tid,
+                field_lines.get("labels", header),
+                "multiple-state-labels",
+                f"ticket has multiple workflow state labels ({', '.join(state_labels)}); keep only one",
+            )
+        )
+    elif not state_labels and "needs-triage" not in ticket["labels"]:
+        out.append(
+            _finding(
+                tid,
+                field_lines.get("labels", header),
+                "missing-state-label",
+                "ticket has no workflow state label (e.g. ready-for-agent, needs-human, needs-grilling)",
+            )
+        )
     for ref in ticket["blocked_by"]:
         if ref in ids or ref.lstrip("#").isdigit():
             continue
@@ -638,13 +636,23 @@ def _ticket_errors(ticket: dict[str, Any], ids: set[str]) -> list[dict[str, Any]
                     f"Touches entry '{entry}' contains spaces; separate Touches entries with commas",
                 )
             )
+        elif entry != "." and matches_no_path(entry):
+            out.append(
+                _finding(
+                    tid,
+                    field_lines.get("touches", header),
+                    "invalid-touches",
+                    f"Touches entry {entry!r} matches no path; name real paths or globs",
+                )
+            )
     if "ready-for-agent" not in ticket["labels"]:
         return out
     if not ticket["touches"]:
         out.append(
             _finding(tid, field_lines.get("touches", header), "missing-touches", "ready-for-agent ticket has no Touches entry")
         )
-    if not re.search(r"^\s*-\s*\[ \]", ticket["raw_body"], re.MULTILINE):
+    masked_body = "\n".join(_masked_lines(ticket["raw_body"].splitlines()))
+    if not re.search(r"^\s*-\s*\[ \]", masked_body, re.MULTILINE):
         out.append(
             _finding(tid, header, "missing-acceptance", "ready-for-agent ticket has no '- [ ]' acceptance criterion")
         )
@@ -671,6 +679,16 @@ def _ticket_warnings(ticket: dict[str, Any]) -> list[dict[str, Any]]:
                 field_lines.get("touches", header),
                 "broad-touches",
                 "Touches is '**' or '.', which covers the whole repository; name the paths",
+            )
+        )
+    ver = ticket["verification"].strip()
+    if ver.lower() not in EMPTY_FIELD_VALUES and has_unwrapped_shell_syntax(ver):
+        out.append(
+            _finding(
+                tid,
+                field_lines.get("verification", header),
+                "shell-syntax-verification",
+                "Verification contains shell operators without sh -c; wrap it in sh -c '...'",
             )
         )
     return out
@@ -870,14 +888,19 @@ def _extract_labels(issue: dict[str, Any]) -> set[str]:
     return out
 
 
+def _masked_issue_body(issue: dict[str, Any]) -> str:
+    raw = str(issue.get("body") or issue.get("description") or "")
+    return "\n".join(_masked_lines(raw.splitlines()))
+
+
 def _extract_parent_from_issue(issue: dict[str, Any]) -> int | None:
     parent_obj = issue.get("parent")
     if isinstance(parent_obj, dict) and "number" in parent_obj:
         return int(parent_obj["number"])
     if isinstance(parent_obj, int):
         return parent_obj
-    body = "\n".join(_masked_lines(str(issue.get("body") or issue.get("description") or "").splitlines()))
-    m = re.search(r"^Parent:\s*#?(\d+)\b", body, re.MULTILINE | re.IGNORECASE)
+    body = _masked_issue_body(issue)
+    m = re.search(r"^(?:-\s*)?Parent:\s*#?(\d+)\b", body, re.MULTILINE | re.IGNORECASE)
     return int(m.group(1)) if m else None
 
 
@@ -889,8 +912,8 @@ def _extract_blockers_from_issue(issue: dict[str, Any]) -> list[int]:
                 blockers.append(int(item["number"]))
             elif isinstance(item, int):
                 blockers.append(item)
-    body = str(issue.get("body") or issue.get("description") or "")
-    m = re.search(r"^Blocked\s*by:\s*(.+)$", body, re.MULTILINE | re.IGNORECASE)
+    body = _masked_issue_body(issue)
+    m = re.search(r"^(?:-\s*)?Blocked\s*by:\s*(.+)$", body, re.MULTILINE | re.IGNORECASE)
     if m:
         for tok in parse_csv_items(m.group(1)):
             num_str = tok.lstrip("#")
@@ -902,8 +925,8 @@ def _extract_blockers_from_issue(issue: dict[str, Any]) -> list[int]:
 
 
 def _extract_touches_from_issue(issue: dict[str, Any]) -> list[str]:
-    body = str(issue.get("body") or issue.get("description") or "")
-    m = re.search(r"^Touches:\s*(.+)$", body, re.MULTILINE | re.IGNORECASE)
+    body = _masked_issue_body(issue)
+    m = re.search(r"^(?:-\s*)?Touches:\s*(.+)$", body, re.MULTILINE | re.IGNORECASE)
     if not m:
         return []
     return [
@@ -1284,6 +1307,63 @@ def _read_text_arg(body: str | None, body_file: str | None) -> str:
     return ""
 
 
+def build_issue_edit_cmd(
+    platform: str,
+    cli: str,
+    repo: str,
+    tid: str,
+    title: str | None = None,
+    body_text: str | None = None,
+) -> tuple[list[str], str | None]:
+    """Return (command, stdin_text) to edit an issue's title and/or body on gh, gt, or glab."""
+    if platform == "github":
+        cmd = [cli, "issue", "edit", tid]
+        stdin_text = body_text
+        if title is not None:
+            cmd.extend(["--title", title])
+        if body_text is not None:
+            cmd.extend(["--body-file", "-"])
+    elif platform == "gitea":
+        cmd = [cli, "issue", "edit", tid, "--no-input"]
+        stdin_text = body_text
+        if title is not None:
+            cmd.extend(["--title", title])
+        if body_text is not None:
+            cmd.extend(["--body-file", "-"])
+    elif platform == "gitlab":
+        cmd = [cli, "issue", "update", tid]
+        stdin_text = None
+        if title is not None:
+            cmd.extend(["--title", title])
+        if body_text is not None:
+            cmd.extend(["--description", body_text])
+    else:
+        raise ValueError(f"Unsupported platform: {platform}")
+    if repo:
+        cmd.extend(["-R", repo])
+    return cmd, stdin_text
+
+
+def ticket_edit(
+    config: dict[str, Any],
+    repo_root: Path,
+    ticket_id: str,
+    title: str | None = None,
+    body_text: str | None = None,
+) -> dict[str, Any]:
+    """Update an issue's title and/or body on the locked tracker."""
+    tid = validate_id(ticket_id)
+    if title is None and body_text is None:
+        raise ValueError("Provide --title, --body, or --body-file.")
+    if title is not None and not title.strip():
+        raise ValueError("--title must not be empty.")
+    verify_remote_lock(config, repo_root)
+    platform, cli, repo, _ = get_remote_spec(config)
+    cmd, stdin_text = build_issue_edit_cmd(platform, cli, repo, tid, title=title, body_text=body_text)
+    run_cmd(cmd, cwd=repo_root, input_text=stdin_text)
+    return {"ticket": int(tid), "edited": True}
+
+
 def ticket_comment(config: dict[str, Any], repo_root: Path, ticket_id: str, body_text: str) -> dict[str, Any]:
     """Post a comment to an issue."""
     verify_remote_lock(config, repo_root)
@@ -1442,7 +1522,9 @@ def ticket_close(
     verify_remote_lock(config, repo_root)
     platform, cli, repo, _ = get_remote_spec(config)
     issue, read_error = _issue_or_error(config, repo_root, tid)
-    if issue is not None and _is_parent_spec(issue):
+    if issue is None:
+        raise EvidenceError(tid, [f"cannot read ticket #{tid}: {read_error}"])
+    if _is_parent_spec(issue):
         raise EvidenceError(tid, [PARENT_SPEC_REFUSAL.format(number=tid)])
 
     if reason is None:
@@ -1639,6 +1721,16 @@ def finish_spec(
     ahead = int(run_cmd(["git", "rev-list", "--count", f"{base_ref}..{branch}"], cwd=repo_root).stdout.strip())
     if ahead == 0:
         return {"status": "refused", "reason": f"spec branch has no commits ahead of {base}"}
+    warnings: list[str] = []
+    if _ref_exists(repo_root, f"refs/remotes/origin/{base}"):
+        behind = int(
+            run_cmd(["git", "rev-list", "--count", f"{branch}..origin/{base}"], cwd=repo_root).stdout.strip()
+        )
+        if behind > 0:
+            warnings.append(
+                f"spec branch {branch} is {behind} commit(s) behind origin/{base}; "
+                f"rebase or merge origin/{base} before merging the PR"
+            )
 
     body = _pr_body(int(parent), closed_children)
     push_cmd = ["git", "push", "-u", "origin", branch]
@@ -1663,7 +1755,7 @@ def finish_spec(
     ticket_label(config, repo_root, parent, [FINISH_SPEC_LABEL], [])
     if announce:
         ticket_comment(config, repo_root, parent, _finish_comment(branch, pr, url))
-    return {
+    out: dict[str, Any] = {
         "status": "ok",
         "parent": parent,
         "branch": branch,
@@ -1673,6 +1765,9 @@ def finish_spec(
         "label": FINISH_SPEC_LABEL,
         "comment": "posted" if announce else "skipped",
     }
+    if warnings:
+        out["warnings"] = warnings
+    return out
 
 
 def _max_workers_arg(text: str) -> int:
@@ -1728,6 +1823,13 @@ def build_parser() -> argparse.ArgumentParser:
     body_source = p_cmt.add_mutually_exclusive_group()
     body_source.add_argument("--body", default=None, help="Comment body text")
     body_source.add_argument("--body-file", default=None, help="File containing comment body")
+
+    p_edt = sub.add_parser("ticket-edit", help="Edit an issue's title and/or body")
+    p_edt.add_argument("ticket_id", help="Issue number")
+    p_edt.add_argument("--title", default=None, help="New issue title")
+    edit_body = p_edt.add_mutually_exclusive_group()
+    edit_body.add_argument("--body", default=None, help="New issue body text")
+    edit_body.add_argument("--body-file", default=None, help="File containing new issue body")
 
     p_cls = sub.add_parser(
         "ticket-close",
@@ -1829,6 +1931,14 @@ def main(argv: list[str] | None = None) -> int:
             if not text.strip():
                 raise ValueError("Provide --body or --body-file with non-empty text.")
             out = ticket_comment(config, repo_root, tid, text)
+        elif args.command == "ticket-edit":
+            tid = validate_id(args.ticket_id)
+            body_text = (
+                _read_text_arg(args.body, args.body_file)
+                if args.body is not None or args.body_file is not None
+                else None
+            )
+            out = ticket_edit(config, repo_root, tid, title=args.title, body_text=body_text)
         elif args.command == "ticket-close":
             tid = validate_id(args.ticket_id)
             text = _read_text_arg(args.comment, args.comment_file)

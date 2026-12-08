@@ -2395,6 +2395,117 @@ class TestLandedBranch(FlowRepoTestCase):
         self.assertEqual(self._state_file()["tickets"]["634"]["consecutive_failures"], 1)
 
 
+class TestHardeningStep5(FlowRepoTestCase):
+    def test_resume_dispatches_in_progress_ticket_with_failed_gate_checks_at_head(self) -> None:
+        self.tracker.add(make_issue(701, ["ticket", "in-progress"], issue_body(touches="src/**")))
+        self._write_checks({"test": FAIL_CMD})
+        wt = self._ticket(701, "src/a.py")
+        gate = self._json(self._cli(["gate-ticket", "42", "701"]))
+        self.assertEqual((gate["status"], gate["stage"]), ("fail", "checks"))
+
+        resumed = self._json(self._cli(["resume", "--parent", "42"]))
+        self.assertEqual(resumed["tickets"][0]["action"], "dispatch")
+
+        # After a new commit, resume sends it back to gate.
+        self._commit(wt, "src/a.py", "a = 2\n", "fix")
+        resumed2 = self._json(self._cli(["resume", "--parent", "42"]))
+        self.assertEqual(resumed2["tickets"][0]["action"], "gate")
+
+    def test_close_wave_fails_fast_when_spec_worktree_is_already_dirty(self) -> None:
+        self._land_ready(702)
+        self.assertEqual(self._cli(["land-ticket", "42", "702"]).exit_code, 0)
+        spec_wt = (self.repo / ".bong" / "worktrees" / "spec-42").resolve()
+        (spec_wt / "scratch.txt").write_text("wip\n", encoding="utf-8")
+        with mock.patch.object(bong_worktree, "run_checks") as spy:
+            result = self._cli(["close-wave", "42", "702"])
+        self.assertEqual(result.exit_code, 1)
+        self.assertEqual(self._json(result)["stage"], "spec-dirty")
+        spy.assert_not_called()
+
+    def test_close_wave_runs_bound_must_rule_check_on_merged_spec_branch(self) -> None:
+        self._write_rules(rules_doc(RULE_FORBIDDEN))
+        self.tracker.add(make_issue(703, ["ticket", "in-progress"], issue_body(touches="src/**")))
+        wt = self._ticket(703, "src/a.py")
+        self.assertEqual(self._cli(["gate-ticket", "42", "703"]).exit_code, 0)
+        self._write_review(703, "PASS", self._head(wt), "Rules: R3 ok")
+        self.assertEqual(self._cli(["land-ticket", "42", "703"]).exit_code, 0)
+
+        spec_wt = (self.repo / ".bong" / "worktrees" / "spec-42").resolve()
+        self._commit(spec_wt, "forbidden.txt", "oops\n", "direct spec fix breaking R3")
+        result = self._cli(["close-wave", "42", "703"])
+        self.assertEqual(result.exit_code, 1)
+        out = self._json(result)
+        self.assertEqual(out["stage"], "spec-checks")
+        self.assertEqual([item["name"] for item in out["failed"]], ["rule:R3"])
+        self.assertEqual(self.tracker.closed, [])
+
+    def test_gate_ticket_reports_label_error_cleanly_without_recording_failure(self) -> None:
+        self.tracker.add(make_issue(704, ["ticket", "in-progress"], issue_body(touches="src/**")))
+        self._ticket(704, "src/a.py")
+        self.tracker.state_error = RuntimeError("gh edit failed")
+        result = self._cli(["gate-ticket", "42", "704"])
+        self.assertEqual(result.exit_code, 1)
+        out = self._json(result)
+        self.assertEqual((out["status"], out["stage"]), ("fail", "label"))
+        self.assertIn("gh edit failed", out["error"])
+        self.assertNotIn("704", self._state_file().get("tickets", {}))
+
+    def test_parse_rules_and_lint_hardening(self) -> None:
+        for bad_line in (
+            "- R1 [must] Tight |applies: src/**",
+            "- R1 [must] Spaced |  applies: src/**",
+            "- R1 [must] Check |check: make test",
+            "- R1 [must] Both | applies: src/** |check: make test",
+        ):
+            with self.subTest(line=bad_line):
+                out = bong_flow.parse_rules(rules_doc(bad_line))
+                self.assertEqual([e["code"] for e in out["errors"]], ["malformed-rule"])
+
+        bad_applies = bong_flow.parse_rules(rules_doc("- R1 [must] Bad glob | applies: /"))
+        self.assertEqual([e["code"] for e in bad_applies["errors"]], ["bad-applies"])
+
+        bad_check = bong_flow.parse_rules(rules_doc("- R1 [must] Bad quote | check: echo 'unclosed"))
+        self.assertEqual([e["code"] for e in bad_check["errors"]], ["bad-check"])
+
+        shell_warn = bong_flow.parse_rules(rules_doc("- R1 [must] Chain | check: make lint && make test"))
+        self.assertEqual(shell_warn["errors"], [])
+        self.assertEqual([w["code"] for w in shell_warn["warnings"]], ["shell-syntax-check"])
+
+        wrapped = bong_flow.parse_rules(rules_doc("- R1 [must] Chain | check: sh -c 'make lint && make test'"))
+        self.assertEqual((wrapped["errors"], wrapped["warnings"]), ([], []))
+
+    def test_parse_verification_and_acceptance_ignore_fenced_blocks(self) -> None:
+        body = "```markdown\n- Verification: echo fake\n- [ ] Fake box\n```\n- Verification: pytest\n- [ ] Real box\n"
+        self.assertEqual(bong_flow.parse_verification(body), "pytest")
+        self.assertEqual(bong_flow.parse_acceptance_criteria(body), ["Real box"])
+
+    def test_preflight_warns_on_optional_uncommitted_files_and_empty_remote_branch(self) -> None:
+        _put_on_path(self, "gh")
+        (self.repo / "docs").mkdir(exist_ok=True)
+        (self.repo / "docs" / "principles.md").write_text("# Principles\n", encoding="utf-8")
+        (self.repo / "docs" / "design.md").write_text("Status: pending\n", encoding="utf-8")
+        (self.repo / ".bong" / "refs").mkdir(exist_ok=True)
+        (self.repo / ".bong" / "refs" / "protocol.md").write_text("# Protocol\n", encoding="utf-8")
+
+        cfg = json.loads(config_text(PASS_CMD))
+        cfg["remote"]["branch"] = ""
+        (self.repo / ".bong" / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+
+        # Note: validate_config rejects empty remote.branch when present, so delete it to test missing/empty branch warning.
+        del cfg["remote"]["branch"]
+        (self.repo / ".bong" / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+
+        out = self._json(self._cli(["preflight", "--need", "2"]))
+        self.assertEqual(out["status"], "ok")
+        for expected in (
+            "docs/principles.md is not committed",
+            "docs/design.md is not committed",
+            ".bong/refs is not committed",
+            "remote.branch is empty",
+        ):
+            self.assertTrue(any(expected in w for w in out["warnings"]), out["warnings"])
+
+
 class TestCli(unittest.TestCase):
     def test_help_exits_zero_through_run_cli(self) -> None:
         self.assertEqual(run_cli(bong_flow, ["--help"]).exit_code, 0)

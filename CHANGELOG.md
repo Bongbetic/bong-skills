@@ -7,6 +7,10 @@ All notable changes to bong-skills are listed here. The format follows [Keep a C
 ### Added
 
 - `bong_flow.py`, a composite script with `preflight`, `resume`, `start-ticket`, `gate-ticket`, `land-ticket`, `close-wave`, `release-ticket` and `rules`.
+- `bong_tracker.py ticket-edit`: edits an issue's title and/or body (`gh`, `gt`, `glab`) under the remote lock, so `bong-triage` and `bong-orchestrate` no longer shell out directly to the tracker CLI.
+- `finish-spec` warns when `bong/spec-<parent>` is behind `origin/<base>` locally.
+- `close-wave` runs bound applying `must` rule `check` commands on the merged spec worktree before closing tickets, and fails fast with `spec-dirty` before running checks when the spec worktree is already dirty.
+- `preflight` warns on uncommitted `docs/principles.md`, `docs/design.md`, and `.bong/refs` when present, and on an empty `remote.branch`.
 - Project rules: `docs/rules.md` gets a `## Rules` section with one rule per line, `- R1 [must|should] text | applies: glob | check: command`.
 - `start-ticket` returns the issue body and the text of each `must` rule that applies to the ticket, for the worker brief.
 - `start-ticket` returns `handoff_path`: the absolute path of the worker's summary file, `ticket-<id>-worker.md`, in the main checkout.
@@ -21,7 +25,7 @@ All notable changes to bong-skills are listed here. The format follows [Keep a C
 - `run-checks` in `bong_worktree.py` runs the configured checks and `--cmd` commands for one ticket or the spec, with `--only` and `--exclude` to select checks.
 - `close-wave` refuses a spec worktree with uncommitted changes, including changes a spec check writes, and reports stage `spec-dirty`.
 - Reference files: `bong-orchestrate` reads `references/herdr.md` and `references/escalation.md`; setup reads `references/interview.md` on a first run. The shared files `protocol.md`, `host-tools.md` and `context7.md` are copied to `.bong/refs/`.
-- Principles in `templates/principles.md` have ids `P1` to `P26`; new principles P9 (compatibility and migrations), P10 (concurrency), P11 (change discipline) and P12 (agent conduct).
+- Principles in `templates/principles.md` have ids `P1` to `P27`; new principles P9 (compatibility and migrations), P10 (concurrency), P11 (change discipline), P12 (agent conduct) and P18 (resource and memory efficiency).
 - `tests/check_skill.py` checks each SKILL.md for unknown subcommands and flags, removed config keys, invented labels, missing reference files, the size budget, the `Use when` description and the must-keep rules.
 - Continuous integration in `.github/workflows/test.yml` runs the unit tests, the CLI help commands and the skill checker self-test on Python 3.10 and the newest Python 3.
 - `tests/evals/triggers.md`, a manual checklist of prompts that should and should not start each skill.
@@ -60,6 +64,14 @@ All notable changes to bong-skills are listed here. The format follows [Keep a C
 - `bong-triage` closes a ready issue with no parent spec after a direct change, when the user confirms it, with `--no-evidence`.
 - The config template ships no model ids and has the Advisor off; setup asks for each role's model and whether to use an Advisor, and naming one turns it on.
 - The README has an "Installing the dependencies" section in place of "Prerequisites".
+- `bong_common.validate_config` now also validates `remote.branch`, `checks`, `context7`, and `roles.*.effort`/`extra_args`; `bong_herdr.py` validates `extra_args`, `effort`, and Advisor thresholds.
+- `lint-plan` rejects multiple or missing workflow state labels and empty `Touches` entries (`/` or `./`), ignores `- [ ]` inside fenced code blocks, and warns on unwrapped shell operators in `Verification:`.
+- `rules --lint` rejects malformed `|applies:`/`|check:` spacing, empty `applies` globs, and unparseable `check` commands, and warns on unwrapped shell operators in `check:`.
+- `bong_tracker.py ticket-close` fails closed if `ticket_view` fails, even with `--no-evidence`.
+- `bong_worktree.py merge-ticket` raises structured `WorktreeError` (`ticket_dirty`, `ticket_branch_missing`) so `land-ticket` reports them cleanly.
+- `bong-orchestrate` pauses at Step 7 in `single` mode for a fresh-session or manual review, routes `resume` `human` rows explicitly, updates and commits `docs/context.md` in `.bong/worktrees/spec-<N>`, and guards spec-branch fixes against protected files and rules; `bong-prototype` asks to commit `docs/design.md` and `docs/context.md`; `bong-review` keeps ticket worktrees clean; `setup-bong-skills` upgrade ensures all `.gitignore` entries are present.
+- Skill byte budgets in `tests/check_skill.py` raised ~10% (`bong-orchestrate` 6600, `setup-bong-skills` 4800, `bong-plan` 4600, `bong-review` 3300, `bong-prototype` 3100, `bong-triage` 3100).
+- `README.md` documents POSIX/Windows portability assumptions, minimum `gh` version expectations, `ticket-edit`, spec-branch rule checks, and `single` mode review; CI runs `tests/check_skill.py --all` explicitly.
 
 ### Fixed
 
@@ -88,6 +100,10 @@ All notable changes to bong-skills are listed here. The format follows [Keep a C
 - `bong-plan` asks whether to commit the plan, `docs/context.md` and new research files after publishing, so the spec branch, the workers and the pull request get them. Its size budget is 4200 bytes, raised from 4000 for this step. Found by the end-to-end run (T23).
 - `bong-plan` checks the rules with one `rules --touches` call for every ticket's Touches, not one call per ticket. Found by the end-to-end run (T23).
 - `bong-review` says to write `none` under `Blockers:` when there are none, names the checks file that holds a gated rule result, and counts a new boundary or failure path without a literal-value test as a Blocker. Found by the end-to-end run (T23).
+- `resume` no longer returns `gate` for an `in-progress` ticket whose `gate-ticket` checks already failed at the current `head_sha` under the current brief; it returns `dispatch` instead.
+- `patterns_overlap` handles glob character classes in extensions (such as `*.[jt]s` vs `*.ts`) and bare dot-directories (such as `.github`).
+- Issue metadata extractors (`Parent:`, `Blocked by:`, `Touches:`) and `parse_verification`/`parse_acceptance_criteria` ignore fenced code blocks and accept optional `- ` bullet prefixes.
+- `bong_herdr.py ask` normalizes agent names to lowercase, and `spawn`/`escalate` serialize concurrent state updates safely.
 
 ### Upgrade notes
 

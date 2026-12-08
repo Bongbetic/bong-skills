@@ -334,12 +334,16 @@ def merge_ticket(
     wt_path = _ticket_worktree(repo_root, tid)
 
     if not _branch_exists(repo_root, t_br):
-        raise RuntimeError(f"Ticket branch {t_br} does not exist; create the ticket worktree first.")
+        raise WorktreeError(
+            f"Ticket branch {t_br} does not exist; create the ticket worktree first.",
+            status="ticket_branch_missing",
+        )
     if wt_path.exists():
         dirty_wt = run_cmd(["git", "status", "--porcelain"], cwd=wt_path).stdout.strip()
         if dirty_wt:
-            raise RuntimeError(
-                f"Ticket worktree {wt_path} has uncommitted changes; commit or discard before merge."
+            raise WorktreeError(
+                f"Ticket worktree {wt_path} has uncommitted changes; commit or discard before merge.",
+                status="ticket_dirty",
             )
     if expected_head is not None:
         _check_expected_head(repo_root, t_br, expected_head)

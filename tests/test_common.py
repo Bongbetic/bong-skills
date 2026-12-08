@@ -84,6 +84,29 @@ class TestCommonAndConflicts(unittest.TestCase):
         self.assertTrue(bong_common.paths_conflict(["src/a.py", "./"], ["src/b.py"]))
         self.assertFalse(bong_common.paths_conflict(["src/a.py"], ["src/b.py"]))
 
+    def test_glob_character_classes_and_dot_directories_overlap(self) -> None:
+        self.assertTrue(bong_common.patterns_overlap("*.[jt]s", "*.ts"))
+        self.assertTrue(bong_common.patterns_overlap("src/*.[jt]s", "src/app.ts"))
+        self.assertFalse(bong_common.patterns_overlap("src/*.[jt]s", "docs/*.py"))
+        self.assertTrue(bong_common.pattern_matches_file(".github", ".github/workflows/test.yml"))
+        self.assertTrue(bong_common.patterns_overlap(".github", ".github/workflows/**"))
+        self.assertFalse(bong_common.pattern_matches_file(".env.local", ".env.local/extra"))
+
+
+class TestFencedMasking(unittest.TestCase):
+    def test_masked_lines_blanks_fenced_blocks_and_keeps_line_count(self) -> None:
+        lines = [
+            "Outside 1",
+            "```markdown",
+            "Inside 1",
+            "~~~",
+            "Inside 2",
+            "```",
+            "Outside 2",
+        ]
+        self.assertEqual(bong_common.fenced_lines(lines), [False, True, True, True, True, True, False])
+        self.assertEqual(bong_common.masked_lines(lines), ["Outside 1", "", "", "", "", "", "Outside 2"])
+
 
 class TestEmptyTouchesEntries(unittest.TestCase):
     """An entry that normalises to nothing ('/', './', blank, '.') matches no path; only '**' matches all."""
@@ -380,6 +403,37 @@ class TestValidateConfig(unittest.TestCase):
     def test_non_object_config_is_rejected(self) -> None:
         with self.assertRaises(ValueError):
             bong_common.validate_config(["not", "an", "object"])
+
+    def test_extended_config_fields_are_validated(self) -> None:
+        config = self.example()
+        config["remote"]["branch"] = ""
+        config["checks"] = {"test": 5}
+        config["context7"] = {"enabled": "yes", "cmd": 123}
+        config["roles"]["worker"]["effort"] = 3
+        config["roles"]["worker"]["extra_args"] = "--verbose"
+        with self.assertRaises(ValueError) as ctx:
+            bong_common.validate_config(config)
+        msg = str(ctx.exception)
+        for fragment in (
+            "remote.branch",
+            "checks.test",
+            "context7.enabled",
+            "context7.cmd",
+            "roles.worker.effort",
+            "roles.worker.extra_args",
+        ):
+            self.assertIn(fragment, msg)
+
+        bad_types = self.example()
+        bad_types["checks"] = ["test"]
+        bad_types["context7"] = "on"
+        bad_types["roles"]["worker"]["extra_args"] = ["--ok", 42]
+        with self.assertRaises(ValueError) as ctx2:
+            bong_common.validate_config(bad_types)
+        msg2 = str(ctx2.exception)
+        self.assertIn("checks must be an object", msg2)
+        self.assertIn("context7 must be an object", msg2)
+        self.assertIn("roles.worker.extra_args", msg2)
 
 
 class TestValidateId(unittest.TestCase):

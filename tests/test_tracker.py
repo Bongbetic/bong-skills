@@ -1495,8 +1495,16 @@ class CloseFake(FinishFake):
     The raise happens as check=True does; with check=False the command returns exit code 1 instead.
     """
 
-    def __init__(self, *, close_fails: bool = False, comment_fails: bool = False, label_edit_fails: bool = False) -> None:
-        super().__init__()
+    def __init__(
+        self,
+        *,
+        views: dict[int, dict] | None = None,
+        close_fails: bool = False,
+        comment_fails: bool = False,
+        label_edit_fails: bool = False,
+    ) -> None:
+        default_views = {7: make_issue(7, READY, "src/a.py", parent=1)}
+        super().__init__(views=default_views if views is None else views)
         self.close_fails = close_fails
         self.comment_fails = comment_fails
         self.label_edit_fails = label_edit_fails
@@ -1883,14 +1891,22 @@ class TestTicketCloseEvidence(unittest.TestCase):
         repo = self._repo()
         self._write_passing(repo)
         self._write_rules(repo, "- R1 [must] Use the shared logger")
-        fake = CloseFake()
+        fake = CloseFake(views={})
         with self.assertRaises(bong_tracker.EvidenceError) as ctx:
             self._close(fake, repo)
         self.assertEqual(len(ctx.exception.problems), 1, ctx.exception.problems)
         self.assertTrue(
-            ctx.exception.problems[0].startswith("cannot read ticket #7 for its Touches: "),
+            ctx.exception.problems[0].startswith("cannot read ticket #7: "),
             ctx.exception.problems,
         )
+        self.assertEqual(_writes(fake.calls), [])
+
+    def test_unreadable_issue_refuses_even_with_no_evidence(self) -> None:
+        repo = self._repo(branch=False)
+        fake = CloseFake(views={})
+        with self.assertRaises(bong_tracker.EvidenceError) as ctx:
+            self._close(fake, repo, no_evidence="prototype approved")
+        self.assertTrue(ctx.exception.problems[0].startswith("cannot read ticket #7: "), ctx.exception.problems)
         self.assertEqual(_writes(fake.calls), [])
 
     def test_no_must_rule_closes_reading_the_issue_once_for_the_parent_marker(self) -> None:
@@ -2543,7 +2559,7 @@ class TestTrackerCliPerPlatform(CliTestCase):
     def test_ticket_close_without_evidence_per_platform(self) -> None:
         for platform in PLATFORMS:
             with self.subTest(platform=platform):
-                fake = CliFake()
+                fake = CliFake(views={7: make_issue(7, READY, "src/a.py", parent=1)})
                 result = self.cli(
                     self.repo_for(platform),
                     fake,
@@ -3029,6 +3045,105 @@ class TestDryRunPlaceholders(CliTestCase):
             },
         )
         self.assertEqual(_writes(fake.calls), [])
+
+
+class TestHardenedLintAndExtractors(unittest.TestCase):
+    def test_issue_extractors_ignore_fenced_blocks_and_accept_bullet_prefixes(self) -> None:
+        issue = {
+            "body": (
+                "```markdown\nParent: #99\nBlocked by: #88\nTouches: fake/**\n```\n"
+                "- Parent: #12\n- Blocked by: #3, #4\n- Touches: src/a.py, tests/test_a.py\n"
+            )
+        }
+        self.assertEqual(bong_tracker._extract_parent_from_issue(issue), 12)
+        self.assertEqual(bong_tracker._extract_blockers_from_issue(issue), [3, 4])
+        self.assertEqual(bong_tracker._extract_touches_from_issue(issue), ["src/a.py", "tests/test_a.py"])
+
+    def test_lint_plan_rejects_multiple_or_missing_state_labels_and_invalid_touches(self) -> None:
+        multi = plan_with(ticket_block("T1", labels="ticket, ready-for-agent, needs-human"))
+        self.assertEqual(_codes(bong_tracker.lint_plan(multi)["errors"]), ["multiple-state-labels"])
+
+        missing_state = plan_with(ticket_block("T1", labels="ticket"))
+        self.assertEqual(_codes(bong_tracker.lint_plan(missing_state)["errors"]), ["missing-state-label"])
+
+        triage_ok = plan_with(ticket_block("T1", labels="ticket, needs-triage"))
+        self.assertEqual(bong_tracker.lint_plan(triage_ok)["status"], "ok")
+
+        for bad_touch in ("/", "./"):
+            with self.subTest(touches=bad_touch):
+                bad = plan_with(ticket_block("T1", touches=bad_touch))
+                self.assertEqual(_codes(bong_tracker.lint_plan(bad)["errors"]), ["invalid-touches"])
+
+    def test_lint_plan_ignores_fenced_acceptance_checkboxes(self) -> None:
+        text = plan_with(ticket_block("T1", acceptance="```markdown\n- [ ] inside fence\n```"))
+        self.assertEqual(_codes(bong_tracker.lint_plan(text)["errors"]), ["missing-acceptance"])
+
+    def test_lint_plan_warns_on_unwrapped_shell_verification_only(self) -> None:
+        bad = bong_tracker.lint_plan(plan_with(ticket_block("T1", verification="pytest && echo ok")))
+        self.assertEqual(bad["status"], "ok")
+        self.assertEqual(_codes(bad["warnings"]), ["shell-syntax-verification"])
+
+        wrapped = bong_tracker.lint_plan(plan_with(ticket_block("T1", verification="sh -c 'pytest && echo ok'")))
+        self.assertEqual(wrapped["warnings"], [])
+
+        quoted = bong_tracker.lint_plan(plan_with(ticket_block("T1", verification='pytest -k "a && b"')))
+        self.assertEqual(quoted["warnings"], [])
+
+
+class TestTicketEditAndFinishDrift(CliTestCase):
+    def test_ticket_edit_builds_per_platform_commands(self) -> None:
+        expected_cmds = {
+            "github": ["gh", "issue", "edit", "5", "--title", "New title", "--body-file", "-", "-R", "Bongbetic/demo"],
+            "gitea": ["gt", "issue", "edit", "5", "--no-input", "--title", "New title", "--body-file", "-", "-R", "Bongbetic/demo"],
+            "gitlab": ["glab", "issue", "update", "5", "--title", "New title", "--description", "New body", "-R", "Bongbetic/demo"],
+        }
+        for platform in PLATFORMS:
+            with self.subTest(platform=platform):
+                with tempfile.TemporaryDirectory() as tmp:
+                    body_file = Path(tmp) / "body.md"
+                    body_file.write_text("New body", encoding="utf-8")
+                    fake = CliFake()
+                    result = self.cli(
+                        self.repo_for(platform),
+                        fake,
+                        ["ticket-edit", "5", "--title", "New title", "--body-file", str(body_file)],
+                    )
+                self.assertEqual(result.exit_code, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout), {"ticket": 5, "edited": True})
+                self.assertEqual(_writes(fake.calls), [expected_cmds[platform]])
+
+    def test_ticket_edit_validation_errors(self) -> None:
+        repo = self.repo_for("github")
+        for argv, needle in (
+            (["ticket-edit", "5"], "Provide --title, --body, or --body-file"),
+            (["ticket-edit", "5", "--title", "   "], "--title must not be empty"),
+            (["ticket-edit", "../bad", "--title", "ok"], "invalid id"),
+        ):
+            with self.subTest(argv=argv):
+                res = self.cli(repo, CliFake(), argv)
+                self.assertEqual(res.exit_code, 1)
+                self.assertEqual(res.stdout, "")
+                self.assertIn(needle, json.loads(res.stderr)["error"])
+
+    def test_finish_spec_warns_when_origin_base_is_ahead(self) -> None:
+        repo = self.repo_for("github")
+        _git(repo, "checkout", "-q", "-b", "bong/spec-1")
+        (repo / "spec.txt").write_text("spec\n", encoding="utf-8")
+        _git(repo, "add", "spec.txt")
+        _git(repo, "commit", "-q", "-m", "spec commit")
+        _git(repo, "checkout", "-q", "main")
+        (repo / "upstream.txt").write_text("upstream\n", encoding="utf-8")
+        _git(repo, "add", "upstream.txt")
+        _git(repo, "commit", "-q", "-m", "upstream commit")
+        main_sha = subprocess.run(["git", "rev-parse", "main"], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
+        _git(repo, "update-ref", "refs/remotes/origin/main", main_sha)
+
+        fake = FinishFake(CLOSED_CHILDREN, PARENT_VIEWS)
+        with mock.patch.object(bong_tracker, "run_cmd", new=fake):
+            out = bong_tracker.finish_spec(tracker_config("github"), repo, "1")
+        self.assertEqual(out["status"], "ok")
+        self.assertEqual(len(out["warnings"]), 1)
+        self.assertIn("1 commit(s) behind origin/main", out["warnings"][0])
 
 
 if __name__ == "__main__":

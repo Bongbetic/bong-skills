@@ -56,4 +56,4 @@ Ask whether to commit the scaffolded files, saying why: ticket worktrees are cut
 
 ## Upgrade
 
-Repeat step 6, items 1 and 2, then run `python3 .bong/scripts/bong_tracker.py ensure-labels`. Add keys that `config.example.json` has and `.bong/config.json` lacks, keeping existing values. Add `.bong/state.lock` to `.gitignore`. Never overwrite `docs/rules.md` or `docs/principles.md`; if `docs/rules.md` has no `Rules` section, offer the template's `Rules` section. Run step 7's preflight until `ok`, then ask whether to commit (step 8).
+Repeat step 6, items 1 and 2, then run `python3 .bong/scripts/bong_tracker.py ensure-labels`. Add keys that `config.example.json` has and `.bong/config.json` lacks, keeping existing values. Ensure all `.gitignore` entries from step 6 item 6 are present. Never overwrite `docs/rules.md` or `docs/principles.md`; if `docs/rules.md` has no `Rules` section, offer the template's `Rules` section. Run step 7's preflight until `ok`, then ask whether to commit (step 8).

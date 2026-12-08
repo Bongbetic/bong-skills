@@ -32,18 +32,19 @@ Priority order: Security; Correctness and data integrity; Change discipline and 
 - **P15 Pure core:** Keep business rules free of I/O and hidden globals. Push databases, network, files and UI to thin shells.
 - **P16 Deep modules:** Hide logic behind small, stable interfaces, not pass-through wrappers. Prefer guard clauses.
 - **P17 Reversible slices:** Keep vendors and storage behind narrow adapters. Ship working end-to-end slices, not stubs or TODOs.
+- **P18 Resource and memory efficiency:** Minimize memory and compute in every language: avoid unnecessary allocations, copies and N+1 work; stream or bound large data; choose efficient data structures and algorithms without sacrificing security or correctness.
 
 ## Debuggability and robustness
 
-- **P18 Deterministic logic:** Inject clocks, randomness and clients at boundaries so bugs reproduce.
-- **P19 Boundary observability:** Log structured context (operation, ID, duration, outcome) at external calls and failures. No debug prints.
-- **P20 Evidence-first debugging:** Reproduce with a failing check, find root cause, fix it at its owner, keep the regression test, drop debug code.
-- **P21 Edge cases:** Handle empty collections, nulls, zero and negative numbers, limits, encodings, timezones.
-- **P22 Cleanup and bounds:** Release files, sockets, connections, subprocesses on every path. Set timeouts, cancellation, batch and page limits, backoff.
+- **P19 Deterministic logic:** Inject clocks, randomness and clients at boundaries so bugs reproduce.
+- **P20 Boundary observability:** Log structured context (operation, ID, duration, outcome) at external calls and failures. No debug prints.
+- **P21 Evidence-first debugging:** Reproduce with a failing check, find root cause, fix it at its owner, keep the regression test, drop debug code.
+- **P22 Edge cases:** Handle empty collections, nulls, zero and negative numbers, limits, encodings, timezones.
+- **P23 Cleanup and bounds:** Release files, sockets, connections, subprocesses on every path. Set timeouts, cancellation, batch and page limits, backoff.
 
 ## Testing and verification
 
-- **P23 TDD:** For logic and fixes: failing test first, minimal code to pass, then refactor, tests green.
-- **P24 Behavior, not mocks:** Assert observable outcomes, boundaries and failures with literal values. Never mock the unit under test or weaken assertions.
-- **P25 Never silence checks:** Fix root causes of lint, type, security and coverage failures. No suppressions or type escapes; document real false positives inline.
-- **P26 Honest verification:** After final edits, run every check in `.bong/config.json` (`checks`), the only home of check commands. Report commands, results and gaps.
+- **P24 TDD:** For logic and fixes: failing test first, minimal code to pass, then refactor, tests green.
+- **P25 Behavior, not mocks:** Assert observable outcomes, boundaries and failures with literal values. Never mock the unit under test or weaken assertions.
+- **P26 Never silence checks:** Fix root causes of lint, type, security and coverage failures. No suppressions or type escapes; document real false positives inline.
+- **P27 Honest verification:** After final edits, run every check in `.bong/config.json` (`checks`), the only home of check commands. Report commands, results and gaps.

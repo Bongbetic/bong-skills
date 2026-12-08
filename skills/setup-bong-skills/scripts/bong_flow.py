@@ -35,8 +35,10 @@ from bong_common import (
     emit,
     evidence_problems,
     find_repo_root,
+    has_unwrapped_shell_syntax,
     load_config,
     load_state,
+    masked_lines,
     matches_no_path,
     parse_review_evidence,
     patterns_overlap,
@@ -54,6 +56,7 @@ from bong_common import (
 HUMAN_STATES = frozenset({"needs-human", "needs-grilling", "blocked"})
 START_STATES = frozenset({"ready-for-agent", "in-progress", "in-review"})
 WARNED_PATHS = ("AGENTS.md", "docs/rules.md", ".bong/scripts", ".bong/config.json")
+OPTIONAL_WARNED_PATHS = ("docs/principles.md", "docs/design.md", ".bong/refs")
 OK_STATUSES = frozenset({"ok", "pass", "merged"})
 EMPTY_VERIFICATION = frozenset({"", "none", "-", "n/a"})
 RULES_RELPATH = "docs/rules.md"
@@ -112,7 +115,8 @@ def _workflow_state(labels: set[str]) -> str:
 
 def parse_verification(body: str) -> str:
     """Command on the body's Verification line; '' when the line is absent or says none, -, n/a."""
-    match = _VERIFICATION_RE.search(body)
+    masked = "\n".join(masked_lines(body.splitlines()))
+    match = _VERIFICATION_RE.search(masked)
     if match is None:
         return ""
     value = match.group(1).strip()
@@ -122,8 +126,9 @@ def parse_verification(body: str) -> str:
 
 
 def parse_acceptance_criteria(body: str) -> list[str]:
-    """Text of every '- [ ]' and '- [x]' checkbox line in the body, in order."""
-    return [match.group(1) for match in _CRITERION_RE.finditer(body)]
+    """Text of every '- [ ]' and '- [x]' checkbox line in the body outside fenced blocks, in order."""
+    masked = "\n".join(masked_lines(body.splitlines()))
+    return [match.group(1) for match in _CRITERION_RE.finditer(masked)]
 
 
 def _error(line: int, code: str, message: str) -> dict[str, Any]:
@@ -160,12 +165,24 @@ def _globs(text: str) -> list[str]:
     return [glob.strip() for glob in text.split(",") if glob.strip()]
 
 
+_BAD_RULE_DELIM_RE = re.compile(r"\|\s*(?:applies|check):", re.IGNORECASE)
+_BAD_CHECK_DELIM_RE = re.compile(r"\|\s*check:", re.IGNORECASE)
+
+
 def _malformed_reason(
-    match: re.Match[str] | None, has_applies: bool, applies: list[str], has_check: bool, check: str
+    match: re.Match[str] | None,
+    has_applies: bool,
+    applies: list[str],
+    has_check: bool,
+    check: str,
+    text_part: str,
+    applies_text: str,
 ) -> str:
     """Why a rule line cannot be read, or '' when it can."""
     if has_check and _APPLIES_MARK in check:
         return "applies must come before check"
+    if _BAD_RULE_DELIM_RE.search(text_part) or (has_applies and _BAD_CHECK_DELIM_RE.search(applies_text)):
+        return "use ' | applies: ...' and ' | check: ...' with one space on each side of '|'"
     if has_check and not check:
         return "check names no command"
     if has_applies and not applies:
@@ -177,7 +194,9 @@ def _malformed_reason(
     return ""
 
 
-def _field_errors(line: int, rule_id: str, level: str, text: str) -> list[dict[str, Any]]:
+def _field_errors(
+    line: int, rule_id: str, level: str, text: str, applies: list[str], check: str
+) -> list[dict[str, Any]]:
     found: list[dict[str, Any]] = []
     if not _RULE_ID_RE.fullmatch(rule_id):
         found.append(_error(line, "bad-id", f"rule id {rule_id!r} must be R followed by digits"))
@@ -186,6 +205,14 @@ def _field_errors(line: int, rule_id: str, level: str, text: str) -> list[dict[s
     if len(text) > RULE_TEXT_LIMIT:
         message = f"rule {rule_id} text is {len(text)} characters; the limit is {RULE_TEXT_LIMIT}"
         found.append(_error(line, "text-too-long", message))
+    for glob in applies:
+        if matches_no_path(glob):
+            found.append(_error(line, "bad-applies", f"rule {rule_id} applies glob {glob!r} matches no path"))
+    if check:
+        try:
+            shlex.split(check)
+        except ValueError as exc:
+            found.append(_error(line, "bad-check", f"rule {rule_id} check cannot be parsed: {exc}"))
     return found
 
 
@@ -196,12 +223,14 @@ def _parse_rule_line(body: str, line: int, errors: list[dict[str, Any]]) -> dict
     applies = _globs(applies_text)
     check = check_text.strip()
     match = _RULE_HEAD_RE.match(text_part.strip())
-    reason = _malformed_reason(match, bool(has_applies), applies, bool(has_check), check)
+    reason = _malformed_reason(
+        match, bool(has_applies), applies, bool(has_check), check, text_part, applies_text
+    )
     if reason or match is None:
         errors.append(_error(line, "malformed-rule", f"{reason}: {body.strip()}"))
         return None
     rule_id, level, text = match.group(1), match.group(2), match.group(3).strip()
-    errors.extend(_field_errors(line, rule_id, level, text))
+    errors.extend(_field_errors(line, rule_id, level, text, applies, check))
     return {"id": rule_id, "level": level, "text": text, "applies": applies, "check": check, "line": line}
 
 
@@ -236,11 +265,18 @@ def parse_rules(text: str) -> dict[str, Any]:
         message = f"{len(rules)} rules; the limit is {RULE_LIMIT}"
         errors.append(_error(rules[RULE_LIMIT]["line"], "too-many-rules", message))
     message = "a check on a should rule is not enforced; only must checks run"
-    warnings = [
-        _error(rule["line"], "should-with-check", f"rule {rule['id']}: {message}")
-        for rule in rules
-        if rule["level"] == "should" and rule["check"]
-    ]
+    warnings: list[dict[str, Any]] = []
+    for rule in rules:
+        if rule["level"] == "should" and rule["check"]:
+            warnings.append(_error(rule["line"], "should-with-check", f"rule {rule['id']}: {message}"))
+        if rule["check"] and has_unwrapped_shell_syntax(rule["check"]):
+            warnings.append(
+                _error(
+                    rule["line"],
+                    "shell-syntax-check",
+                    f"rule {rule['id']}: check contains shell operators without sh -c; wrap it in sh -c '...'",
+                )
+            )
     errors.sort(key=lambda item: item["line"])
     return {"rules": rules, "errors": errors, "warnings": warnings}
 
@@ -559,6 +595,11 @@ def _path_warnings(repo_root: Path) -> list[str]:
             warnings.append(
                 f"{rel} is not committed; ticket worktrees are cut from committed history and will not have it"
             )
+    for rel in OPTIONAL_WARNED_PATHS:
+        if (repo_root / rel).exists() and _on_path("git") and not _is_committed(repo_root, rel):
+            warnings.append(
+                f"{rel} is not committed; ticket worktrees are cut from committed history and will not have it"
+            )
     return warnings
 
 
@@ -681,6 +722,8 @@ def preflight(need: int, config_path: str, repo_root: Path) -> dict[str, Any]:
     warnings = _path_warnings(repo_root)
     if valid_config is not None:
         warnings += _context7_warnings(valid_config)
+        if not str((valid_config.get("remote") or {}).get("branch", "")).strip():
+            warnings.append("remote.branch is empty; finish-spec needs the base branch name")
     return {
         "status": "fail" if failed else "ok",
         "version": BONG_VERSION,
@@ -740,6 +783,21 @@ def _head_or_none(repo_root: Path, ticket: int) -> str | None:
         return None
 
 
+def _checks_failed_for(repo_root: Path, ticket: int, head: str | None, live: dict[str, Any]) -> bool:
+    """True when gate-ticket already recorded a failing checks result at head under the current brief."""
+    if head is None:
+        return False
+    record = _checks_record_or_none(repo_root, ticket)
+    if record is None:
+        return False
+    return (
+        record.get("gate") is True
+        and record.get("head_sha") == head
+        and record.get("status") == "fail"
+        and record.get("brief") == live
+    )
+
+
 def _review_blocked_for(repo_root: Path, ticket: int, head: str | None) -> bool:
     """True when the review file for the current head says BLOCKED."""
     path = review_evidence_path(repo_root, ticket)
@@ -787,7 +845,7 @@ def next_action(facts: dict[str, Any]) -> str:
     if state == "in-progress":
         if not facts["worktree_exists"]:
             return "release"
-        if facts["review_blocked"]:
+        if facts["review_blocked"] or facts.get("checks_failed", False):
             return "dispatch"
         if not facts["dirty"] and facts["ahead"] > 0:
             return "gate"
@@ -814,6 +872,7 @@ def _ticket_facts(
         "worktree": worktree,
         "evidence_ok": False,
         "review_blocked": False,
+        "checks_failed": False,
         "checks_stale": False,
         "landed": False,
         "landed_evidence_ok": False,
@@ -825,8 +884,10 @@ def _ticket_facts(
     if state in ("in-review", "in-progress"):
         head = _head_or_none(repo_root, number)
         facts["review_blocked"] = _review_blocked_for(repo_root, number, head)
+        live = _issue_brief(issue)
+        if state == "in-progress":
+            facts["checks_failed"] = _checks_failed_for(repo_root, number, head, live)
         if state == "in-review":
-            live = _issue_brief(issue)
             applied = _applying_must(parsed, live["touches"])
             facts["evidence_ok"] = head is not None and not (
                 _ticket_evidence_problems(repo_root, number, head, parsed, applied)
@@ -1125,7 +1186,16 @@ def gate_ticket(
         reason = f"a check changed files in the worktree {wt}; commit or discard them, then rerun gate-ticket"
         return _gate_fail(**ctx, stage="uncommitted", reason=reason)
 
-    bong_tracker.ticket_state(config, repo_root, str(ticket), "in-review")
+    try:
+        bong_tracker.ticket_state(config, repo_root, str(ticket), "in-review")
+    except (RuntimeError, ValueError, OSError) as exc:
+        return {
+            "status": "fail",
+            "ticket": ticket,
+            "stage": "label",
+            "error": _one_line(exc),
+            "head_sha": record["head_sha"],
+        }
     return {
         "status": "pass",
         "ticket": ticket,
@@ -1234,6 +1304,45 @@ def _cleanup_closed(repo_root: Path, parent: int, ticket: int, state_path: str) 
     return error
 
 
+def _spec_changed_files(repo_root: Path, parent: int, config_path: str) -> list[str]:
+    """Files changed on bong/spec-<parent> relative to the configured base branch (or empty if unknown)."""
+    spec_br = bong_worktree._spec_branch(parent)
+    base = bong_worktree._default_base_branch(repo_root, config_path)
+    if not base or base == spec_br:
+        return []
+    proc = run_cmd(["git", "diff", "--name-only", "-z", f"{base}...{spec_br}"], cwd=repo_root, check=False)
+    if proc.returncode != 0:
+        return []
+    return [p for p in proc.stdout.split("\0") if p]
+
+
+def _wave_bound_rule_ids(repo_root: Path, tickets: list[int]) -> set[str] | None:
+    """Union of rule ids recorded at gate time across tickets; None if any ticket lacks a recorded rules list."""
+    bound: set[str] = set()
+    for ticket in tickets:
+        record = _checks_record_or_none(repo_root, ticket)
+        listed = record.get("rules") if record is not None else None
+        if not isinstance(listed, list):
+            return None
+        bound.update(str(rid) for rid in listed)
+    return bound
+
+
+def _spec_rule_check_cmds(
+    repo_root: Path, parent: int, tickets: list[int], parsed: dict[str, Any], config_path: str
+) -> list[tuple[str, str]]:
+    """Applying must rule check commands for the merged spec branch, scoped to rules in force for the wave."""
+    must_rules = [rule for rule in parsed["rules"] if rule["level"] == "must" and rule["check"]]
+    if not must_rules:
+        return []
+    changed = _spec_changed_files(repo_root, parent, config_path)
+    applying = applying_rules(must_rules, changed)
+    bound_ids = _wave_bound_rule_ids(repo_root, tickets)
+    if bound_ids is not None:
+        applying = [rule for rule in applying if rule["id"] in bound_ids]
+    return _rule_check_cmds(applying)
+
+
 def close_wave(
     config: dict[str, Any],
     repo_root: Path,
@@ -1247,6 +1356,9 @@ def close_wave(
     parsed = load_rules(repo_root)
     if parsed["errors"]:
         return {"status": "fail", "stage": "rules", "reason": _first_rules_error(parsed)}
+    spec_wt = bong_worktree._ensure_spec_worktree(repo_root, str(parent), config_path)
+    if _dirty(spec_wt):
+        return _spec_dirty(spec_wt, after_checks=False)
     spec = bong_worktree.run_checks(
         parent,
         None,
@@ -1254,9 +1366,9 @@ def close_wave(
         config_path=config_path,
         spec=True,
         exclude=list(END_ONLY_CHECKS),
+        named_cmds=_spec_rule_check_cmds(repo_root, parent, tickets, parsed, config_path),
         extra_cmds=extra_cmds,
     )
-    spec_wt = bong_worktree._spec_worktree(repo_root, parent)
     if spec["dirty"]:
         return _spec_dirty(spec_wt, after_checks=False)
     if spec["status"] != "pass":

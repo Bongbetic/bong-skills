@@ -39,14 +39,14 @@ SCRIPT_MODULES = {
 }
 STANDARD_LABEL_NAMES = frozenset(name for name, _, _ in bong_tracker.STANDARD_LABELS)
 
+# Raised ~10% after the 2026-12-08 audit fixes so clarity and workflow guards do not force unrelated cuts.
 BUDGETS = {
-    "bong-orchestrate": 6000,
-    "setup-bong-skills": 4400,
-    # Raised from 4000: step 12 asks to commit the plan, so workers and the pull request get it (found by the end-to-end run).
-    "bong-plan": 4200,
-    "bong-review": 3000,
-    "bong-prototype": 2800,
-    "bong-triage": 2800,
+    "bong-orchestrate": 6600,
+    "setup-bong-skills": 4800,
+    "bong-plan": 4600,
+    "bong-review": 3300,
+    "bong-prototype": 3100,
+    "bong-triage": 3100,
 }
 DESCRIPTION_LIMIT = 200
 DESCRIPTIONS_TOTAL_LIMIT = 1200

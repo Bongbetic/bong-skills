@@ -143,6 +143,13 @@ class TestRepoSkillPackaging(unittest.TestCase):
         self.assertIn("No Advisor", bullet)
         self.assertIn("roles.advisor.enabled", bullet)
 
+    def test_ci_checks_all_skills_and_readme_documents_ticket_edit_and_platform_note(self) -> None:
+        workflow = _read(REPO_ROOT / ".github" / "workflows" / "test.yml")
+        self.assertIn("python3 tests/check_skill.py --all", workflow)
+        readme = _read(REPO_ROOT / "README.md")
+        self.assertIn("ticket-edit", readme)
+        self.assertIn("Platform note:", readme)
+
 
 class TestSkillChecker(unittest.TestCase):
     def test_every_skill_passes_the_checker(self) -> None:

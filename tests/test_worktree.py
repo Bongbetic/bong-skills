@@ -258,6 +258,17 @@ class TestMergeTicket(_RepoTestCase):
         self.assertIn("shared.txt", str(ctx.exception))
         self.assertEqual(self._status(self._spec_wt()), [" M shared.txt"])
 
+    def test_missing_branch_and_dirty_ticket_worktree_raise_structured_status(self) -> None:
+        missing_res = self._cli(["merge-ticket", "42", "999"])
+        self.assertIn("bong/ticket-999", self.assert_json_error(missing_res))
+        self.assertEqual(json.loads(missing_res.stderr)["status"], "ticket_branch_missing")
+
+        wt = self._ticket("302")
+        (wt / "untracked.tmp").write_text("junk\n", encoding="utf-8")
+        dirty_res = self._cli(["merge-ticket", "42", "302"])
+        self.assertIn("uncommitted changes", self.assert_json_error(dirty_res))
+        self.assertEqual(json.loads(dirty_res.stderr)["status"], "ticket_dirty")
+
 
 class TestCleanupTicket(_RepoTestCase):
     def test_unmerged_ticket_keeps_worktree_and_branch_without_force(self) -> None:

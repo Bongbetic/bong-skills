@@ -9,6 +9,7 @@ import fnmatch
 import json
 import os
 import re
+import shlex
 import subprocess
 from collections.abc import Callable, Iterator
 from functools import lru_cache
@@ -313,6 +314,67 @@ def _split_segments(pattern: str) -> tuple[str, ...]:
     return tuple(collapsed)
 
 
+_FENCE_RE = re.compile(r"(`{3,}|~{3,})")
+
+
+def fenced_lines(lines: list[str]) -> list[bool]:
+    """For each line, whether it sits inside a fenced code block, fence lines included.
+
+    A fence opens on a line that starts with three or more backticks or tildes, and closes on the next line that
+    repeats that opening run exactly. A shorter or longer fence line inside it is content.
+    """
+    flags: list[bool] = []
+    fence = ""
+    for line in lines:
+        stripped = line.strip()
+        if not fence:
+            m = _FENCE_RE.match(stripped)
+            fence = m.group(1) if m else ""
+            flags.append(m is not None)
+            continue
+        flags.append(True)
+        if stripped == fence:
+            fence = ""
+    return flags
+
+
+def masked_lines(lines: list[str]) -> list[str]:
+    """The lines with every fenced line blanked, so headings and fields are read from prose only; indexes are kept."""
+    return ["" if inside else line for line, inside in zip(lines, fenced_lines(lines))]
+
+
+_SHELL_WRAPPERS = (
+    ("sh", "-c"),
+    ("bash", "-c"),
+    ("/bin/sh", "-c"),
+    ("/bin/bash", "-c"),
+)
+_SHELL_OPS = frozenset({"&&", "||", "|", ";", ">", ">>", "<", "<<"})
+
+
+def has_unwrapped_shell_syntax(cmd: str) -> bool:
+    """True when cmd is not wrapped in sh/bash -c and contains unquoted shell operators."""
+    text = cmd.strip()
+    if len(text) >= 2 and text[0] == text[-1] == "`":
+        text = text[1:-1].strip()
+    if not text:
+        return False
+    try:
+        tokens = shlex.split(text)
+    except ValueError:
+        return False
+    if tuple(tokens[:2]) in _SHELL_WRAPPERS or (
+        len(tokens) >= 3 and tokens[0] == "env" and tuple(tokens[1:3]) in _SHELL_WRAPPERS
+    ):
+        return False
+    lexer = shlex.shlex(text, posix=False, punctuation_chars=True)
+    lexer.whitespace_split = True
+    try:
+        return any(tok in _SHELL_OPS for tok in lexer)
+    except ValueError:
+        return False
+
+
 def _segments_intersect_single(seg_a: str, seg_b: str) -> bool:
     """Check whether two single path segments (no '/') can match a common string."""
     if seg_a == seg_b:
@@ -329,8 +391,10 @@ def _segments_intersect_single(seg_a: str, seg_b: str) -> bool:
         if (
             "*" not in ext_a
             and "?" not in ext_a
+            and "[" not in ext_a
             and "*" not in ext_b
             and "?" not in ext_b
+            and "[" not in ext_b
             and ext_a != ext_b
         ):
             return False
@@ -375,8 +439,8 @@ def _expand_dir_variants(pattern: str) -> list[tuple[str, ...]]:
     if not segs:
         return []
     variants = [segs]
-    # A bare directory name without extension or wildcards may represent dir/**.
-    if segs and segs[-1] != "**" and "*" not in segs[-1] and "?" not in segs[-1] and "." not in segs[-1]:
+    # A bare directory name (including dot-directories like .github) without extension or wildcards may represent dir/**.
+    if segs and segs[-1] != "**" and "*" not in segs[-1] and "?" not in segs[-1] and "." not in segs[-1].lstrip("."):
         variants.append(segs + ("**",))
     return variants
 
@@ -484,6 +548,21 @@ def validate_config(config: Any) -> None:
             problems.append(
                 f"remote.platform must be one of {', '.join(CONFIG_PLATFORMS)} (got {platform!r})"
             )
+        if "branch" in remote:
+            branch = remote["branch"]
+            if not isinstance(branch, str) or not branch.strip():
+                problems.append(f"remote.branch must be a non-empty string (got {branch!r})")
+
+    context7 = _optional_object(config, "context7", problems)
+    if "enabled" in context7 and not isinstance(context7["enabled"], bool):
+        problems.append(f"context7.enabled must be a boolean (got {context7['enabled']!r})")
+    if "cmd" in context7 and not isinstance(context7["cmd"], str):
+        problems.append(f"context7.cmd must be a string (got {context7['cmd']!r})")
+
+    checks = _optional_object(config, "checks", problems)
+    for check_name, check_cmd in checks.items():
+        if check_cmd is not None and not isinstance(check_cmd, str):
+            problems.append(f"checks.{check_name} must be a command string or null (got {check_cmd!r})")
 
     runtime = _optional_object(config, "runtime", problems)
     if "mode" in runtime:
@@ -502,6 +581,12 @@ def validate_config(config: Any) -> None:
         if not isinstance(role, dict):
             problems.append(f"roles.{name} must be an object")
             continue
+        if "effort" in role and role["effort"] is not None and not isinstance(role["effort"], str):
+            problems.append(f"roles.{name}.effort must be a string (got {role['effort']!r})")
+        if "extra_args" in role:
+            extra_args = role["extra_args"]
+            if not isinstance(extra_args, list) or not all(isinstance(item, str) for item in extra_args):
+                problems.append(f"roles.{name}.extra_args must be a list of strings (got {extra_args!r})")
         if name == "advisor" and role.get("enabled") is not True:
             continue  # The advisor needs an agent only when it is enabled.
         agent = role.get("agent")

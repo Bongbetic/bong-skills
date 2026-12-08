@@ -45,7 +45,7 @@ Set `Status: active` in `docs/design.md`. Fill each placeholder from the approve
 - `## Required Interactive States`: hover, focus-visible, loading, empty, validation error, failure.
 - `## Responsive Breakpoints & Accessibility`: breakpoints, keyboard, contrast; target `WCAG 2.2 AA` unless the user names another.
 
-Record the decision in `docs/context.md`. Continue when `docs/design.md` has no placeholder left.
+Record the decision in `docs/context.md`. Continue when `docs/design.md` has no placeholder left. Ask through the host question tool whether to commit `docs/design.md` and `docs/context.md` (worktrees cut from committed history would otherwise see `Status: pending`); commit only on a yes.
 
 ## Step 5: Close the gate ticket
 

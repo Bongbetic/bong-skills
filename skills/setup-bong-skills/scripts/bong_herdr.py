@@ -22,6 +22,7 @@ from bong_common import (
     DEFAULT_CONFIG_PATH,
     DEFAULT_STATE_PATH,
     DEFAULT_WORKER_TIMEOUT_MS,
+    _state_lock,
     add_common_args,
     emit,
     error_detail,
@@ -30,6 +31,7 @@ from bong_common import (
     load_state,
     resolve_repo_path,
     run_cmd,
+    save_state,
     update_state,
     validate_id,
 )
@@ -61,6 +63,11 @@ def build_agent_args(
     extra_args: list[str] | None = None,
 ) -> list[str]:
     """Translate role (kind, model, effort, extra_args) into CLI flags."""
+    if effort is not None and not isinstance(effort, str):
+        raise ValueError(f"effort must be a string (got {effort!r})")
+    if extra_args is not None:
+        if not isinstance(extra_args, list) or not all(isinstance(item, str) for item in extra_args):
+            raise ValueError(f"extra_args must be a list of strings (got {extra_args!r})")
     k = (kind or "").strip().lower()
     args: list[str] = []
     if k == "claude":
@@ -161,7 +168,29 @@ def _resolve_role_config(config: dict[str, Any], role: str) -> dict[str, Any]:
 
 
 def _advisor_cfg(config: dict[str, Any]) -> dict[str, Any]:
-    return (config.get("roles") or {}).get("advisor") or {}
+    roles = config.get("roles")
+    if roles is None:
+        return {}
+    if not isinstance(roles, dict):
+        raise ValueError("roles must be an object")
+    advisor = roles.get("advisor")
+    if advisor is None:
+        return {}
+    if not isinstance(advisor, dict):
+        raise ValueError("roles.advisor must be an object")
+    return advisor
+
+
+def _advisor_thresholds(config: dict[str, Any]) -> tuple[int, int]:
+    """Return validated (trigger_after_failures, max_post_advisor_retries)."""
+    advisor_cfg = _advisor_cfg(config)
+    trigger_after = advisor_cfg.get("trigger_after_failures", 3)
+    if isinstance(trigger_after, bool) or not isinstance(trigger_after, int) or trigger_after < 1:
+        raise ValueError(f"roles.advisor.trigger_after_failures must be an integer >= 1 (got {trigger_after!r})")
+    max_post = advisor_cfg.get("max_post_advisor_retries", 2)
+    if isinstance(max_post, bool) or not isinstance(max_post, int) or max_post < 0:
+        raise ValueError(f"roles.advisor.max_post_advisor_retries must be an integer >= 0 (got {max_post!r})")
+    return trigger_after, max_post
 
 
 def advisor_enabled(config: dict[str, Any]) -> bool:
@@ -295,27 +324,6 @@ def spawn_agent_pane(
 
     agent_name = (name or role).strip().lower()
     target_cwd = (cwd or root).resolve()
-    state = load_state(state_path, root)
-
-    # Reuse existing tracked pane if still alive in Herdr.
-    existing = state["panes"].get(agent_name)
-    if isinstance(existing, dict) and existing.get("pane_id"):
-        probe = run_cmd(["herdr", "agent", "get", agent_name], cwd=root, check=False)
-        if probe.returncode == 0:
-            info = _parse_json_output(probe.stdout)
-            lifecycle = _extract_agent_state(info)
-            if lifecycle in {"idle", "done", "working", "blocked"}:
-                _require_reusable_pane(agent_name, existing, role, target_cwd)
-                return {
-                    "status": "reused",
-                    "mode": mode,
-                    "agent": agent_name,
-                    "role": role,
-                    "pane_id": existing["pane_id"],
-                    "lifecycle": lifecycle,
-                    "cwd": existing.get("cwd", str(target_cwd)),
-                }
-
     kind = str(role_cfg.get("agent", "")).strip()
     if not kind:
         raise ValueError(f"Role '{role}' missing 'agent' kind in config.roles.")
@@ -326,42 +334,62 @@ def spawn_agent_pane(
         extra_args=role_cfg.get("extra_args"),
     )
 
-    caller_pane = os.environ.get("HERDR_PANE_ID", "")
-    pane_target = ["--pane", caller_pane] if caller_pane else ["--current"]
-    layout_proc = run_cmd(["herdr", "pane", "layout", *pane_target], cwd=root, check=False)
-    layout_json = _parse_json_output(layout_proc.stdout) if layout_proc.returncode == 0 else {}
-    direction = _choose_split_direction(layout_json)
+    lock_path = resolve_repo_path(state_path, root).with_suffix(".lock")
+    with _state_lock(lock_path):
+        state = load_state(state_path, root)
 
-    split_proc = run_cmd(
-        ["herdr", "pane", "split", *pane_target, "--direction", direction, "--cwd", str(target_cwd), "--no-focus"],
-        cwd=root,
-    )
-    pane_id = _extract_pane_id(_parse_json_output(split_proc.stdout))
+        # Reuse existing tracked pane if still alive in Herdr.
+        existing = state["panes"].get(agent_name)
+        if isinstance(existing, dict) and existing.get("pane_id"):
+            probe = run_cmd(["herdr", "agent", "get", agent_name], cwd=root, check=False)
+            if probe.returncode == 0:
+                info = _parse_json_output(probe.stdout)
+                lifecycle = _extract_agent_state(info)
+                if lifecycle in {"idle", "done", "working", "blocked"}:
+                    _require_reusable_pane(agent_name, existing, role, target_cwd)
+                    return {
+                        "status": "reused",
+                        "mode": mode,
+                        "agent": agent_name,
+                        "role": role,
+                        "pane_id": existing["pane_id"],
+                        "lifecycle": lifecycle,
+                        "cwd": existing.get("cwd", str(target_cwd)),
+                    }
 
-    start_cmd = ["herdr", "agent", "start", agent_name, "--kind", kind, "--pane", pane_id]
-    if agent_flags:
-        start_cmd.append("--")
-        start_cmd.extend(agent_flags)
-    try:
-        run_cmd(start_cmd, cwd=root)
-    except (OSError, RuntimeError) as exc:
-        close_error = _close_pane(pane_id, root)
-        closed = "closed: yes" if not close_error else f"closed: no, {close_error}"
-        raise HerdrStartError(f"herdr agent start failed for {agent_name!r} (pane {pane_id} {closed}): {exc}") from exc
+        caller_pane = os.environ.get("HERDR_PANE_ID", "")
+        pane_target = ["--pane", caller_pane] if caller_pane else ["--current"]
+        layout_proc = run_cmd(["herdr", "pane", "layout", *pane_target], cwd=root, check=False)
+        layout_json = _parse_json_output(layout_proc.stdout) if layout_proc.returncode == 0 else {}
+        direction = _choose_split_direction(layout_json)
 
-    record = {
-        "pane_id": pane_id,
-        "role": role,
-        "kind": kind,
-        "model": role_cfg.get("model", ""),
-        "effort": role_cfg.get("effort", ""),
-        "cwd": str(target_cwd),
-    }
+        split_proc = run_cmd(
+            ["herdr", "pane", "split", *pane_target, "--direction", direction, "--cwd", str(target_cwd), "--no-focus"],
+            cwd=root,
+        )
+        pane_id = _extract_pane_id(_parse_json_output(split_proc.stdout))
 
-    def remember_pane(locked: dict[str, Any]) -> None:
-        locked["panes"][agent_name] = record
+        start_cmd = ["herdr", "agent", "start", agent_name, "--kind", kind, "--pane", pane_id]
+        if agent_flags:
+            start_cmd.append("--")
+            start_cmd.extend(agent_flags)
+        try:
+            run_cmd(start_cmd, cwd=root)
+        except (OSError, RuntimeError) as exc:
+            close_error = _close_pane(pane_id, root)
+            closed = "closed: yes" if not close_error else f"closed: no, {close_error}"
+            raise HerdrStartError(f"herdr agent start failed for {agent_name!r} (pane {pane_id} {closed}): {exc}") from exc
 
-    update_state(remember_pane, state_path=state_path, repo_root=root)
+        record = {
+            "pane_id": pane_id,
+            "role": role,
+            "kind": kind,
+            "model": role_cfg.get("model", ""),
+            "effort": role_cfg.get("effort", ""),
+            "cwd": str(target_cwd),
+        }
+        state["panes"][agent_name] = record
+        save_state(state, state_path, root)
 
     return {
         "status": "spawned",
@@ -423,6 +451,7 @@ def ask_agent_pane(
     """
     root = repo_root or find_repo_root()
     check_herdr_env(root, mode)
+    agent_name = agent_name.strip().lower()
     wait_ms = DEFAULT_WORKER_TIMEOUT_MS if timeout_ms is None else timeout_ms
 
     if _agent_lifecycle(agent_name, root) == "blocked":
@@ -505,10 +534,8 @@ def record_failure(
     root = repo_root or find_repo_root()
     key = validate_id(ticket_id)
 
-    advisor_cfg = _advisor_cfg(config)
     enabled = advisor_enabled(config)
-    trigger_after = int(advisor_cfg.get("trigger_after_failures", 3))
-    max_post_retries = int(advisor_cfg.get("max_post_advisor_retries", 2))
+    trigger_after, max_post_retries = _advisor_thresholds(config)
     text = reason.strip()
 
     def apply_failure(locked: dict[str, Any]) -> None:
@@ -678,32 +705,41 @@ def escalate_to_advisor(
     wait_ms = worker_timeout_ms(config, timeout_ms)
 
     advisor_cfg = _advisor_cfg(config)
-    trigger_after = int(advisor_cfg.get("trigger_after_failures", 3))
-    max_post_retries = int(advisor_cfg.get("max_post_advisor_retries", 2))
-    entry = _ticket_entry(load_state(state_path, root), key)
-
-    if not force and entry["consecutive_failures"] <= trigger_after:
-        raise RuntimeError(
-            f"Ticket #{key} has {entry['consecutive_failures']} failures; "
-            f"Advisor triggers only after >{trigger_after} failures."
-        )
-
-    flags = _escalation_flags(entry, True, trigger_after, max_post_retries)
-    if flags["human_escalation_required"]:
-        return _human_escalation_result(key, entry, max_post_retries)
-    if entry["advisor_consultations"] > 0 and not force:
-        return _already_consulted_result(key, entry, max_post_retries)
-
-    log_text = log_file.read_text(encoding="utf-8") if log_file.exists() else ""
+    trigger_after, max_post_retries = _advisor_thresholds(config)
     out_handoff = handoff_path or (root / ".bong" / "handoffs" / f"ticket-{key}-advisor.md")
     brief_path = root / ".bong" / "handoffs" / f"ticket-{key}-advisor-brief.md"
-    out_handoff.parent.mkdir(parents=True, exist_ok=True)
-    brief_path.parent.mkdir(parents=True, exist_ok=True)
-    brief_path.write_text(_advisor_brief(key, entry, log_text, out_handoff), encoding="utf-8")
+    log_text = log_file.read_text(encoding="utf-8") if log_file.exists() else ""
 
     if mode in HERDR_FREE_MODES:
-        # subagents and single need no Herdr pane. The brief is the consultation itself: the orchestrator hands it to the Advisor.
-        answered = True
+        # subagents and single need no Herdr pane; check, write brief and record atomically under state.lock.
+        early_result: dict[str, Any] | None = None
+
+        def escalate_free(locked: dict[str, Any]) -> None:
+            nonlocal early_result
+            entry = _ticket_entry(locked, key)
+            if not force and entry["consecutive_failures"] <= trigger_after:
+                raise RuntimeError(
+                    f"Ticket #{key} has {entry['consecutive_failures']} failures; "
+                    f"Advisor triggers only after >{trigger_after} failures."
+                )
+            flags = _escalation_flags(entry, True, trigger_after, max_post_retries)
+            if flags["human_escalation_required"]:
+                early_result = _human_escalation_result(key, entry, max_post_retries)
+                return
+            if entry["advisor_consultations"] > 0 and not force:
+                early_result = _already_consulted_result(key, entry, max_post_retries)
+                return
+            out_handoff.parent.mkdir(parents=True, exist_ok=True)
+            brief_path.parent.mkdir(parents=True, exist_ok=True)
+            brief_path.write_text(_advisor_brief(key, entry, log_text, out_handoff), encoding="utf-8")
+            entry["advisor_consultations"] += 1
+            entry["post_advisor_failures"] = 0
+            locked["tickets"][key] = entry
+
+        saved = update_state(escalate_free, state_path=state_path, repo_root=root)
+        if early_result is not None:
+            return early_result
+        entry = _ticket_entry(saved, key)
         result = {
             "status": "brief_ready",
             "mode": mode,
@@ -712,26 +748,54 @@ def escalate_to_advisor(
             "brief_path": str(brief_path),
             "handoff_path": str(out_handoff),
         }
-    else:
+        result.update(_escalation_flags(entry, True, trigger_after, max_post_retries))
+        return result
+
+    check_herdr_env(root, mode)
+    ticket_lock = root / ".bong" / "handoffs" / f".escalate-{key}.lock"
+    # Check thresholds before creating the handoffs directory so invalid threshold/setup calls write nothing.
+    initial_entry = _ticket_entry(load_state(state_path, root), key)
+    if not force and initial_entry["consecutive_failures"] <= trigger_after:
+        raise RuntimeError(
+            f"Ticket #{key} has {initial_entry['consecutive_failures']} failures; "
+            f"Advisor triggers only after >{trigger_after} failures."
+        )
+    with _state_lock(ticket_lock):
+        entry = _ticket_entry(load_state(state_path, root), key)
+        if not force and entry["consecutive_failures"] <= trigger_after:
+            raise RuntimeError(
+                f"Ticket #{key} has {entry['consecutive_failures']} failures; "
+                f"Advisor triggers only after >{trigger_after} failures."
+            )
+        flags = _escalation_flags(entry, True, trigger_after, max_post_retries)
+        if flags["human_escalation_required"]:
+            return _human_escalation_result(key, entry, max_post_retries)
+        if entry["advisor_consultations"] > 0 and not force:
+            return _already_consulted_result(key, entry, max_post_retries)
+
+        out_handoff.parent.mkdir(parents=True, exist_ok=True)
+        brief_path.parent.mkdir(parents=True, exist_ok=True)
+        brief_path.write_text(_advisor_brief(key, entry, log_text, out_handoff), encoding="utf-8")
+
         result, answered = _consult_herdr_advisor(
             config, key, entry, brief_path, out_handoff, wait_ms, state_path, root, mode
         )
 
-    def record_outcome(locked: dict[str, Any]) -> None:
-        recorded = _ticket_entry(locked, key)
-        if answered:
-            recorded["advisor_consultations"] += 1
-            recorded["post_advisor_failures"] = 0
-        else:
-            recorded["advisor_attempts_unanswered"] += 1
-        locked["tickets"][key] = recorded
+        def record_outcome(locked: dict[str, Any]) -> None:
+            recorded = _ticket_entry(locked, key)
+            if answered:
+                recorded["advisor_consultations"] += 1
+                recorded["post_advisor_failures"] = 0
+            else:
+                recorded["advisor_attempts_unanswered"] += 1
+            locked["tickets"][key] = recorded
 
-    saved = update_state(record_outcome, state_path=state_path, repo_root=root)
-    entry = _ticket_entry(saved, key)
-    result.update(_escalation_flags(entry, True, trigger_after, max_post_retries))
-    if result["status"] == "error":
-        result["advisor_attempts_unanswered"] = entry["advisor_attempts_unanswered"]
-    return result
+        saved = update_state(record_outcome, state_path=state_path, repo_root=root)
+        entry = _ticket_entry(saved, key)
+        result.update(_escalation_flags(entry, True, trigger_after, max_post_retries))
+        if result["status"] == "error":
+            result["advisor_attempts_unanswered"] = entry["advisor_attempts_unanswered"]
+        return result
 
 
 def stop_panes(
