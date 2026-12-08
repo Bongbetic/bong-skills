@@ -1173,7 +1173,17 @@ def ticket_comments(config: dict[str, Any], repo_root: Path, ticket_id: str) -> 
         cmd.extend(["-R", repo])
     proc = run_cmd(cmd, cwd=repo_root)
     comments = json.loads(proc.stdout or "[]")
-    return comments if isinstance(comments, list) else []
+    if not isinstance(comments, list):
+        raise ValueError(f"comment list for issue #{tid} is not a JSON list")
+    return comments
+
+
+def _add_gitea_comments(config: dict[str, Any], repo_root: Path, tid: str, raw: dict[str, Any]) -> None:
+    """Replace the view's comment count with the comment list; a failed listing keeps the view and says why."""
+    try:
+        raw["comments"] = ticket_comments(config, repo_root, tid)
+    except (RuntimeError, ValueError) as exc:
+        raw["comments_error"] = f"could not list the comments of issue #{tid}: {exc}"
 
 
 def ticket_brief(issue: dict[str, Any]) -> dict[str, Any]:
@@ -1786,7 +1796,7 @@ def main(argv: list[str] | None = None) -> int:
             verify_remote_lock(config, repo_root)
             raw = ticket_view(config, repo_root, tid)
             if args.full and get_remote_spec(config)[0] == "gitea":
-                raw["comments"] = ticket_comments(config, repo_root, tid)
+                _add_gitea_comments(config, repo_root, tid, raw)
             out = raw if args.full else ticket_brief(raw)
         elif args.command == "ticket-label":
             tid = validate_id(args.ticket_id)

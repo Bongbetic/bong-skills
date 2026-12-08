@@ -2177,6 +2177,7 @@ class CliFake(CloseFake):
     list and issue view. auth_fails makes `<cli> auth status` exit 1. label_error makes every label create exit 1.
     api_fails makes every `<cli> api` call exit 1 with 403 Forbidden, as a refused blocker link does.
     comment_list is the JSON list that `<cli> issue comment list` prints (Gitea's ticket-view --full reads it).
+    comment_list_fails makes that command exit 1; comment_list_raw replaces its output with the given text.
     """
 
     def __init__(
@@ -2190,6 +2191,8 @@ class CliFake(CloseFake):
         label_error: str | None = None,
         api_fails: bool = False,
         comment_list: list[dict] | None = None,
+        comment_list_fails: bool = False,
+        comment_list_raw: str | None = None,
     ) -> None:
         super().__init__()
         self.issues = list(issues or [])
@@ -2200,6 +2203,8 @@ class CliFake(CloseFake):
         self.label_error = label_error
         self.api_fails = api_fails
         self.comment_list = list(comment_list or [])
+        self.comment_list_fails = comment_list_fails
+        self.comment_list_raw = comment_list_raw
 
     def __call__(self, cmd, cwd=None, input_text=None, check=True):
         if cmd[0] == self.missing_cli:
@@ -2226,6 +2231,10 @@ class CliFake(CloseFake):
             return _done(cmd, self.raw_stdout)
         if cmd[1:4] == ["issue", "comment", "list"]:
             self.calls.append(list(cmd))
+            if self.comment_list_fails:
+                return self._fail(cmd, check, "comment list refused")
+            if self.comment_list_raw is not None:
+                return _done(cmd, self.comment_list_raw)
             return _done(cmd, json.dumps(self.comment_list))
         return super().__call__(cmd, cwd=cwd, input_text=input_text, check=check)
 
@@ -2362,6 +2371,38 @@ class TestTrackerCliPerPlatform(CliTestCase):
             ],
         )
         self.assertEqual(json.loads(result.stdout)["comments"], comments)
+        self.assertNotIn("comments_error", json.loads(result.stdout))
+
+    def test_ticket_view_full_on_gitea_keeps_the_view_when_comment_list_exits_nonzero(self) -> None:
+        fake = CliFake(views={5: {**VIEW_5[5], "comments": 1}}, comment_list_fails=True)
+        result = self.cli(self.repo_for("gitea"), fake, ["ticket-view", "5", "--full"])
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        view = json.loads(result.stdout)
+        self.assertEqual(view["comments"], 1)
+        self.assertTrue(
+            view["comments_error"].startswith("could not list the comments of issue #5: "), view["comments_error"]
+        )
+
+    def test_ticket_view_full_on_gitea_keeps_the_view_when_comment_list_is_not_json(self) -> None:
+        fake = CliFake(views={5: {**VIEW_5[5], "comments": 1}}, comment_list_raw="not json")
+        result = self.cli(self.repo_for("gitea"), fake, ["ticket-view", "5", "--full"])
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        view = json.loads(result.stdout)
+        self.assertEqual(view["comments"], 1)
+        self.assertTrue(
+            view["comments_error"].startswith("could not list the comments of issue #5: "), view["comments_error"]
+        )
+
+    def test_ticket_view_full_on_gitea_keeps_the_view_when_comment_list_is_not_a_list(self) -> None:
+        fake = CliFake(views={5: {**VIEW_5[5], "comments": 1}}, comment_list_raw='{"a": 1}')
+        result = self.cli(self.repo_for("gitea"), fake, ["ticket-view", "5", "--full"])
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        view = json.loads(result.stdout)
+        self.assertEqual(view["comments"], 1)
+        self.assertEqual(
+            view["comments_error"],
+            "could not list the comments of issue #5: comment list for issue #5 is not a JSON list",
+        )
 
     def test_ticket_view_without_full_on_gitea_makes_one_call(self) -> None:
         fake = CliFake(views={5: {**VIEW_5[5], "comments": 1}}, comment_list=[{"author": "ann", "body": "Looks good"}])
