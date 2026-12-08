@@ -3305,8 +3305,10 @@ class TestReviewDepth(FlowRepoTestCase):
         config["review"] = {"deep_paths": deep_paths}
         path.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
 
-    def _deep_review(self, ticket: int, verdict: str, head: str, lenses: str | None) -> None:
-        self._write_review(ticket, verdict, head)
+    def _deep_review(
+        self, ticket: int, verdict: str, head: str, lenses: str | None, rules: str = "Rules: none"
+    ) -> None:
+        self._write_review(ticket, verdict, head, rules)
         path = self.repo / ".bong" / "handoffs" / f"ticket-{ticket}-review.md"
         extra = "" if lenses is None else f"{lenses}\n"
         path.write_text(path.read_text(encoding="utf-8") + extra + "\nBlockers: none\n", encoding="utf-8")
@@ -3327,6 +3329,16 @@ class TestReviewDepth(FlowRepoTestCase):
 
     def _row(self, ticket: int) -> dict[str, Any]:
         return {r["number"]: r for r in self._json(self._cli(["resume", "--parent", "42"]))["tickets"]}[ticket]
+
+    def _assert_refused_despite_lenses(self, ticket: int, fragment: str, rel: str = "src/a.py") -> list[str]:
+        """land-ticket refuses for the named problem, finds no fault with the lenses and merges nothing."""
+        out = self._land(ticket)
+        self.assertEqual(out["status"], "refused", out)
+        problems = out["problems"]
+        self.assertTrue(any(fragment in p for p in problems), problems)
+        self.assertFalse(any("lens" in p.lower() for p in problems), problems)
+        self.assertNotIn(rel, self._spec_files())
+        return problems
 
     def test_a_ticket_without_the_field_is_standard_and_keeps_its_old_review_context(self) -> None:
         self._issue(701, None)
@@ -3500,6 +3512,67 @@ class TestReviewDepth(FlowRepoTestCase):
         self._deep_review(715, "PASS", head, "Lenses: data ok")
         self.assertEqual(bong_tracker._rule_evidence_problems(config, self.repo, "715", head, issue), [])
         self.assertEqual(self._json(self._cli(["close-wave", "42", "715"]))["closed"], [715])
+
+    # Review depth never bypasses the commit-bound evidence or the scope checks: each review below is PASS
+    # with every required lens ok, and land-ticket still refuses it for the ordinary problem.
+
+    def test_complete_deep_review_of_an_older_head_is_refused(self) -> None:
+        wt = self._gated(716, "deep (security, data)")
+        self._deep_review(716, "PASS", self._head(wt), "Lenses: security ok, data ok")
+        self._commit(wt, "src/b.py", "b = 2\n", "commit after the review")
+        problems = self._assert_refused_despite_lenses(716, "ticket-716-review.md is stale: Head")
+        self.assertTrue(any("ticket-716-checks.json is stale" in p for p in problems), problems)
+
+    def test_complete_deep_review_with_another_context_is_refused(self) -> None:
+        wt = self._gated(717, "deep (security, data)")
+        self._deep_review(717, "PASS", self._head(wt), "Lenses: security ok, data ok")
+        path = self.repo / ".bong" / "handoffs" / "ticket-717-review.md"
+        context = self._checks_record(717)["review_context"]
+        text = path.read_text(encoding="utf-8")
+        self.assertIn(f"Context: {context}\n", text)
+        path.write_text(text.replace(f"Context: {context}\n", "Context: 0000000000000000\n"), encoding="utf-8")
+        self._assert_refused_despite_lenses(
+            717, "needs a fresh review for the gate's brief and mandatory rule definitions"
+        )
+
+    def test_complete_deep_review_of_a_branch_outside_its_touches_is_refused(self) -> None:
+        self._issue(718, "deep (security, data)")
+        self.assertEqual(self._start(718)["status"], "ok")
+        wt = self._ticket(718, "src/a.py")
+        self._commit(wt, "other/out.txt", "out\n", "stray file")
+        bong_worktree.run_checks(
+            42, 718, self.repo, config_path=".bong/config.json", gate=True, record_fields=self._gate_fields(718)
+        )
+        self._deep_review(718, "PASS", self._head(wt), "Lenses: security ok, data ok")
+        problems = self._assert_refused_despite_lenses(718, "outside declared Touches (src/**): other/out.txt")
+        self.assertEqual(len(problems), 1, problems)
+
+    def test_complete_deep_review_without_gate_written_checks_is_refused(self) -> None:
+        wt = self._gated(719, "deep (security, data)")
+        self._deep_review(719, "PASS", self._head(wt), "Lenses: security ok, data ok")
+        path = bong_common.checks_evidence_path(self.repo, 719)
+        record = self._checks_record(719)
+        record["gate"] = False
+        path.write_text(json.dumps(record), encoding="utf-8")
+        with self.subTest(checks="not written by gate-ticket"):
+            self._assert_refused_despite_lenses(719, _not_gate_problem(719))
+        path.unlink()
+        with self.subTest(checks="missing"):
+            self._assert_refused_despite_lenses(719, "checks file .bong/handoffs/ticket-719-checks.json is missing")
+
+    def test_complete_deep_review_that_fails_an_applying_must_rule_is_refused(self) -> None:
+        self._write_rules(rules_doc(RULE_FORBIDDEN))
+        wt = self._gated(720, "deep (security, data)")
+        self.assertEqual(self._checks_record(720)["rules"], ["R3"])
+        self._deep_review(720, "PASS", self._head(wt), "Lenses: security ok, data ok", "Rules: R3 fail")
+        self._assert_refused_despite_lenses(720, "marks rule R3 as fail")
+
+    def test_standard_review_with_a_stray_lenses_line_lands_as_a_standard_review(self) -> None:
+        wt = self._gated(721, None)
+        self._deep_review(721, "PASS", self._head(wt), "Lenses: data fail")
+        self.assertEqual(self._row(721)["action"], "land")
+        self.assertEqual(self._land(721)["status"], "merged")
+        self.assertIn("src/a.py", self._spec_files())
 
 
 if __name__ == "__main__":

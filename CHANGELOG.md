@@ -155,7 +155,7 @@ All notable changes to bong-skills are listed here. The format follows [Keep a C
 - `bong_herdr.py reset-failures` now reads `.bong/config.json`, to check the cap.
 - Outside `herdr` mode the role `agent`, `model` and `effort` settings were never applied; `preflight` now says so. Use `herdr` mode to run roles on different harnesses or models.
 - All six skills now require script version 4 through `bong_flow.py preflight --need 4`. Projects set up at version 3 (for example from commit `5e4a35d`) must rerun `setup-bong-skills`: their scripts lack `spawn reviewer`, `record-host-run` and the failure-cap refusals that the skills and references now call, and `preflight --need 4` fails on them until they do.
-- Projects set up earlier: run `setup-bong-skills`. Its upgrade path copies the scripts and reference files, runs `ensure-labels`, adds new config keys and never overwrites `docs/rules.md` or `docs/principles.md`.
+- Projects set up earlier: run `setup-bong-skills`. Its upgrade path copies the scripts and reference files, runs `ensure-labels`, adds only the behaviour-preserving missing config keys (`runtime.worker_timeout_ms`, `runtime.check_timeout_s`, `roles.advisor.enabled: false`) and never overwrites `docs/rules.md` or `docs/principles.md`. It does not add `roles.reviewer` (see above) or `review.deep_paths`; a config without `review.deep_paths` has no config floor, so tickets are deep only when they declare it.
 - Check commands in `.bong/config.json` under `checks` that use shell syntax must be wrapped in `sh -c '...'`.
 - The Advisor needs `roles.advisor.enabled` set to `true`; configs without the key now have it off.
 - `docs/rules.md` has no rules until it has a `## Rules` section; run `bong_flow.py rules --lint` to check it.
