@@ -19,6 +19,7 @@ from unittest import mock
 # helpers puts the scripts directory on sys.path; import it before bong_herdr.
 from helpers import SCRIPTS_DIR, CliResult, run_cli
 import bong_common
+import bong_flow
 import bong_herdr
 
 # Shape assumed from the help text ("A caller timeout that expires first returns timeout"); not verified against a live agent.
@@ -113,6 +114,12 @@ class _HerdrRepo(unittest.TestCase):
             mock.patch.object(bong_herdr, "run_cmd", side_effect=_herdr_fake(self.calls, self.herdr)),
             # Harness binaries count as installed unless a test says otherwise (self.on_path).
             mock.patch.object(bong_common, "harness_on_path", side_effect=lambda binary: binary in self.on_path),
+            # No real harness is run for its version; TestHarnessVersion covers the probe itself.
+            mock.patch.object(
+                bong_herdr,
+                "harness_version",
+                side_effect=lambda binary: f"{binary} 9.9.9" if binary in self.on_path else "unknown",
+            ),
         ]
         self.on_path = {"claude", "codex", "opencode", "gemini"}
         for patcher in patchers:
@@ -355,10 +362,29 @@ class TestHerdrAndAdvisorEscalation(unittest.TestCase):
             bong_herdr.build_agent_args("codex", "gpt-5.4", "medium"),
             ["-m", "gpt-5.4", "-c", "model_reasoning_effort=medium"],
         )
+        # opencode 2.3.2: the interactive command has no model flag (-m is only under run and mini), so the
+        # model is left out and only extra_args are passed.
         self.assertEqual(
             bong_herdr.build_agent_args("opencode", "sonnet-4", None, ["--verbose"]),
-            ["-m", "sonnet-4", "--verbose"],
+            ["--verbose"],
         )
+        # pi 1.7.0 --help: --model <pattern>, --thinking <level>.
+        self.assertEqual(
+            bong_herdr.build_agent_args("pi", "openai/gpt-4o", "high"),
+            ["--model", "openai/gpt-4o", "--thinking", "high"],
+        )
+
+    def test_pi_is_a_verified_harness_for_config_and_spawn(self) -> None:
+        config = {"runtime": {"mode": "herdr"}, "roles": {"worker": {"agent": "pi", "model": "m", "effort": "low"}}}
+        self.assertEqual(bong_common._unmapped_settings(config["roles"]["worker"]), [])  # validation passes it
+        with mock.patch.object(bong_common, "harness_on_path", return_value=True):
+            route = bong_common.harness_route("worker", config["roles"]["worker"])
+        self.assertEqual((route["route"], route["flags"], route["dropped"]), ("available", ["--model", "m", "--thinking", "low"], []))
+
+    def test_unmapped_message_suggests_only_harnesses_that_map_the_setting(self) -> None:
+        message = bong_common._unmapped_message("worker", "gemini", ["model"])
+        self.assertIn("or use one of claude, codex, pi", message)
+        self.assertNotIn("opencode", message)
 
     def test_build_agent_args_never_guesses_flags_for_an_unknown_harness(self) -> None:
         self.assertEqual(bong_herdr.build_agent_args("gemini", "", None, ["--yolo"]), ["--yolo"])
@@ -644,8 +670,14 @@ class TestHerdrSubcommands(_HerdrCliRepo):
         result = self.run_main(self.config(), "spawn", "worker", "--name", "worker-1", "--cwd", str(self.root))
         self.assertEqual(result.exit_code, 0, result.stderr)
         cwd = str(self.root.resolve())
+        out = json.loads(result.stdout)
+        run_id = out.pop("run_id")
+        self.assertRegex(run_id, r"^[0-9a-f]{32}$")
         self.assertEqual(
-            json.loads(result.stdout),
+            out.pop("dispatch_record"), str(self.root / ".bong" / "handoffs" / f"ticket-1-dispatch-{run_id}.json")
+        )
+        self.assertEqual(
+            out,
             {
                 "status": "spawned",
                 "mode": "herdr",
@@ -1645,27 +1677,44 @@ class TestSpawnRoutes(_HerdrCliRepo):
         return [cmd for cmd in self.calls if cmd[:2] == ["herdr", "pane"] or cmd[:3] == ["herdr", "agent", "start"]]
 
     def assert_unavailable(
-        self, result: CliResult, reason: str, role: str = "worker", next_action: str = "ask_user"
+        self,
+        result: CliResult,
+        reason: str,
+        role: str = "worker",
+        next_action: str = "ask_user",
+        route: str = "unavailable",
     ) -> dict:
         self.assertEqual(result.exit_code, 1, result.stdout)
         self.assertEqual(result.stdout, "")
         out = json.loads(result.stderr)
         self.assertEqual(
-            (out["route"], out["reason"], out["role"], out["next_action"]), ("unavailable", reason, role, next_action)
+            (out["route"], out["reason"], out["role"], out["next_action"]), (route, reason, role, next_action)
         )
         if next_action == "ask_user":
             self.assertIn("decision-open", out["hint"])
         return out
 
-    def test_dropped_effort_is_reported_in_the_spawn_result(self) -> None:
+    def test_dropped_model_and_effort_are_reported_in_the_spawn_result(self) -> None:
         cfg = self.config()
         cfg["roles"]["worker"].update(agent="opencode", model="sonnet-4", effort="high")
         result = self.run_main(cfg, "spawn", "worker", "--name", "worker-1")
         self.assertEqual(result.exit_code, 0, result.stderr)
         out = json.loads(result.stdout)
-        self.assertEqual((out["flags"], out["dropped"]), (["-m", "sonnet-4"], ["effort"]))
+        self.assertEqual((out["flags"], out["dropped"]), ([], ["model", "effort"]))
         self.assertIn(
-            ["herdr", "agent", "start", "worker-1", "--kind", "opencode", "--pane", "w1:p9", "--", "-m", "sonnet-4"],
+            ["herdr", "agent", "start", "worker-1", "--kind", "opencode", "--pane", "w1:p9"],
+            self.calls,
+        )
+        self.assertFalse(any("-m" in cmd for cmd in self.calls))
+
+    def test_opencode_gets_its_extra_args_as_given(self) -> None:
+        cfg = self.config()
+        cfg["roles"]["worker"].update(agent="opencode", model="", effort="", extra_args=["--some-flag", "x/y"])
+        result = self.run_main(cfg, "spawn", "worker", "--name", "worker-1")
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["dropped"], [])
+        self.assertIn(
+            ["herdr", "agent", "start", "worker-1", "--kind", "opencode", "--pane", "w1:p9", "--", "--some-flag", "x/y"],
             self.calls,
         )
 
@@ -1701,7 +1750,7 @@ class TestSpawnRoutes(_HerdrCliRepo):
         self.herdr["start_fails"] = True
         out = self.assert_unavailable(
             self.run_main(self.config(), "spawn", "worker", "--name", "worker-1"), "start_unconfirmed",
-            next_action="observe_pane",
+            next_action="observe_pane", route="unconfirmed",
         )
         self.assertIn("Could not confirm start", out["error"])
         self.assertIn("bong_herdr.py observe worker-1", out["hint"])
@@ -1729,3 +1778,441 @@ class TestSpawnRoutes(_HerdrCliRepo):
         self.assertEqual(json.loads(result.stderr)["reason"], "binary_missing")
         self.assertEqual(self.pane_calls(), [])
         self.assertEqual(self.state()["tickets"]["21"]["advisor_attempts_unanswered"], 0)
+
+
+class _TicketWorktreeRepo(_HerdrCliRepo):
+    """A ticket worktree directory for ticket 7 and helpers to seed tracked panes in it."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.wt = self.root / ".bong" / "worktrees" / "ticket-7"
+        self.wt.mkdir(parents=True)
+
+    def seed(self, name: str, role: str = "worker", cwd: Path | None = None, pane_id: str = "w1:p9") -> None:
+        state = self.state() if (self.root / ".bong" / "state.json").exists() else {"panes": {}, "tickets": {}}
+        state["panes"][name] = {
+            "pane_id": pane_id, "role": role, "kind": "codex", "model": "", "effort": "",
+            "cwd": str((cwd or self.wt).resolve()), "attempt": None,
+        }
+        self.write_state(state)
+
+    def split_calls(self) -> list[list[str]]:
+        return [cmd for cmd in self.calls if cmd[:3] == ["herdr", "pane", "split"]]
+
+    def records(self, ticket: str = "7") -> list[dict]:
+        handoffs = self.root / ".bong" / "handoffs"
+        return [json.loads(p.read_text(encoding="utf-8")) for p in sorted(handoffs.glob(f"ticket-{ticket}-dispatch-*.json"))]
+
+
+class TestReviewerRole(_TicketWorktreeRepo):
+    def test_inherited_reviewer_runs_with_the_worker_settings_and_is_tracked(self) -> None:
+        result = self.run_main(self.config(), "spawn", "reviewer", "--name", "reviewer-7", "--cwd", str(self.root))
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        out = json.loads(result.stdout)
+        self.assertEqual((out["role"], out["kind"], out["settings_from"]), ("reviewer", "codex", "roles.worker"))
+        self.assertIn(
+            ["herdr", "agent", "start", "reviewer-7", "--kind", "codex", "--pane", "w1:p9",
+             "--", "-m", "gpt-5.4", "-c", "model_reasoning_effort=medium"],
+            self.calls,
+        )
+        record = self.state()["panes"]["reviewer-7"]
+        self.assertEqual((record["role"], record["attempt"]), ("reviewer", None))
+        self.assertEqual(self.records()[0]["settings_from"], "roles.worker")
+
+    def test_configured_reviewer_uses_its_own_harness(self) -> None:
+        cfg = self.config()
+        cfg["roles"]["reviewer"] = {"agent": "claude", "model": "review-model-q", "effort": "high", "extra_args": []}
+        result = self.run_main(cfg, "spawn", "reviewer", "--name", "reviewer-7", "--cwd", str(self.root))
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        out = json.loads(result.stdout)
+        self.assertEqual((out["kind"], out["flags"]), ("claude", ["--model", "review-model-q", "--effort", "high"]))
+        self.assertNotIn("settings_from", out)
+
+    def test_runtime_block_marks_an_inherited_reviewer_explicitly(self) -> None:
+        cfg = self.config()
+        cfg["roles"]["worker"].update(agent="opencode", effort="high")
+        runtime = bong_common.resolve_runtime(cfg)
+        reviewer = runtime["roles"]["reviewer"]
+        self.assertEqual((reviewer["inherited"], reviewer["settings_from"]), (True, "roles.worker"))
+        # In herdr mode an inherited reviewer is a host subagent: the worker's harness is not what reviews.
+        self.assertEqual((reviewer["applied"], reviewer["runs_on"]), (False, "host"))
+        self.assertNotIn("flags", reviewer)
+        self.assertNotIn("binary", reviewer)
+        fallback = reviewer["fallback_pane"]
+        self.assertEqual(fallback["when"], "the host has no subagents")
+        self.assertEqual(
+            (fallback["binary"], fallback["flags"], fallback["dropped"]),
+            ("opencode", runtime["roles"]["worker"]["flags"], runtime["roles"]["worker"]["dropped"]),
+        )
+        self.assertIn("roles.reviewer is not set", reviewer["note"])
+        self.assertIn("host reviewer subagent", reviewer["note"])
+        self.assertEqual(sum("no flag for effort" in w for w in runtime["warnings"]), 1)
+        host = bong_common.resolve_runtime(self.config("subagents"))["roles"]["reviewer"]
+        self.assertEqual((host["inherited"], host["applied"], host["runs_on"]), (True, False, "host"))
+
+    def test_runtime_block_shows_a_configured_reviewer_as_its_own(self) -> None:
+        cfg = self.config()
+        cfg["roles"]["reviewer"] = {"agent": "claude", "model": "", "effort": "high", "extra_args": []}
+        reviewer = bong_common.resolve_runtime(cfg)["roles"]["reviewer"]
+        self.assertEqual((reviewer["inherited"], reviewer["settings_from"]), (False, "roles.reviewer"))
+        self.assertEqual((reviewer["agent"], reviewer["flags"]), ("claude", ["--effort", "high"]))
+        self.assertEqual((reviewer["applied"], reviewer["runs_on"]), (True, "harness"))
+        self.assertNotIn("fallback_pane", reviewer)
+        self.assertIn("always runs in a pane started with bong_herdr.py spawn reviewer", reviewer["note"])
+
+    def test_no_worker_and_no_reviewer_means_no_reviewer_entry(self) -> None:
+        cfg = {"runtime": {"mode": "herdr"}, "roles": {"researcher": {"agent": "claude"}}}
+        self.assertNotIn("reviewer", bong_common.resolve_runtime(cfg)["roles"])
+        self.assertEqual(bong_common.role_settings(cfg, "reviewer"), (None, "reviewer"))
+
+    def test_unconfirmed_reviewer_start_keeps_the_pane_and_observe_reads_it(self) -> None:
+        self.herdr["start_fails"] = True
+        result = self.run_main(self.config(), "spawn", "reviewer", "--name", "reviewer-7", "--cwd", str(self.root))
+        out = json.loads(result.stderr)
+        self.assertEqual((out["route"], out["reason"], out["next_action"]), ("unconfirmed", "start_unconfirmed", "observe_pane"))
+        self.assertNotIn(["herdr", "pane", "close", "w1:p9"], self.calls)
+        observed = self.run_main(self.config(), "observe", "reviewer-7", "--cwd", str(self.root))
+        self.assertEqual(observed.exit_code, 0, observed.stderr)
+        self.assertEqual(json.loads(observed.stdout)["status"], "ready")
+
+    def test_ask_with_cwd_briefs_a_tracked_reviewer(self) -> None:
+        self.seed("reviewer-7", role="reviewer", cwd=self.root)
+        handoff = self.root / ".bong" / "handoffs" / "ticket-7-review.md"
+        result = self.run_main(
+            self.config(), "ask", "reviewer-7", "--cwd", str(self.root), "--prompt", "review", "--handoff", str(handoff)
+        )
+        self.assertNotIn("No tracked worker", result.stderr)
+        self.assertTrue(any(cmd[:4] == ["herdr", "agent", "prompt", "reviewer-7"] for cmd in self.calls))
+        self.assertEqual(self.state()["panes"]["reviewer-7"]["attempt"]["handoff"], str(handoff.resolve()))
+
+
+class TestDispatchRecord(_TicketWorktreeRepo):
+    REQUESTED = "requested-model-zz9"
+
+    def config(self, mode: str = "herdr") -> dict:
+        cfg = super().config(mode)
+        cfg["roles"]["worker"]["model"] = self.REQUESTED
+        return cfg
+
+    def test_spawn_writes_a_durable_record_with_an_unverified_effective_model(self) -> None:
+        result = self.run_main(self.config(), "spawn", "worker", "--name", "w-any", "--cwd", str(self.wt))
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        out = json.loads(result.stdout)
+        [record] = self.records()
+        self.assertEqual(out["dispatch_record"], str(self.root / ".bong" / "handoffs" / f"ticket-7-dispatch-{out['run_id']}.json"))
+        self.assertEqual(
+            {k: record[k] for k in ("schema", "run_id", "source", "ticket", "agent", "role", "start", "pane_id")},
+            {"schema": 1, "run_id": out["run_id"], "source": "herdr_spawn", "ticket": "7", "agent": "w-any",
+             "role": "worker", "start": "confirmed", "pane_id": "w1:p9"},
+        )
+        self.assertEqual(record["requested"]["model"], self.REQUESTED)
+        self.assertEqual(
+            record["argv"],
+            ["herdr", "agent", "start", "w-any", "--kind", "codex", "--pane", "w1:p9",
+             "--", "-m", self.REQUESTED, "-c", "model_reasoning_effort=medium"],
+        )
+        self.assertEqual((record["harness"]["binary"], record["harness"]["version"]), ("codex", "codex 9.9.9"))
+        self.assertTrue(record["timestamp"])
+        self.assertEqual(record["effective"], {"model": "unverified", "effort": "unverified"})
+        self.assertNotIn(self.REQUESTED, json.dumps(record["effective"]))
+        pane = self.state()["panes"]["w-any"]
+        self.assertEqual((pane["run_id"], pane["dispatch_record"], pane["ticket"]), (out["run_id"], out["dispatch_record"], "7"))
+
+    def test_unconfirmed_start_writes_an_unconfirmed_record(self) -> None:
+        self.herdr["start_fails"] = True
+        self.run_main(self.config(), "spawn", "worker", "--name", "worker-7", "--cwd", str(self.wt))
+        [record] = self.records()
+        self.assertEqual((record["start"], record["effective"]["model"]), ("unconfirmed", "unverified"))
+
+    def test_reuse_and_refusal_write_no_record(self) -> None:
+        self.seed("worker-7")
+        self.run_main(self.config(), "spawn", "worker", "--name", "worker-7", "--cwd", str(self.wt))
+        self.on_path = {"claude"}
+        refused = self.run_main(self.config(), "spawn", "worker", "--name", "worker-8", "--cwd", str(self.root))
+        self.assertEqual(json.loads(refused.stderr)["reason"], "binary_missing")
+        self.assertFalse((self.root / ".bong" / "handoffs").exists())
+
+    def test_spawn_without_a_ticket_writes_a_plain_dispatch_record(self) -> None:
+        cfg = self.config()
+        cfg["roles"]["researcher"] = {"agent": "claude", "model": "", "effort": "", "extra_args": []}
+        out = json.loads(self.run_main(cfg, "spawn", "researcher", "--name", "researcher").stdout)
+        self.assertEqual(Path(out["dispatch_record"]).name, f"dispatch-{out['run_id']}.json")
+        self.assertIsNone(json.loads(Path(out["dispatch_record"]).read_text(encoding="utf-8"))["ticket"])
+
+    def test_version_probe_timeout_does_not_fail_the_dispatch(self) -> None:
+        real = mock.patch.object(bong_herdr, "harness_version", new=bong_common.harness_version)
+        which = mock.patch.object(bong_common.shutil, "which", return_value="/usr/bin/codex")
+        timeout = mock.patch.object(
+            bong_common.subprocess, "run", side_effect=subprocess.TimeoutExpired(["codex", "--version"], 3)
+        )
+        with real, which, timeout as run:
+            result = self.run_main(self.config(), "spawn", "worker", "--name", "worker-7", "--cwd", str(self.wt))
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        self.assertEqual(self.records()[0]["harness"]["version"], "unknown")
+        self.assertEqual(run.call_args.kwargs["timeout"], bong_common.HARNESS_VERSION_TIMEOUT_S)
+
+    def test_record_host_run_outside_herdr_keeps_the_reported_model_apart(self) -> None:
+        self.without_herdr_env()
+        result = self.run_main(
+            self.config("subagents"), "record-host-run", "7", "--role", "worker", "--host-run-id", "agent_abc",
+            "--cwd", str(self.wt), "--reported-model", "self-reported-m1",
+        )
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        out = json.loads(result.stdout)
+        [record] = self.records()
+        self.assertEqual(out["dispatch_record"], str(self.root / ".bong" / "handoffs" / f"ticket-7-dispatch-{record['run_id']}.json"))
+        self.assertEqual(
+            {k: record[k] for k in ("source", "ticket", "role", "mode", "host_run_id", "applied", "runs_on")},
+            {"source": "host", "ticket": "7", "role": "worker", "mode": "subagents", "host_run_id": "agent_abc",
+             "applied": False, "runs_on": "host"},
+        )
+        self.assertEqual(
+            record["effective"],
+            {"model": "unverified", "effort": "unverified", "reported_model": "self-reported-m1", "reported_by": "subagent"},
+        )
+        self.assertEqual(record["requested"]["model"], self.REQUESTED)
+        self.assertNotIn(self.REQUESTED, json.dumps(record["effective"]))
+        self.assertEqual(self.calls, [])
+
+    def failing_record_write(self):
+        return mock.patch.object(bong_herdr, "write_dispatch_record", side_effect=OSError("disk full"))
+
+    def test_a_failed_record_write_does_not_fail_a_started_agent(self) -> None:
+        with self.failing_record_write():
+            result = self.run_main(self.config(), "spawn", "worker", "--name", "worker-7", "--cwd", str(self.wt))
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        out = json.loads(result.stdout)
+        self.assertEqual((out["status"], out["pane_id"]), ("spawned", "w1:p9"))
+        self.assertEqual((out["dispatch_record_written"], out["dispatch_record_error"]), (False, "OSError: disk full"))
+        self.assertEqual(self.state()["panes"]["worker-7"]["pane_id"], "w1:p9")
+        self.assertNotIn(["herdr", "pane", "close", "w1:p9"], self.calls)
+        self.assertEqual(self.records(), [])
+        # A written record adds neither field.
+        self.assertNotIn("dispatch_record_error", json.loads(
+            self.run_main(self.config(), "spawn", "worker", "--name", "worker-9", "--cwd", str(self.root)).stdout
+        ))
+
+    def test_a_failed_record_write_keeps_the_unconfirmed_start_error(self) -> None:
+        self.herdr["start_fails"] = True
+        with self.failing_record_write():
+            result = self.run_main(self.config(), "spawn", "worker", "--name", "worker-7", "--cwd", str(self.wt))
+        self.assertEqual(result.exit_code, 1)
+        out = json.loads(result.stderr)
+        self.assertEqual(
+            (out["route"], out["reason"], out["next_action"]), ("unconfirmed", "start_unconfirmed", "observe_pane")
+        )
+        self.assertIn("Could not confirm start", out["error"])
+        self.assertEqual((out["dispatch_record_written"], out["dispatch_record_error"]), (False, "OSError: disk full"))
+        self.assertEqual(self.state()["panes"]["worker-7"]["pane_id"], "w1:p9")
+        # A written record adds neither field to the error.
+        self.herdr["start_fails"] = True
+        second = json.loads(
+            self.run_main(self.config(), "spawn", "reviewer", "--name", "reviewer-7", "--cwd", str(self.root)).stderr
+        )
+        self.assertEqual(second["reason"], "start_unconfirmed")
+        self.assertNotIn("dispatch_record_error", second)
+
+    def test_record_host_run_fails_loudly_when_the_record_cannot_be_written(self) -> None:
+        with self.failing_record_write():
+            result = self.run_main(
+                self.config("subagents"), "record-host-run", "7", "--role", "worker", "--host-run-id", "agent_abc"
+            )
+        self.assertEqual(result.exit_code, 1)
+        self.assertIn("disk full", result.stderr)
+        self.assertEqual(result.stdout, "")
+
+    def test_record_host_run_without_a_reported_model(self) -> None:
+        self.run_main(self.config("subagents"), "record-host-run", "7", "--role", "reviewer", "--host-run-id", "r1")
+        [record] = self.records()
+        self.assertEqual((record["settings_from"], record["effective"]["reported_model"]), ("roles.worker", None))
+
+
+class TestHarnessVersion(unittest.TestCase):
+    def probe(self, run: object, binary: str = "codex") -> tuple[str, mock.MagicMock]:
+        with mock.patch.object(bong_common.shutil, "which", return_value=f"/bin/{binary}"), mock.patch.object(
+            bong_common.subprocess, "run", side_effect=run
+        ) as fake:
+            return bong_common.harness_version(binary), fake
+
+    def test_first_output_line_with_stdin_closed_and_a_short_timeout(self) -> None:
+        version, fake = self.probe(lambda *a, **k: subprocess.CompletedProcess(a[0], 0, "codex-cli 0.1\nmore\n", ""))
+        self.assertEqual(version, "codex-cli 0.1")
+        self.assertEqual(fake.call_args.args[0], ["/bin/codex", "--version"])
+        self.assertIs(fake.call_args.kwargs["stdin"], subprocess.DEVNULL)
+        self.assertEqual(fake.call_args.kwargs["timeout"], bong_common.HARNESS_VERSION_TIMEOUT_S)
+
+    def test_failures_degrade_to_unknown(self) -> None:
+        for name, run in (
+            ("timeout", subprocess.TimeoutExpired(["codex"], 3)),
+            ("oserror", OSError("exec format error")),
+            ("nonzero", lambda *a, **k: subprocess.CompletedProcess(a[0], 2, "1.0\n", "")),
+            ("empty", lambda *a, **k: subprocess.CompletedProcess(a[0], 0, "\n", "")),
+        ):
+            with self.subTest(name=name):
+                self.assertEqual(self.probe(run)[0], "unknown")
+
+    def test_an_unverified_harness_is_never_run(self) -> None:
+        version, fake = self.probe(lambda *a, **k: subprocess.CompletedProcess(a[0], 0, "x\n", ""), binary="gemini")
+        self.assertEqual(version, "unknown")
+        fake.assert_not_called()
+
+    def test_missing_binary_is_unknown(self) -> None:
+        with mock.patch.object(bong_common.shutil, "which", return_value=None):
+            self.assertEqual(bong_common.harness_version("claude"), "unknown")
+
+
+class TestDuplicateWorkerGuard(_TicketWorktreeRepo):
+    def test_second_live_worker_for_the_same_worktree_is_refused_under_another_name(self) -> None:
+        self.seed("worker-7")
+        result = self.run_main(self.config(), "spawn", "worker", "--name", "fixer", "--cwd", str(self.wt))
+        error = self.assert_json_error(result)
+        self.assertIn("already has worker 'worker-7'", error)
+        self.assertEqual(self.split_calls(), [])
+        self.assertNotIn("fixer", self.state()["panes"])
+
+    def test_a_subdirectory_of_the_worktree_is_the_same_worktree(self) -> None:
+        self.seed("worker-7")
+        sub = self.wt / "src"
+        sub.mkdir()
+        error = self.assert_json_error(self.run_main(self.config(), "spawn", "worker", "--name", "fixer", "--cwd", str(sub)))
+        self.assertIn("already has worker 'worker-7'", error)
+        self.assertEqual(self.split_calls(), [])
+
+    def test_unverifiable_worker_also_blocks_a_second_one(self) -> None:
+        self.seed("worker-7")
+        self.herdr["get_fails"] = True
+        error = self.assert_json_error(self.run_main(self.config(), "spawn", "worker", "--name", "fixer", "--cwd", str(self.wt)))
+        self.assertIn("lifecycle unknown", error)
+        self.assertEqual(self.split_calls(), [])
+
+    def test_confirmed_missing_worker_does_not_block(self) -> None:
+        self.seed("worker-7")
+        self.herdr.update(agent_missing=True, pane_missing=True)
+        result = self.run_main(self.config(), "spawn", "worker", "--name", "fixer", "--cwd", str(self.wt))
+        self.assertEqual(result.exit_code, 0, result.stderr)
+
+    def test_reviewer_and_researcher_for_the_ticket_are_allowed_alongside_the_worker(self) -> None:
+        self.seed("worker-7")
+        cfg = self.config()
+        cfg["roles"]["researcher"] = {"agent": "claude", "model": "", "effort": "", "extra_args": []}
+        for args in (
+            ("reviewer", "--name", "reviewer-7", "--cwd", str(self.root)),
+            ("reviewer", "--name", "reviewer-7b", "--cwd", str(self.wt)),
+            ("researcher", "--name", "researcher-7", "--cwd", str(self.wt)),
+        ):
+            with self.subTest(args=args):
+                result = self.run_main(cfg, "spawn", *args)
+                self.assertEqual(result.exit_code, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout)["status"], "spawned")
+
+    def test_workers_in_different_worktrees_do_not_block_each_other(self) -> None:
+        self.seed("worker-7")
+        other = self.root / ".bong" / "worktrees" / "ticket-8"
+        other.mkdir()
+        result = self.run_main(self.config(), "spawn", "worker", "--name", "worker-8", "--cwd", str(other))
+        self.assertEqual(result.exit_code, 0, result.stderr)
+
+
+class TestFailureCap(_TicketWorktreeRepo):
+    """At the human-escalation point a worker is not started, briefed or reset without a recorded approval."""
+
+    def config(self, mode: str = "herdr") -> dict:
+        cfg = super().config(mode)
+        cfg["roles"]["advisor"]["enabled"] = False  # Human escalation past 3 failures.
+        return cfg
+
+    def fail(self, count: int) -> dict:
+        out: dict = {}
+        for i in range(count):
+            out = bong_herdr.record_failure(self.config(), "7", f"fail {i}", repo_root=self.root)
+        return out
+
+    def decide(self, decision: dict, answer: str) -> None:
+        state = str(self.root / ".bong" / "state.json")
+        opened = bong_flow.decision_open(self.root, state, 3, decision["key"], decision["revision"], decision["question"])
+        bong_flow.decision_answer(
+            self.root, state, 3, decision["key"], decision["revision"], opened["decision"]["id"], answer
+        )
+
+    def assert_needs_decision(self, result: CliResult) -> dict:
+        self.assertEqual(result.exit_code, 1, result.stdout)
+        out = json.loads(result.stderr)
+        self.assertEqual((out["status"], out["next_action"]), ("human_decision_required", "ask_user"))
+        self.assertEqual(out["decision"]["key"], "escalation-7")
+        return out
+
+    def spawn(self) -> CliResult:
+        return self.run_main(self.config(), "spawn", "worker", "--name", "worker-7", "--cwd", str(self.wt))
+
+    def ask(self, *extra: str) -> CliResult:
+        return self.run_main(
+            self.config(), "ask", "worker-7", "--cwd", str(self.wt), "--prompt", "go",
+            "--handoff", str(self.root / ".bong" / "handoffs" / "ticket-7-worker.md"), *extra,
+        )
+
+    def test_record_failure_names_the_decision_at_the_cap_only(self) -> None:
+        self.assertNotIn("decision", self.fail(3))
+        out = bong_herdr.record_failure(self.config(), "7", "fail 4", repo_root=self.root)
+        self.assertTrue(out["human_escalation_required"])
+        self.assertEqual(out["decision"]["key"], "escalation-7")
+        self.assertRegex(out["decision"]["revision"], r"^failures-4-[0-9a-f]{12}$")
+
+    def test_spawn_and_ask_are_refused_without_a_decision(self) -> None:
+        self.fail(4)
+        self.assert_needs_decision(self.spawn())
+        self.assertEqual(self.split_calls(), [])
+        self.seed("worker-7")
+        self.calls.clear()
+        self.assert_needs_decision(self.ask())
+        self.assertFalse(any(cmd[:3] == ["herdr", "agent", "prompt"] for cmd in self.calls))
+
+    def test_a_subdirectory_cwd_does_not_skip_the_cap(self) -> None:
+        self.fail(4)
+        sub = self.wt / "src"
+        sub.mkdir()
+        self.assert_needs_decision(
+            self.run_main(self.config(), "spawn", "worker", "--name", "w", "--cwd", str(sub))
+        )
+
+    def test_observing_is_never_refused(self) -> None:
+        self.fail(4)
+        self.seed("worker-7")
+        self.assertEqual(self.run_main(self.config(), "observe", "worker-7").exit_code, 0)
+
+    def test_release_approval_allows_spawn_and_brief(self) -> None:
+        decision = self.fail(4)["decision"]
+        self.decide(decision, "approve")
+        self.assertEqual(self.spawn().exit_code, 0)
+        self.ask()
+        self.assertTrue(any(cmd[:4] == ["herdr", "agent", "prompt", "worker-7"] for cmd in self.calls))
+
+    def test_abandon_rejection_keeps_refusing(self) -> None:
+        self.decide(self.fail(4)["decision"], "reject")
+        self.assert_needs_decision(self.spawn())
+
+    def test_retry_resets_only_with_an_approval(self) -> None:
+        decision = self.fail(4)["decision"]
+        self.assert_needs_decision(self.run_main(self.config(), "reset-failures", "7"))
+        self.assertIn("7", self.state()["tickets"])
+        self.decide(decision, "approve")
+        result = self.run_main(self.config(), "reset-failures", "7")
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        self.assertNotIn("7", self.state()["tickets"])
+        self.assertEqual(self.spawn().exit_code, 0)
+
+    def test_an_approval_does_not_cover_a_later_escalation(self) -> None:
+        decision = self.fail(4)["decision"]
+        self.decide(decision, "approve")
+        self.run_main(self.config(), "reset-failures", "7")
+        later = self.fail(4)["decision"]
+        self.assertNotEqual(later["revision"], decision["revision"])
+        self.assert_needs_decision(self.spawn())
+
+    def test_a_new_failure_after_release_needs_a_new_decision(self) -> None:
+        self.decide(self.fail(4)["decision"], "approve")
+        self.fail(1)
+        self.assert_needs_decision(self.spawn())
+
+    def test_below_the_cap_nothing_is_refused(self) -> None:
+        self.fail(3)
+        self.assertEqual(self.spawn().exit_code, 0)

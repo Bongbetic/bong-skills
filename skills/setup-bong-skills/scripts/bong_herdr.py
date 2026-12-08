@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -23,23 +24,28 @@ from bong_common import (
     DEFAULT_CONFIG_PATH,
     DEFAULT_STATE_PATH,
     DEFAULT_WORKER_TIMEOUT_MS,
+    TRACKED_ROLES,
     RouteUnavailableError,
     _state_lock,
     add_common_args,
+    dispatch_record_path,
     emit,
     error_detail,
     find_repo_root,
     harness_flags,
     harness_route,
+    harness_version,
     load_config,
     load_state,
     resolve_repo_path,
     resolve_runtime,
+    role_settings,
     run_cmd,
     runtime_mode,
     save_state,
     update_state,
     validate_id,
+    write_dispatch_record,
 )
 
 FAILURE_HISTORY_LIMIT = 5
@@ -48,22 +54,31 @@ TAIL_LINES = 40
 ADVISOR_LOG_TAIL_LINES = 400
 MAX_UNANSWERED_ADVISOR_ATTEMPTS = 2
 _TIMEOUT_WORD = re.compile(r"\btimeout\b|timed out", re.IGNORECASE)
+_TICKET_WORKTREE = re.compile(r"ticket-([0-9]+)")
+_TICKET_IN_NAME = re.compile(r"[a-z]+-([0-9]+)")
+HOST_RUN_ROLES = ("worker", "reviewer", "researcher", "advisor")
 
 
 class HerdrStartError(RouteUnavailableError):
     """herdr agent start failed after the pane was split.
 
-    start_failed (next_action ask_user): the pane was closed, or closing it failed; the message says which.
-    start_unconfirmed (next_action observe_pane): a worker's start could not be confirmed and its pane is kept
-    and tracked; observe it before asking the user.
+    start_failed (route unavailable, next_action ask_user): the pane was closed, or closing it failed; the
+    message says which.
+    start_unconfirmed (route unconfirmed, next_action observe_pane): a worker's or reviewer's start could not be
+    confirmed and its pane is kept and tracked; the agent may be running, so observe it before asking the user.
     """
 
-    def __init__(self, message: str, role: str = "", kept_pane: str = "") -> None:
+    def __init__(
+        self, message: str, role: str = "", kept_pane: str = "", dispatch_record_error: str | None = None
+    ) -> None:
+        # Set when the best-effort dispatch record of the kept pane could not be written; the error is unchanged.
+        self.dispatch_record_error = dispatch_record_error
         if kept_pane:
             super().__init__(
                 message,
                 "start_unconfirmed",
                 role,
+                route="unconfirmed",
                 next_action="observe_pane",
                 hint=(
                     f"The pane is kept and tracked. Run bong_herdr.py observe {kept_pane} to read it without "
@@ -74,6 +89,12 @@ class HerdrStartError(RouteUnavailableError):
         else:
             super().__init__(message, "start_failed", role)
 
+    def payload(self) -> dict[str, Any]:
+        out = super().payload()
+        if self.dispatch_record_error is not None:
+            out.update(dispatch_record_written=False, dispatch_record_error=self.dispatch_record_error)
+        return out
+
 
 class HerdrPromptError(RuntimeError):
     """herdr agent prompt failed, or stalled: a failure other than a timeout."""
@@ -81,6 +102,63 @@ class HerdrPromptError(RuntimeError):
 
 class HerdrReadError(RuntimeError):
     """The prompt was accepted; reading the agent state or pane output afterwards failed."""
+
+
+class HumanDecisionRequiredError(RuntimeError):
+    """A ticket reached the point where a human must decide, and no approval is recorded for it."""
+
+    def __init__(self, ticket_id: str, decision: dict[str, Any], action: str) -> None:
+        super().__init__(
+            f"Ticket #{ticket_id} needs a human decision before {action}: {decision['reason']}. "
+            "Ask the user (Retry, Release or Abandon) and record the answer first."
+        )
+        self.ticket_id = ticket_id
+        self.decision = decision
+
+    def payload(self) -> dict[str, Any]:
+        return {
+            "error": str(self),
+            "status": "human_decision_required",
+            "ticket_id": self.ticket_id,
+            "decision": decision_fields(self.decision),
+            "next_action": "ask_user",
+            "hint": (
+                "Open the decision with bong_flow.py decision-open <parent> <key> <revision> --question "
+                "\"<question>\", ask the user, then record approve (Retry or Release) or reject (Abandon) with "
+                "decision-answer. An approval lifts this refusal for this revision only."
+            ),
+        }
+
+
+def _ticket_worktree(root: Path, cwd: str | Path | None) -> tuple[Path, str] | None:
+    """(worktree root, ticket) when cwd is at or under <root>/.bong/worktrees/ticket-<T>, else None."""
+    if not cwd:
+        return None
+    try:
+        worktrees = (root / ".bong" / "worktrees").resolve()
+        rel = Path(cwd).resolve().relative_to(worktrees)
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return None
+    match = _TICKET_WORKTREE.fullmatch(rel.parts[0]) if rel.parts else None
+    return (worktrees / rel.parts[0], match.group(1)) if match else None
+
+
+def _worktree_ticket(root: Path, cwd: str | Path | None) -> str | None:
+    """The ticket whose worktree contains cwd, else None."""
+    found = _ticket_worktree(root, cwd)
+    return found[1] if found else None
+
+
+def _writer_key(root: Path, cwd: str | Path) -> Path:
+    """What two workers must not share: the ticket worktree containing cwd, else cwd itself."""
+    found = _ticket_worktree(root, cwd)
+    return found[0] if found else Path(cwd).resolve()
+
+
+def _dispatch_ticket(root: Path, cwd: Path, agent_name: str) -> str | None:
+    """The ticket a pane works on: its ticket worktree, else a <role>-<T> agent name."""
+    match = _TICKET_IN_NAME.fullmatch(agent_name)
+    return _worktree_ticket(root, cwd) or (match.group(1) if match else None)
 
 
 def build_agent_args(
@@ -173,11 +251,12 @@ def check_runtime(config: dict[str, Any] | None, repo_root: Path) -> dict[str, A
     return check_herdr_env(repo_root, mode)
 
 
-def _resolve_role_config(config: dict[str, Any], role: str) -> dict[str, Any]:
-    roles = config.get("roles") or {}
-    if role not in roles or not isinstance(roles[role], dict):
+def _resolve_role_config(config: dict[str, Any], role: str) -> tuple[dict[str, Any], str]:
+    """(settings, source role). A reviewer without roles.reviewer uses roles.worker (source "worker")."""
+    settings, source = role_settings(config, role)
+    if settings is None:
         raise ValueError(f"Role '{role}' is not defined in config.roles.")
-    return roles[role]
+    return settings, source
 
 
 def _advisor_cfg(config: dict[str, Any]) -> dict[str, Any]:
@@ -349,6 +428,71 @@ def _worker_probe(name: str, record: dict[str, Any], root: Path) -> tuple[str, s
         return "unknown", str(exc)
 
 
+def _duplicate_worker(
+    state: dict[str, Any], agent_name: str, target_cwd: Path, root: Path
+) -> tuple[str, dict[str, Any], str] | None:
+    """Another tracked worker for the same worktree that is not confirmed gone: (name, record, lifecycle).
+
+    The worktree is the key: it is what two workers would both write to, whatever their pane names. A cwd
+    inside a ticket worktree counts as that worktree.
+    """
+    key = _writer_key(root, target_cwd)
+    for other, record in state["panes"].items():
+        if other == agent_name or not isinstance(record, dict) or record.get("role") != "worker":
+            continue
+        recorded_cwd = record.get("cwd")
+        if not record.get("pane_id") or not isinstance(recorded_cwd, str):
+            continue
+        if _writer_key(root, recorded_cwd) != key:
+            continue
+        lifecycle, _detail = _worker_probe(other, record, root)
+        if lifecycle != "missing":
+            return other, record, lifecycle
+    return None
+
+
+def _dispatch_record(
+    run_id: str,
+    ticket: str | None,
+    agent_name: str,
+    role: str,
+    source: str,
+    role_cfg: dict[str, Any],
+    route: dict[str, Any],
+    argv: list[str],
+    version: str,
+    pane_id: str,
+    cwd: Path,
+    start: str,
+) -> dict[str, Any]:
+    """Durable record of one Herdr dispatch. The effective model and effort stay unverified: Herdr confirms
+    that the agent started, not which model it runs."""
+    binary = route["binary"]
+    return {
+        "run_id": run_id,
+        "source": "herdr_spawn",
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "ticket": ticket,
+        "agent": agent_name,
+        "role": role,
+        "settings_from": f"roles.{source}",
+        "requested": {
+            "agent": role_cfg.get("agent", ""),
+            "model": role_cfg.get("model", ""),
+            "effort": role_cfg.get("effort", ""),
+            "extra_args": role_cfg.get("extra_args", []),
+        },
+        "flags": route["flags"],
+        "dropped": route["dropped"],
+        "argv": argv,
+        "harness": {"binary": binary, "path": shutil.which(binary) or "", "version": version},
+        "pane_id": pane_id,
+        "cwd": str(cwd),
+        "start": start,
+        "effective": {"model": "unverified", "effort": "unverified"},
+    }
+
+
 def spawn_agent_pane(
     config: dict[str, Any],
     role: str,
@@ -361,7 +505,12 @@ def spawn_agent_pane(
 
     Only in runtime.mode herdr: other modes run on the host model and never launch a harness. An unavailable
     route (unknown harness with model/effort, harness binary not on PATH) raises RouteUnavailableError before
-    any pane is split or state is written; no other harness or model is substituted.
+    any pane is split or state is written; no other harness or model is substituted. A reviewer without
+    roles.reviewer runs with roles.worker settings.
+
+    A new worker is refused while another tracked worker for the same worktree is not confirmed gone, and
+    for a ticket at the human-escalation point without a recorded approval. Each new pane gets a durable
+    dispatch record in .bong/handoffs.
     """
     root = repo_root or find_repo_root()
     mode = runtime_mode(config)
@@ -371,7 +520,7 @@ def spawn_agent_pane(
             "on the host agent's model and no harness is launched."
         )
     check_herdr_env(root, mode)
-    role_cfg = _resolve_role_config(config, role)
+    role_cfg, source = _resolve_role_config(config, role)
     if role == "advisor" and not advisor_enabled(config):
         raise RuntimeError("Advisor role is disabled in .bong/config.json.")
 
@@ -380,10 +529,13 @@ def spawn_agent_pane(
     kind = str(role_cfg.get("agent", "")).strip()
     if not kind:
         raise ValueError(f"Role '{role}' missing 'agent' kind in config.roles.")
-    route = harness_route(role, role_cfg)
+    route = harness_route(source, role_cfg)
     if route.get("reason") == "unknown_harness_settings":
         raise RouteUnavailableError(route["error"], route["reason"], role)
     agent_flags = route["flags"]
+    ticket = _dispatch_ticket(root, target_cwd, agent_name)
+    # Read outside the state lock; only verified harnesses are run, with a short timeout.
+    version = harness_version(route["binary"]) if route["route"] == "available" else "unknown"
 
     lock_path = resolve_repo_path(state_path, root).with_suffix(".lock")
     with _state_lock(lock_path):
@@ -392,7 +544,7 @@ def spawn_agent_pane(
         # Reuse existing tracked pane if still alive in Herdr.
         existing = state["panes"].get(agent_name)
         if isinstance(existing, dict) and existing.get("pane_id"):
-            if role == "worker" or existing.get("role") == "worker":
+            if role in TRACKED_ROLES or existing.get("role") in TRACKED_ROLES:
                 _require_reusable_pane(agent_name, existing, role, target_cwd)
                 lifecycle, detail = _worker_probe(agent_name, existing, root)
                 result = {
@@ -425,6 +577,18 @@ def spawn_agent_pane(
                         "cwd": existing.get("cwd", str(target_cwd)),
                     }
 
+        if role == "worker":
+            if duplicate := _duplicate_worker(state, agent_name, target_cwd, root):
+                other, other_record, lifecycle = duplicate
+                raise RuntimeError(
+                    f"Worktree {str(target_cwd)!r} already has worker {other!r} in pane {other_record['pane_id']} "
+                    f"(lifecycle {lifecycle}); one live worker per worktree. Use --name {other} to reuse it, or "
+                    f"confirm its writer stopped and run `stop --name {other}` (add --forget for a stale "
+                    "registration) before starting another."
+                )
+            if ticket is not None:
+                require_human_decision(config, state, ticket, "a worker starts")
+
         if route["route"] == "unavailable":  # binary_missing: checked here so a live tracked pane is still reused.
             raise RouteUnavailableError(route["error"], route["reason"], role)
 
@@ -441,6 +605,8 @@ def spawn_agent_pane(
         split = _parse_json_output(split_proc.stdout)
         pane_id = _extract_pane_id(split)
 
+        run_id = uuid4().hex
+        dispatch_path = dispatch_record_path(root, run_id, ticket)
         record = {
             "pane_id": pane_id,
             "role": role,
@@ -448,8 +614,13 @@ def spawn_agent_pane(
             "model": role_cfg.get("model", ""),
             "effort": role_cfg.get("effort", ""),
             "cwd": str(target_cwd),
+            "run_id": run_id,
+            "dispatch_record": str(dispatch_path),
         }
-        if role == "worker":
+        if ticket is not None:
+            record["ticket"] = ticket
+        tracked = role in TRACKED_ROLES
+        if tracked:
             record["attempt"] = None
             if socket := os.environ.get("HERDR_SOCKET_PATH"):
                 record["socket"] = socket
@@ -462,22 +633,38 @@ def spawn_agent_pane(
         if agent_flags:
             start_cmd.append("--")
             start_cmd.extend(agent_flags)
+
+        def write_record(start: str) -> str | None:
+            """Best effort: the agent may already be running, so a write failure is reported, never raised."""
+            try:
+                write_dispatch_record(
+                    root,
+                    _dispatch_record(
+                        run_id, ticket, agent_name, role, source, role_cfg, route, start_cmd, version, pane_id,
+                        target_cwd, start,
+                    ),
+                )
+            except (OSError, TypeError, ValueError) as exc:
+                return f"{type(exc).__name__}: {exc}"
+            return None
+
         try:
             started = run_cmd(start_cmd, cwd=root)
         except (OSError, RuntimeError) as exc:
-            if role == "worker":
+            if tracked:
+                record_error = write_record("unconfirmed")
                 raise HerdrStartError(
                     f"Could not confirm start of {agent_name!r} in pane {pane_id}: {exc}. Observe the tracked pane.",
                     role,
                     kept_pane=agent_name,
+                    dispatch_record_error=record_error,
                 ) from exc
             close_error = _close_pane(pane_id, root)
             closed = "closed: yes" if not close_error else f"closed: no, {close_error}"
             raise HerdrStartError(
                 f"herdr agent start failed for {agent_name!r} (pane {pane_id} {closed}): {exc}", role
             ) from exc
-
-        if role == "worker" and not record.get("terminal_id"):
+        if tracked and not record.get("terminal_id"):
             try:
                 terminal_id = _herdr_resource(_parse_json_output(started.stdout), "agent").get("terminal_id")
             except (AttributeError, ValueError):
@@ -485,11 +672,12 @@ def spawn_agent_pane(
             if terminal_id:
                 record["terminal_id"] = terminal_id
                 save_state(state, state_path, root)
-        elif role != "worker":
+        elif not tracked:
             state["panes"][agent_name] = record
             save_state(state, state_path, root)
+        record_error = write_record("confirmed")  # After the pane is in state, so stop can always find it.
 
-    return {
+    result = {
         "status": "spawned",
         "mode": mode,
         "agent": agent_name,
@@ -500,7 +688,15 @@ def spawn_agent_pane(
         "cwd": str(target_cwd),
         "flags": agent_flags,
         "dropped": route["dropped"],
+        "run_id": run_id,
+        "dispatch_record": str(dispatch_path),
     }
+    if source != role:
+        result["settings_from"] = f"roles.{source}"
+    if record_error is not None:
+        # The agent started; only its record is missing. dispatch_record names the path that was not written.
+        result.update(dispatch_record_written=False, dispatch_record_error=record_error)
+    return result
 
 
 def _names_timeout(proc: subprocess.CompletedProcess[str]) -> bool:
@@ -588,34 +784,39 @@ def _worker_observation(
 def observe_worker(
     name: str, config: dict[str, Any], cwd: Path | None, state_path: str, root: Path,
 ) -> dict[str, Any]:
-    """Observe a tracked worker without submitting input or changing its recorded state."""
+    """Observe a tracked worker or reviewer without submitting input or changing its recorded state."""
     mode = runtime_mode(config)
     check_herdr_env(root, mode)
     name = name.strip().lower()
     record = load_state(state_path, root)["panes"].get(name)
-    if not isinstance(record, dict) or record.get("role") != "worker" or not record.get("pane_id"):
+    if not isinstance(record, dict) or record.get("role") not in TRACKED_ROLES or not record.get("pane_id"):
         raise RuntimeError(f"No tracked worker named {name!r}.")
     if cwd is not None:
-        _require_reusable_pane(name, record, "worker", cwd.resolve())
+        _require_reusable_pane(name, record, record["role"], cwd.resolve())
     return _worker_observation(name, record, root, mode, *_worker_probe(name, record, root))
 
 
 def _ask_tracked_worker(
     name: str, prompt: str, handoff: Path | None, wait_ms: int, root: Path, mode: str,
-    state_path: str, cwd: Path | None, retry: bool, force: bool = False,
+    state_path: str, cwd: Path | None, retry: bool, force: bool = False, config: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
+    """Prompt a tracked worker or reviewer pane; None when name is not a tracked pane (and no --cwd or --retry).
+
+    With config, a brief to a worker whose worktree is a ticket at the human-escalation point is refused
+    (HumanDecisionRequiredError) unless the user's approval is recorded. Observing is never refused.
+    """
     if force and not retry:
         raise ValueError("--force requires --retry.")
     lock = resolve_repo_path(state_path, root).with_suffix(".lock")
     with _state_lock(lock):
         state = load_state(state_path, root)
         record = state["panes"].get(name)
-        if not isinstance(record, dict) or record.get("role") != "worker" or not record.get("pane_id"):
+        if not isinstance(record, dict) or record.get("role") not in TRACKED_ROLES or not record.get("pane_id"):
             if cwd is not None or retry:
                 raise RuntimeError(f"No tracked worker named {name!r}.")
             return None
         if cwd is not None:
-            _require_reusable_pane(name, record, "worker", cwd.resolve())
+            _require_reusable_pane(name, record, record["role"], cwd.resolve())
         lifecycle, detail = _worker_probe(name, record, root)
         observed = _worker_observation(name, record, root, mode, lifecycle, detail)
         retryable = {"ok", "failed", "unknown"} if force else {"ok", "failed"}
@@ -623,6 +824,9 @@ def _ask_tracked_worker(
             observed["status"] != "ready" and not (retry and observed["status"] in retryable)
         ):
             return observed
+        if config is not None and record["role"] == "worker":
+            if (ticket := _worktree_ticket(root, record.get("cwd"))) is not None:
+                require_human_decision(config, state, ticket, "a worker is briefed")
         previous = (record.get("attempt") or {}).get("handoff")
         if cwd is not None and handoff is None and not previous:
             raise ValueError("Tracked worker dispatch requires --handoff.")
@@ -671,8 +875,11 @@ def ask_agent_pane(
     cwd: Path | None = None,
     retry: bool = False,
     force: bool = False,
+    config: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Send prompt to an active Herdr agent pane after guarding against blocked UI state.
+
+    config enables the failure cap for tracked workers (the ask command passes it).
 
     timeout_ms None means DEFAULT_WORKER_TIMEOUT_MS; callers resolve runtime.worker_timeout_ms first.
     A timeout from herdr returns status "timeout" with the last TAIL_LINES lines of the pane.
@@ -685,7 +892,9 @@ def ask_agent_pane(
     agent_name = agent_name.strip().lower()
     wait_ms = DEFAULT_WORKER_TIMEOUT_MS if timeout_ms is None else timeout_ms
 
-    tracked = _ask_tracked_worker(agent_name, prompt_text, handoff_path, wait_ms, root, mode, state_path, cwd, retry, force)
+    tracked = _ask_tracked_worker(
+        agent_name, prompt_text, handoff_path, wait_ms, root, mode, state_path, cwd, retry, force, config
+    )
     if tracked is not None:
         return tracked
 
@@ -758,6 +967,66 @@ def _escalation_flags(
     }
 
 
+def _human_reason(entry: dict[str, Any], enabled: bool, trigger_after: int, max_post_retries: int) -> str:
+    if entry["advisor_attempts_unanswered"] >= MAX_UNANSWERED_ADVISOR_ATTEMPTS:
+        return f"got no Advisor answer {MAX_UNANSWERED_ADVISOR_ATTEMPTS} times"
+    if enabled and entry["advisor_consultations"] > 0:
+        return f"reached max post-Advisor retries ({max_post_retries})"
+    return f"failed {entry['consecutive_failures']} times, more than trigger_after_failures ({trigger_after})"
+
+
+def decision_fields(decision: dict[str, Any]) -> dict[str, Any]:
+    return {key: decision[key] for key in ("key", "revision", "question")}
+
+
+def _approved(state: dict[str, Any], key: str, revision: str) -> bool:
+    """True when some spec's current decision under key is approved for exactly this revision."""
+    by_spec = state.get("decisions")
+    for spec in by_spec.values() if isinstance(by_spec, dict) else ():
+        record = spec.get(key) if isinstance(spec, dict) else None
+        current = record.get("current") if isinstance(record, dict) else None
+        if isinstance(current, dict) and current.get("revision") == revision and current.get("answer") == "approve":
+            return True
+    return False
+
+
+def human_decision(config: dict[str, Any], state: dict[str, Any], ticket_id: str | int) -> dict[str, Any] | None:
+    """The human decision a ticket needs, or None when its failures are below the human-escalation point.
+
+    key escalation-<T>; revision binds the failure record (count and a hash of counters and history), so an
+    approval covers only the escalation it answered: a later failure, or a reset and new failures, need a new one.
+    approved is True when the decision is recorded as approve for that revision under any spec.
+    """
+    key = validate_id(ticket_id)
+    if not isinstance(state.get("tickets"), dict) or key not in state["tickets"]:
+        return None
+    entry = _ticket_entry(state, key)
+    enabled = advisor_enabled(config)
+    trigger_after, max_post_retries = _advisor_thresholds(config)
+    if not _escalation_flags(entry, enabled, trigger_after, max_post_retries)["human_escalation_required"]:
+        return None
+    digest = hashlib.sha256(json.dumps(entry, sort_keys=True).encode("utf-8")).hexdigest()[:12]
+    decision_key = f"escalation-{key}"
+    revision = f"failures-{entry['consecutive_failures']}-{digest}"
+    reason = _human_reason(entry, enabled, trigger_after, max_post_retries)
+    return {
+        "key": decision_key,
+        "revision": revision,
+        "question": (
+            f"Ticket #{key} {reason}. Approve to let a worker continue (Retry or Release); reject to Abandon."
+        ),
+        "reason": reason,
+        "approved": _approved(state, decision_key, revision),
+    }
+
+
+def require_human_decision(config: dict[str, Any], state: dict[str, Any], ticket_id: str | int, action: str) -> None:
+    """Raise HumanDecisionRequiredError when the ticket is at the human-escalation point without an approval."""
+    decision = human_decision(config, state, ticket_id)
+    if decision is not None and not decision["approved"]:
+        raise HumanDecisionRequiredError(validate_id(ticket_id), decision, action)
+
+
 def record_failure(
     config: dict[str, Any],
     ticket_id: str | int,
@@ -785,7 +1054,7 @@ def record_failure(
     saved = update_state(apply_failure, state_path=state_path, repo_root=root)
     entry = _ticket_entry(saved, key)
 
-    return {
+    out = {
         "ticket_id": key,
         "consecutive_failures": entry["consecutive_failures"],
         "trigger_after_failures": trigger_after,
@@ -795,20 +1064,31 @@ def record_failure(
         "max_post_advisor_retries": max_post_retries,
         **_escalation_flags(entry, enabled, trigger_after, max_post_retries),
     }
+    if decision := human_decision(config, saved, key):
+        out["decision"] = decision_fields(decision)
+    return out
 
 
 def reset_failures(
     ticket_id: str | int,
     state_path: str = DEFAULT_STATE_PATH,
     repo_root: Path | None = None,
+    config: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Clear failure tracking state for a passed ticket."""
+    """Clear failure tracking state for a ticket.
+
+    With config (the reset-failures command), a ticket at the human-escalation point is reset only when the
+    user's approval is recorded (HumanDecisionRequiredError otherwise). close-wave resets a closed ticket
+    without config.
+    """
     root = repo_root or find_repo_root()
     key = validate_id(ticket_id)
     existed = False
 
     def forget(locked: dict[str, Any]) -> None:
         nonlocal existed
+        if config is not None:
+            require_human_decision(config, locked, key, "its failures are reset")
         existed = key in locked["tickets"]
         locked["tickets"].pop(key, None)
 
@@ -816,18 +1096,23 @@ def reset_failures(
     return {"ticket_id": key, "reset": True, "had_history": existed}
 
 
-def _human_escalation_result(key: str, entry: dict[str, Any], max_post_retries: int) -> dict[str, Any]:
+def _human_escalation_result(
+    config: dict[str, Any], state: dict[str, Any], key: str, entry: dict[str, Any], max_post_retries: int
+) -> dict[str, Any]:
     if entry["advisor_consultations"] > 0 and entry["post_advisor_failures"] >= max_post_retries:
         reason = f"reached max post-Advisor retries ({max_post_retries})"
     else:
         reason = f"got no Advisor answer {MAX_UNANSWERED_ADVISOR_ATTEMPTS} times"
-    return {
+    result = {
         "status": "human_escalation_required",
         "ticket_id": key,
         "message": f"Ticket #{key} {reason}. Stop autonomous retries and escalate to the user.",
         "advisor_required": False,
         "human_escalation_required": True,
     }
+    if decision := human_decision(config, state, key):
+        result["decision"] = decision_fields(decision)
+    return result
 
 
 def _already_consulted_result(key: str, entry: dict[str, Any], max_post_retries: int) -> dict[str, Any]:
@@ -960,7 +1245,7 @@ def escalate_to_advisor(
                 )
             flags = _escalation_flags(entry, True, trigger_after, max_post_retries)
             if flags["human_escalation_required"]:
-                early_result = _human_escalation_result(key, entry, max_post_retries)
+                early_result = _human_escalation_result(config, locked, key, entry, max_post_retries)
                 return
             if entry["advisor_consultations"] > 0 and not force:
                 early_result = _already_consulted_result(key, entry, max_post_retries)
@@ -997,7 +1282,8 @@ def escalate_to_advisor(
             f"Advisor triggers only after >{trigger_after} failures."
         )
     with _state_lock(ticket_lock):
-        entry = _ticket_entry(load_state(state_path, root), key)
+        current_state = load_state(state_path, root)
+        entry = _ticket_entry(current_state, key)
         if not force and entry["consecutive_failures"] <= trigger_after:
             raise RuntimeError(
                 f"Ticket #{key} has {entry['consecutive_failures']} failures; "
@@ -1005,7 +1291,7 @@ def escalate_to_advisor(
             )
         flags = _escalation_flags(entry, True, trigger_after, max_post_retries)
         if flags["human_escalation_required"]:
-            return _human_escalation_result(key, entry, max_post_retries)
+            return _human_escalation_result(config, current_state, key, entry, max_post_retries)
         if entry["advisor_consultations"] > 0 and not force:
             return _already_consulted_result(key, entry, max_post_retries)
 
@@ -1032,6 +1318,61 @@ def escalate_to_advisor(
         if result["status"] == "error":
             result["advisor_attempts_unanswered"] = entry["advisor_attempts_unanswered"]
         return result
+
+
+def record_host_run(
+    config: dict[str, Any],
+    ticket_id: str | int,
+    role: str,
+    host_run_id: str,
+    cwd: Path | None = None,
+    reported_model: str | None = None,
+    repo_root: Path | None = None,
+) -> dict[str, Any]:
+    """Write the durable dispatch record of a host subagent run (any mode; no Herdr pane).
+
+    A host subagent runs on the host agent's model, so the role settings are listed as requested and not
+    applied. effective.model stays "unverified"; a model the subagent reported about itself is kept apart in
+    effective.reported_model and is not verified.
+    """
+    root = repo_root or find_repo_root()
+    key = validate_id(ticket_id)
+    if role not in HOST_RUN_ROLES:
+        raise ValueError(f"role must be one of {', '.join(HOST_RUN_ROLES)} (got {role!r})")
+    run_handle = (host_run_id or "").strip()
+    if not run_handle:
+        raise ValueError("--host-run-id must not be empty")
+    settings, source = role_settings(config, role)
+    settings = settings or {}
+    run_id = uuid4().hex
+    reported = (reported_model or "").strip()
+    record = {
+        "run_id": run_id,
+        "source": "host",
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "ticket": key,
+        "role": role,
+        "mode": runtime_mode(config),
+        "host_run_id": run_handle,
+        "cwd": str(cwd.resolve()) if cwd is not None else "",
+        "settings_from": f"roles.{source}",
+        "requested": {
+            "agent": settings.get("agent", ""),
+            "model": settings.get("model", ""),
+            "effort": settings.get("effort", ""),
+            "extra_args": settings.get("extra_args", []),
+        },
+        "applied": False,
+        "runs_on": "host",
+        "effective": {
+            "model": "unverified",
+            "effort": "unverified",
+            "reported_model": reported or None,
+            "reported_by": "subagent" if reported else None,
+        },
+    }
+    path = write_dispatch_record(root, record)
+    return {"status": "recorded", "ticket_id": key, "run_id": run_id, "dispatch_record": str(path)}
 
 
 def stop_panes(
@@ -1113,7 +1454,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("check", help="Check HERDR_ENV=1 and Herdr session status; with a config, show the resolved runtime")
 
     p_spawn = sub.add_parser("spawn", help="Spawn or reuse a Herdr sibling pane for a configured role (herdr mode only)")
-    p_spawn.add_argument("role", choices=["orchestrator", "worker", "researcher", "advisor"])
+    p_spawn.add_argument("role", choices=["orchestrator", "worker", "reviewer", "researcher", "advisor"])
     p_spawn.add_argument("--name", default=None, help="Unique Herdr agent name (defaults to role)")
     p_spawn.add_argument("--cwd", default=None, help="Working directory for the pane")
 
@@ -1144,8 +1485,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_rec.add_argument("ticket_id", help="Ticket issue number")
     p_rec.add_argument("--reason", required=True, help="Failure summary")
 
-    p_rst = sub.add_parser("reset-failures", help="Clear failure counter for a ticket")
+    p_rst = sub.add_parser(
+        "reset-failures", help="Clear failure counter for a ticket (at the human cap only with a recorded approval)"
+    )
     p_rst.add_argument("ticket_id", help="Ticket issue number")
+
+    p_host = sub.add_parser(
+        "record-host-run", help="Write the dispatch record of a host subagent run (any mode, no Herdr pane)"
+    )
+    p_host.add_argument("ticket_id", help="Ticket issue number")
+    p_host.add_argument("--role", required=True, choices=list(HOST_RUN_ROLES), help="Role the subagent runs")
+    p_host.add_argument("--host-run-id", required=True, help="Run ID the host returned for the subagent")
+    p_host.add_argument("--cwd", type=Path, default=None, help="Worktree the subagent works in")
+    p_host.add_argument(
+        "--reported-model",
+        default=None,
+        help="Model the subagent reported about itself; stored as reported, not verified",
+    )
 
     p_esc = sub.add_parser("escalate", help="Escalate ticket to Advisor after >3 consecutive failures")
     p_esc.add_argument("ticket_id", help="Ticket issue number")
@@ -1186,8 +1542,6 @@ def main(argv: list[str] | None = None) -> int:
                 out["runtime"] = resolve_runtime(config)
         elif args.command == "status":
             out = load_state(args.state, repo_root)
-        elif args.command == "reset-failures":
-            out = reset_failures(args.ticket_id, state_path=args.state, repo_root=repo_root)
         elif args.command == "stop":
             out = stop_panes(
                 name=args.name,
@@ -1228,6 +1582,19 @@ def main(argv: list[str] | None = None) -> int:
                     cwd=args.cwd,
                     retry=args.retry,
                     force=args.force,
+                    config=config,
+                )
+            elif args.command == "reset-failures":
+                out = reset_failures(args.ticket_id, state_path=args.state, repo_root=repo_root, config=config)
+            elif args.command == "record-host-run":
+                out = record_host_run(
+                    config,
+                    args.ticket_id,
+                    args.role,
+                    args.host_run_id,
+                    cwd=args.cwd,
+                    reported_model=args.reported_model,
+                    repo_root=repo_root,
                 )
             elif args.command == "observe":
                 out = observe_worker(args.name, config, args.cwd, args.state, repo_root)
@@ -1261,7 +1628,7 @@ def main(argv: list[str] | None = None) -> int:
             or (args.command in {"spawn", "ask"} and out.get("status") in {"failed", "unknown"})
         )
         return 1 if failed_status else 0
-    except RouteUnavailableError as exc:
+    except (RouteUnavailableError, HumanDecisionRequiredError) as exc:
         print(json.dumps(exc.payload()), file=sys.stderr)
         return 1
     except Exception as exc:

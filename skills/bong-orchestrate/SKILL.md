@@ -7,7 +7,7 @@ description: Use when a parent spec issue with child tickets exists and the user
 
 `<N>` parent issue, `<T>` ticket.
 
-1. Preflight: `python3 .bong/scripts/bong_flow.py preflight --need 3`. Missing script or `fail`: show `detail`, tell the user to run `setup-bong-skills`, stop. No parent `<N>`: stop; point to `bong-plan`.
+1. Preflight: `python3 .bong/scripts/bong_flow.py preflight --need 4`. Missing script or `fail`: show `detail`, tell the user to run `setup-bong-skills`, stop. No parent `<N>`: stop; point to `bong-plan`.
 
 2. Resume: `python3 .bong/scripts/bong_flow.py resume --parent <N>`. One task per row. Read `decisions` (`references/decisions.md`). Recover in-flight workers via step 5 before acting:
    - `gate` step 6; `review` step 7; `land` step 8; `close` step 9; `wait` nothing.
@@ -37,7 +37,7 @@ description: Use when a parent spec issue with child tickets exists and the user
    - `fail` without `failure` (do not send to worker): `stage: "ticket-changed"` -> read `changed_fields`, ask user, then `start-ticket <N> <T> --refresh` or restore issue; `rules` -> user fixes `docs/rules.md`; `wrong-parent` or `worktree` -> show `reason` (or `start-ticket`); `landed` -> step 9; `label` -> retry `ticket-state <T> in-review` or show `error`; no checks/Verification or empty Touches -> ask user, `ticket-edit <T> --body-file <file>`, `start-ticket <N> <T> --refresh`, then re-gate.
    - `fail` with `failure` (`checks`, `touches`, `uncommitted`, `no-commits`): send `stage`, `reason`, `failed` tails to worker; step 10; gate after fix.
 
-7. Review in a fresh context: `bong-review` in an independent subagent (`herdr` without subagents: new pane, `references/herdr.md`), never worker or yourself. In `single` mode, pause for the user to run `bong-review` in a fresh session (or write `review_path`) before `land-ticket`. Pass `<N>`, `<T>`, `head_sha`, `review_path`, `review_rules`, `review_context`.
+7. Review in a fresh context: `bong-review` in an independent subagent (`herdr` with `roles.reviewer` or no subagents: new pane, `references/herdr.md`), never worker or yourself. In `single` mode, pause for the user to run `bong-review` in a fresh session (or write `review_path`) before `land-ticket`. Pass `<N>`, `<T>`, `head_sha`, `review_path`, `review_rules`, `review_context`.
    - `PASS`: step 8.
    - `BLOCKED`: `record-failure <T> --reason "review: <first blocker>"`; `ticket-state <T> in-progress`; Blockers to the worker; step 10; step 6 after the fix.
 

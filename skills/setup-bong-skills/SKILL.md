@@ -8,7 +8,7 @@ description: Use when a repository has no .bong/config.json, preflight reports m
 ## 1. Pick the path
 
 ```bash
-python3 .bong/scripts/bong_flow.py preflight --need 3
+python3 .bong/scripts/bong_flow.py preflight --need 4
 ```
 
 - No `.bong/config.json` (a missing script is expected then): first run. Do steps 2 to 8.

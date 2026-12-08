@@ -41,7 +41,7 @@ STANDARD_LABEL_NAMES = frozenset(name for name, _, _ in bong_tracker.STANDARD_LA
 
 # Raised ~10% after the 2026-12-08 audit fixes so clarity and workflow guards do not force unrelated cuts.
 BUDGETS = {
-    "bong-orchestrate": 6600,
+    "bong-orchestrate": 6620,  # Step 7: in herdr mode a set roles.reviewer reviews in its own pane (+20 bytes).
     "setup-bong-skills": 4800,
     "bong-plan": 4600,
     "bong-review": 3300,
@@ -127,7 +127,7 @@ Keep the queue clean so workers only get unambiguous tickets.
 ## Step 1: Preflight
 
 ```bash
-python3 .bong/scripts/bong_flow.py preflight --need 3
+python3 .bong/scripts/bong_flow.py preflight --need 4
 ```
 
 ## Step 2: Classify
@@ -625,12 +625,12 @@ def _self_test_samples() -> list[tuple[str, str, set[str]]]:
         ("oversized file", GOOD_SAMPLE + "Keep the queue clean for every worker.\n" * 80, {"budget"}),
         (
             "first call not preflight",
-            _edit(GOOD_SAMPLE, "bong_flow.py preflight --need 3", "bong_tracker.py verify"),
+            _edit(GOOD_SAMPLE, "bong_flow.py preflight --need 4", "bong_tracker.py verify"),
             {"preflight"},
         ),
         (
             "preflight accepts scripts older than the skill pack",
-            _edit(GOOD_SAMPLE, "preflight --need 3", "preflight --need 2"),
+            _edit(GOOD_SAMPLE, "preflight --need 4", "preflight --need 2"),
             {"preflight"},
         ),
         ("removed config key", GOOD_SAMPLE + "Set `roles.worker.spawn` to `eager` in the config.\n", {"removed-key"}),

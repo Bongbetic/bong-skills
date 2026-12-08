@@ -17,8 +17,13 @@
 
 ## Human escalation (`human_escalation_required: true`)
 
+The scripts enforce this point. Until the user's answer is recorded, `start-ticket` fails with `"stage": "human-decision"`, and `spawn worker`, `ask` (a new brief to the ticket's worker) and `reset-failures` exit 1 with `"status": "human_decision_required"`. `observe` still works.
+
 1. `python3 .bong/scripts/bong_flow.py release-ticket <T> --to blocked --reason "<last failure>"`. Keep the worktree.
-2. Stop and ask the user (question tool): Retry, Release or Abandon.
+2. Take `key` (`escalation-<T>`), `revision` and `question` from the `decision` object of the last `record-failure`, `gate-ticket` `failure`, `escalate` result or refusal, or of the ticket's `resume` row (in a new session; `"approved": true` there means the answer is already recorded). Open it before asking: `python3 .bong/scripts/bong_flow.py decision-open <N> <key> <revision> --question "<question>"` (`.bong/refs/human-decisions.md`).
+3. Stop and ask the user (question tool): Retry, Release or Abandon. Record the answer with `decision-answer <N> <key> <revision> --id <decision-id>`: `--answer approve` for Retry or Release, `--answer reject` for Abandon.
    - Retry: `python3 .bong/scripts/bong_herdr.py reset-failures <T>`, then the Release command, then SKILL step 3.
-   - Release: `python3 .bong/scripts/bong_flow.py release-ticket <T> --to ready-for-agent`, for a later session.
-   - Abandon: the ticket stays `blocked` for the user to decide.
+   - Release: `python3 .bong/scripts/bong_flow.py release-ticket <T> --to ready-for-agent`, for a later session. The failures stay; the approval lets `start-ticket` and the worker run until the next failure, which needs a new decision.
+   - Abandon: the ticket stays `blocked` for the user to decide; the scripts keep refusing it.
+
+The revision covers one escalation only: a new failure, or a reset followed by new failures, gives a new revision and needs a new answer.

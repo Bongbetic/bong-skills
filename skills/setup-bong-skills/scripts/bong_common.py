@@ -23,7 +23,7 @@ try:
 except ImportError:  # Non-POSIX platform: state updates run unlocked.
     fcntl = None
 
-BONG_VERSION = 3
+BONG_VERSION = 4
 DEFAULT_CONFIG_PATH = ".bong/config.json"
 DEFAULT_STATE_PATH = ".bong/state.json"
 DEFAULT_WORKER_TIMEOUT_MS = 1800000
@@ -31,11 +31,34 @@ CONFIG_PLATFORMS = ("github", "gitea", "gitlab")
 CONFIG_RUNTIME_MODES = ("herdr", "subagents", "single")
 # Verified harness flags per role setting. A harness or setting missing here has no flag: the setting is
 # reported as dropped (known harness) or refused (unknown harness), never guessed.
+# Checked against the --help of the interactive command Herdr starts, per CLI version:
+#   claude 2.1.339: --model, --effort
+#   codex 0.174.0: -m, -c key=value (model_reasoning_effort)
+#   pi 1.7.0: --model <pattern>, --thinking <level> (off, minimal, low, medium, high, xhigh, max)
+#   opencode 2.3.2: no model or effort flag on the interactive command (-m exists only under `run` and `mini`),
+#     so both are dropped; a user who needs a flag passes it through extra_args.
+# Recheck an entry before relying on it with another version of that CLI.
 HARNESS_ADAPTERS: dict[str, dict[str, Callable[[str], list[str]]]] = {
     "claude": {"model": lambda v: ["--model", v], "effort": lambda v: ["--effort", v]},
     "codex": {"model": lambda v: ["-m", v], "effort": lambda v: ["-c", f"model_reasoning_effort={v}"]},
-    "opencode": {"model": lambda v: ["-m", v]},
+    "opencode": {},
+    "pi": {"model": lambda v: ["--model", v], "effort": lambda v: ["--thinking", v]},
 }
+# Harnesses whose version flag was checked to print a version and exit without starting a session. Any other
+# harness is never run for its version: an unknown flag could open an interactive session.
+HARNESS_VERSION_ARGS: dict[str, list[str]] = {
+    "claude": ["--version"],
+    "codex": ["--version"],
+    "opencode": ["--version"],
+    "pi": ["--version"],
+}
+HARNESS_VERSION_TIMEOUT_S = 3.0
+# Roles whose panes are tracked like a worker's: recorded before the agent starts, kept on an unconfirmed
+# start, and prompted through attempt tracking (ask, observe, --retry).
+TRACKED_ROLES = ("worker", "reviewer")
+# Roles that may run without their own roles.<name> entry, and the role whose settings they then use.
+INHERITED_ROLES = {"reviewer": "worker"}
+DISPATCH_SCHEMA = 1
 # Machine-readable fields of an unavailable route: the orchestrator asks the user, never substitutes.
 ROUTE_NEXT_ACTION = "ask_user"
 ROUTE_ASK_HINT = (
@@ -563,17 +586,19 @@ class RouteUnavailableError(RuntimeError):
         role: str = "",
         next_action: str = ROUTE_NEXT_ACTION,
         hint: str = ROUTE_ASK_HINT,
+        route: str = "unavailable",
     ) -> None:
         super().__init__(message)
         self.reason = reason
         self.role = role
         self.next_action = next_action
         self.hint = hint
+        self.route = route  # "unconfirmed" when the agent may be running in a kept pane.
 
     def payload(self) -> dict[str, Any]:
         return {
             "error": str(self),
-            "route": "unavailable",
+            "route": self.route,
             "reason": self.reason,
             "role": self.role,
             "next_action": self.next_action,
@@ -595,10 +620,12 @@ def _unmapped_settings(role: dict[str, Any]) -> list[str]:
 
 def _unmapped_message(role: str, kind: str, unmapped: list[str]) -> str:
     settings = " and ".join(unmapped)
+    # Suggest only harnesses that map every unmapped setting (opencode maps none).
+    mapped = [name for name, adapter in HARNESS_ADAPTERS.items() if all(s in adapter for s in unmapped)]
     return (
         f"roles.{role}: harness {kind!r} has no verified flag mapping for {settings}; clear "
         f"{' and '.join(f'roles.{role}.{s}' for s in unmapped)} (extra_args are passed as given) "
-        f"or use one of {', '.join(HARNESS_ADAPTERS)}"
+        f"or use one of {', '.join(mapped)}"
     )
 
 
@@ -668,6 +695,43 @@ def harness_route(role: str, role_cfg: dict[str, Any]) -> dict[str, Any]:
     return route
 
 
+def harness_version(binary: str, timeout_s: float = HARNESS_VERSION_TIMEOUT_S) -> str:
+    """The harness's own version line, or "unknown". Never fails and never starts an agent session.
+
+    Only harnesses in HARNESS_VERSION_ARGS are run, with stdin closed and a short timeout. A missing binary,
+    a non-zero exit, empty output, a timeout or any OS error gives "unknown".
+    """
+    args = HARNESS_VERSION_ARGS.get((binary or "").strip().lower())
+    path = shutil.which(binary) if args and binary else None
+    if not args or not path:
+        return "unknown"
+    try:
+        proc = subprocess.run(
+            [path, *args], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout_s
+        )
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return "unknown"
+    lines = [line.strip() for line in (proc.stdout or "").splitlines() if line.strip()]
+    if proc.returncode != 0 or not lines:
+        return "unknown"
+    return lines[0][:200]
+
+
+def role_settings(config: dict[str, Any], role: str) -> tuple[dict[str, Any] | None, str]:
+    """(settings, source role) for a role. A reviewer without roles.reviewer uses roles.worker.
+
+    settings is None when neither the role nor the role it inherits from is configured.
+    """
+    roles = config.get("roles") if isinstance(config.get("roles"), dict) else {}
+    own = roles.get(role)
+    if isinstance(own, dict):
+        return own, role
+    parent = INHERITED_ROLES.get(role)
+    if parent and role not in roles and isinstance(roles.get(parent), dict):
+        return roles[parent], parent
+    return None, role
+
+
 def _advisor_off(name: str, role: dict[str, Any]) -> bool:
     return name == "advisor" and role.get("enabled") is not True
 
@@ -676,7 +740,11 @@ def resolve_runtime(config: dict[str, Any]) -> dict[str, Any]:
     """What each configured role requests and what takes effect in the configured runtime mode.
 
     Only herdr mode launches a harness and applies agent/model/effort/extra_args. In subagents and single
-    mode every role runs on the host agent's own model.
+    mode every role runs on the host agent's own model. A reviewer without roles.reviewer is listed with
+    inherited true and settings_from roles.worker; its warnings are the worker's and are not repeated. In
+    herdr mode such a reviewer is a host subagent (applied false, runs_on host), and the worker-settings pane
+    used only when the host has no subagents is under fallback_pane. A configured reviewer always reviews in
+    its own pane.
     """
     mode = runtime_mode(config)
     applied = mode == "herdr"
@@ -684,8 +752,45 @@ def resolve_runtime(config: dict[str, Any]) -> dict[str, Any]:
     out: dict[str, Any] = {}
     warnings: list[str] = []
     active: list[dict[str, Any]] = []
-    for name, role in roles.items():
+    entries: list[tuple[str, Any, str]] = [(name, role, name) for name, role in roles.items()]
+    for name in INHERITED_ROLES:
+        settings, source = role_settings(config, name)
+        if settings is not None and source != name:
+            entries.append((name, settings, source))
+    for name, role, source in entries:
         if not isinstance(role, dict):
+            continue
+        if source != name:
+            requested = {
+                "agent": role.get("agent", ""),
+                "model": role.get("model", ""),
+                "effort": role.get("effort", ""),
+                "extra_args": role.get("extra_args", []),
+            }
+            entry = {
+                **requested,
+                "inherited": True,
+                "settings_from": f"roles.{source}",
+                "note": f"roles.{name} is not set; the {name} uses the roles.{source} settings",
+            }
+            if applied:
+                # The review runs in a host reviewer subagent on the host model; the worker's harness runs it
+                # only in the fallback pane, when the host has no subagents. Never shown as what reviews.
+                route = harness_route(source, role)
+                entry.update(
+                    applied=False,
+                    runs_on="host",
+                    fallback_pane={"when": "the host has no subagents", **route},
+                )
+                entry["note"] = (
+                    f"roles.{name} is not set: the review runs in a host reviewer subagent on the host agent's "
+                    f"model; only when the host has no subagents does bong_herdr.py spawn {name} start a pane "
+                    f"with the roles.{source} settings (fallback_pane)"
+                )
+            else:
+                entry.update(applied=False, runs_on="host")
+                entry["note"] += f"; it runs on the host agent's model in {mode} mode"
+            out[name] = entry
             continue
         requested = {
             "agent": role.get("agent", ""),
@@ -712,6 +817,8 @@ def resolve_runtime(config: dict[str, Any]) -> dict[str, Any]:
             continue
         route = harness_route(name, role)
         out[name] = {**requested, "applied": route["route"] == "available", "runs_on": "harness", **route}
+        if name in INHERITED_ROLES:
+            out[name]["note"] = f"the review always runs in a pane started with bong_herdr.py spawn {name}"
         if name == "orchestrator":
             out[name]["note"] = (
                 "applies only to an orchestrator started with bong_herdr.py spawn orchestrator; "
@@ -724,6 +831,9 @@ def resolve_runtime(config: dict[str, Any]) -> dict[str, Any]:
             )
         if route["route"] == "unavailable":
             warnings.append(route["error"])
+    for name in INHERITED_ROLES:
+        if isinstance(out.get(name), dict) and "inherited" not in out[name]:
+            out[name].update(inherited=False, settings_from=f"roles.{name}")
     if not applied:
         agents = sorted({str(role.get("agent") or "").strip().lower() for role in active})
         models = sorted({str(role.get("model") or "").strip() or "(default)" for role in active})
@@ -857,6 +967,21 @@ def worker_handoff_path(repo_root: Path, ticket_id: str | int) -> Path:
 def review_evidence_path(repo_root: Path, ticket_id: str | int) -> Path:
     """Path of the review verdict file a reviewer writes for a ticket."""
     return repo_root / HANDOFFS_DIR / f"ticket-{validate_id(ticket_id)}-review.md"
+
+
+def dispatch_record_path(repo_root: Path, run_id: str, ticket_id: str | int | None = None) -> Path:
+    """Durable record of one dispatch: ticket-<T>-dispatch-<run_id>.json, or dispatch-<run_id>.json without a ticket."""
+    if not re.fullmatch(r"[0-9a-f]{32}", run_id):
+        raise ValueError(f"invalid run id {run_id!r}")
+    stem = f"ticket-{validate_id(ticket_id)}-dispatch" if ticket_id is not None else "dispatch"
+    return repo_root / HANDOFFS_DIR / f"{stem}-{run_id}.json"
+
+
+def write_dispatch_record(repo_root: Path, record: dict[str, Any]) -> Path:
+    """Write a dispatch record. effective.model is "unverified" unless the caller confirmed it; never the request."""
+    path = dispatch_record_path(repo_root, record["run_id"], record.get("ticket"))
+    save_json_atomic(path, {"schema": DISPATCH_SCHEMA, **record})
+    return path
 
 
 def _parse_rules_line(line: str, problems: list[str]) -> dict[str, str] | None:

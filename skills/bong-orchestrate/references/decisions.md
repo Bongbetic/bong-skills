@@ -12,4 +12,10 @@ For an external `needs-human` step, use `human-<T>` and a hash of the exact inst
 
 ## Recover native workers
 
-In subagent mode, record the stable host run ID, ticket and worktree as soon as the host returns an ID, in `.bong/handoffs/ticket-<T>-host.json` in the main checkout. On timeout or resume, recover that attempt and wait or inspect its result through the host when supported. In single mode inspect the worktree and prior handoff before continuing. If a handle is missing, reconcile host state and the worktree. A clean tree alone cannot establish that its writer stopped. When ownership is uncertain, pause for user intervention before retrying or gating. Herdr mode follows `references/herdr.md`.
+Every dispatch has one durable record, `.bong/handoffs/ticket-<T>-dispatch-<run_id>.json` in the main checkout. In Herdr mode `spawn` writes it (`references/herdr.md`). For a host subagent (subagent mode, or a reviewer subagent in any mode; in `herdr` mode only without `roles.reviewer`), write it as soon as the host returns an ID (`--role reviewer` for a review subagent):
+
+```bash
+python3 .bong/scripts/bong_herdr.py record-host-run <T> --role worker --host-run-id <id> --cwd <worktree_path>
+```
+
+Add `--reported-model <model>` only when the subagent itself said which model it runs; it is stored as `effective.reported_model`, not verified, and `effective.model` stays `unverified`. Never pass the configured model there. On timeout or resume, find the ticket's latest `ticket-<T>-dispatch-*.json` and recover that attempt and wait or inspect its result through the host when supported. In single mode inspect the worktree and prior handoff before continuing. If a handle is missing, reconcile host state and the worktree. A clean tree alone cannot establish that its writer stopped. When ownership is uncertain, pause for user intervention before retrying or gating. Herdr mode follows `references/herdr.md`.

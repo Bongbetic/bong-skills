@@ -1135,6 +1135,8 @@ def resume(config: dict[str, Any], repo_root: Path, parent: int, state_path: str
         }
         if row["action"] == "review":
             row.update(facts["review_inputs"])
+        if decision := bong_herdr.human_decision(config, state_data, number):
+            row["decision"] = {**bong_herdr.decision_fields(decision), "approved": decision["approved"]}
         if facts["landed"] and not facts["landed_evidence_ok"]:
             row["note"] = LANDED_NOTE
         rows.append(row)
@@ -1188,6 +1190,20 @@ def start_ticket(
     if parsed["errors"]:
         return {"status": "fail", "ticket": ticket, "parent": parent, "reason": _first_rules_error(parsed)}
     applied = _applying_must(parsed, touches)
+    decision = bong_herdr.human_decision(config, load_state(state_path, repo_root), ticket)
+    if decision is not None and not decision["approved"]:
+        return {
+            "status": "fail",
+            "ticket": ticket,
+            "parent": parent,
+            "stage": "human-decision",
+            "reason": (
+                f"ticket #{ticket} {decision['reason']}; a human must decide (Retry, Release or Abandon) before "
+                f"a worker starts. Open decision {decision['key']} revision {decision['revision']} with "
+                "decision-open, ask the user and record the answer; approve lets start-ticket continue"
+            ),
+            "decision": bong_herdr.decision_fields(decision),
+        }
 
     bong_worktree.prepare_spec(str(parent), None, config_path, repo_root)
     try:

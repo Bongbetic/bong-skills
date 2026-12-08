@@ -504,11 +504,13 @@ class TestResolveRuntime(unittest.TestCase):
             },
         )
         researcher = runtime["roles"]["researcher"]
-        self.assertEqual((researcher["flags"], researcher["dropped"]), (["-m", "sonnet-4"], ["effort"]))
-        self.assertIn(
-            "roles.researcher: harness 'opencode' has no flag for effort; effort 'high' is not applied",
-            runtime["warnings"],
-        )
+        # opencode 2.3.2 has no model or effort flag on its interactive command: both are dropped, not guessed.
+        self.assertEqual((researcher["flags"], researcher["dropped"]), ([], ["model", "effort"]))
+        for setting, value in (("model", "sonnet-4"), ("effort", "high")):
+            self.assertIn(
+                f"roles.researcher: harness 'opencode' has no flag for {setting}; {setting} {value!r} is not applied",
+                runtime["warnings"],
+            )
 
     def test_herdr_mode_reports_a_missing_binary_as_unavailable(self) -> None:
         runtime = self.resolve(self.config("herdr"), {"claude"})
@@ -571,11 +573,11 @@ class TestResolveRuntime(unittest.TestCase):
     def test_non_herdr_mode_warns_that_herdr_would_refuse_unknown_harness_settings(self) -> None:
         for mode in ("subagents", "single"):
             config = self.config(mode)
-            for name in ("orchestrator", "worker", "researcher"):
+            for name in ("orchestrator", "worker", "reviewer", "researcher"):
                 config["roles"][name].update(agent="gemini", model="gemini-3", effort="")
             with self.subTest(mode=mode):
                 warnings = self.resolve(config, set(), herdr_env="")["warnings"]
-                self.assertEqual(len(warnings), 3, warnings)
+                self.assertEqual(len(warnings), 4, warnings)
                 self.assertTrue(
                     warnings[1].startswith("roles.worker: harness 'gemini' has no verified flag mapping for model;")
                 )
@@ -635,7 +637,7 @@ class TestCommonArgs(unittest.TestCase):
         return parser
 
     def test_version_constant(self) -> None:
-        self.assertEqual(bong_common.BONG_VERSION, 3)
+        self.assertEqual(bong_common.BONG_VERSION, 4)
 
     def test_pretty_flag(self) -> None:
         self.assertTrue(self.make_parser().parse_args(["--pretty"]).pretty)

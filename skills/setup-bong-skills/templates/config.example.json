@@ -29,6 +29,12 @@
       "effort": "medium",
       "extra_args": []
     },
+    "reviewer": {
+      "agent": "claude",
+      "model": "",
+      "effort": "high",
+      "extra_args": []
+    },
     "researcher": {
       "agent": "claude",
       "model": "",

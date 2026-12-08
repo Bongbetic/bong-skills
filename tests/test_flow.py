@@ -544,7 +544,7 @@ class TestPreflightTools(FlowRepoTestCase):
             (orchestrator["flags"], orchestrator["binary_on_path"], orchestrator["route"]), (["--effort", "high"], True, "available")
         )
         researcher = runtime["roles"]["researcher"]
-        self.assertEqual((researcher["flags"], researcher["dropped"]), (["-m", "sonnet-4"], ["effort"]))
+        self.assertEqual((researcher["flags"], researcher["dropped"]), ([], ["model", "effort"]))
         worker = runtime["roles"]["worker"]
         self.assertEqual(
             (worker["binary"], worker["binary_on_path"], worker["route"], worker["reason"], worker["applied"]),
@@ -553,6 +553,9 @@ class TestPreflightTools(FlowRepoTestCase):
         self.assertIn("roles.worker: harness binary 'codex' is not on PATH; Herdr cannot start it", out["warnings"])
         self.assertIn(
             "roles.researcher: harness 'opencode' has no flag for effort; effort 'medium' is not applied", out["warnings"]
+        )
+        self.assertIn(
+            "roles.researcher: harness 'opencode' has no flag for model; model 'sonnet-4' is not applied", out["warnings"]
         )
 
     def test_runtime_in_subagents_mode_marks_roles_not_applied_and_warns_on_differing_roles(self) -> None:
@@ -2920,6 +2923,73 @@ class TestCli(unittest.TestCase):
         proc = subprocess.run([sys.executable, str(script), "--help"], capture_output=True, text=True)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("preflight", proc.stdout)
+
+
+class TestStartTicketFailureCap(FlowRepoTestCase):
+    """escalation.md Human escalation: start-ticket refuses past the cap until the user's answer is recorded."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.config = bong_common.load_config(".bong/config.json", repo_root=self.repo)
+        self.tracker.add(make_issue(301, ["ticket", "ready-for-agent"], issue_body()))
+
+    def fail(self, count: int) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for i in range(count):
+            out = bong_herdr.record_failure(self.config, "301", f"checks: fail {i}", repo_root=self.repo)
+        return out
+
+    def decide(self, decision: dict[str, Any], answer: str) -> None:
+        opened = self._json(self._cli(
+            ["decision-open", "42", decision["key"], decision["revision"], "--question", decision["question"]]
+        ))
+        answered = self._cli([
+            "decision-answer", "42", decision["key"], decision["revision"],
+            "--id", opened["decision"]["id"], "--answer", answer,
+        ])
+        self.assertEqual(answered.exit_code, 0, answered.stderr)
+
+    def start(self) -> tuple[int, dict[str, Any]]:
+        result = self._cli(["start-ticket", "42", "301"])
+        return result.exit_code, self._json(result)
+
+    def test_refused_at_the_cap_before_any_write(self) -> None:
+        decision = self.fail(4)["decision"]
+        code, out = self.start()
+        self.assertEqual((code, out["status"], out["stage"]), (1, "fail", "human-decision"))
+        self.assertEqual(out["decision"], decision)
+        self.assertFalse((self.repo / ".bong" / "worktrees" / "ticket-301").exists())
+        self.assertEqual(self.tracker.state_calls, [])
+
+    def test_release_with_a_recorded_approval_starts(self) -> None:
+        self.decide(self.fail(4)["decision"], "approve")
+        code, out = self.start()
+        self.assertEqual((code, out["status"]), (0, "ok"), out)
+
+    def test_abandon_rejection_keeps_refusing(self) -> None:
+        self.decide(self.fail(4)["decision"], "reject")
+        self.assertEqual(self.start()[1]["stage"], "human-decision")
+
+    def test_retry_reset_needs_the_approval_then_starts(self) -> None:
+        decision = self.fail(4)["decision"]
+        refused = run_cli(bong_herdr, ["reset-failures", "301"])
+        self.assertEqual(refused.exit_code, 1)
+        self.assertEqual(json.loads(refused.stderr)["status"], "human_decision_required")
+        self.decide(decision, "approve")
+        self.assertEqual(run_cli(bong_herdr, ["reset-failures", "301"]).exit_code, 0)
+        self.assertEqual(self.start()[1]["status"], "ok")
+
+    def test_resume_row_carries_the_decision_at_the_cap(self) -> None:
+        decision = self.fail(4)["decision"]
+        [row] = [r for r in self._json(self._cli(["resume", "--parent", "42"]))["tickets"] if r["number"] == 301]
+        self.assertEqual(row["decision"], {**decision, "approved": False})
+        self.decide(decision, "approve")
+        [row] = [r for r in self._json(self._cli(["resume", "--parent", "42"]))["tickets"] if r["number"] == 301]
+        self.assertTrue(row["decision"]["approved"])
+
+    def test_below_the_cap_starts(self) -> None:
+        self.assertNotIn("decision", self.fail(3))
+        self.assertEqual(self.start()[1]["status"], "ok")
 
 
 if __name__ == "__main__":

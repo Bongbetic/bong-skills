@@ -5,7 +5,7 @@ description: Use when a ticket branch passed its gate and needs an independent r
 
 Review in a fresh context independent of the author. Change only the verdict file. Never ask the user.
 
-1. Run `python3 .bong/scripts/bong_flow.py preflight --need 3`. On failure, tell the caller to run `setup-bong-skills`.
+1. Run `python3 .bong/scripts/bong_flow.py preflight --need 4`. On failure, tell the caller to run `setup-bong-skills`.
 
 2. Inputs: parent `<N>`, ticket `<T>`, plus `head_sha`, `review_path`, `review_rules`, `review_context` from `gate-ticket`. If invoked directly (e.g. `single` mode) without them, read `head_sha`, `rules`, `review_context`, and `brief.body` (`Parent: #N`) from `.bong/handoffs/ticket-<T>-checks.json` and default `review_path` to `.bong/handoffs/ticket-<T>-review.md`. Stop if `git rev-parse bong/ticket-<T>` differs from `head_sha`; request a new gate. Plain diff: use changed paths as Touches, read main-checkout docs, report in chat.
 
