@@ -80,6 +80,7 @@ All notable changes to bong-skills are listed here. The format follows [Keep a C
 - `ask` reports `blocked` when the agent stops at a dialog after the prompt.
 - A failed start or prompt of the Advisor during `bong_herdr.py escalate` returns status `error` (exit 1) and counts as an unanswered consultation; a setup error, such as Herdr not running or a pane name in use, counts nothing.
 - `ticket-view` and every command that reads one issue no longer pass `--comments` together with `--json` on GitHub and Gitea; `gh` 2.106 and `gt` 2.0 refuse that pair, so `start-ticket` failed on a real tracker. Found by the end-to-end run (T23).
+- `land-ticket` and `ticket-close --verified` say "has a failing rule:<ID> result; fix the rule break, then rerun gate-ticket" when a rule check failed at the gate, and keep "the rules changed after the gate ran" for a rule that has no result. Found by the end-to-end run (T23).
 
 ### Upgrade notes
 

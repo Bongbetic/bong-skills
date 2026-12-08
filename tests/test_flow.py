@@ -1913,6 +1913,62 @@ class TestRuleEvidence(FlowRepoTestCase):
         )
         self.assertNotIn("src/a.py", self._spec_files())
 
+    def _write_rule_results(self, ticket: int, results: list[dict[str, Any]]) -> None:
+        path = bong_common.checks_evidence_path(self.repo, ticket)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"ticket": ticket, "results": results}), encoding="utf-8")
+
+    def test_failed_rule_result_asks_for_a_fix_not_a_rerun_only(self) -> None:
+        self._write_rule_results(415, [{"name": "rule:R1", "cmd": "make lint", "exit": 1, "tail": "E501"}])
+        problems = bong_flow._rule_result_problems(self.repo, 415, [{"id": "R1", "check": "make lint"}])
+        self.assertEqual(
+            problems,
+            [
+                "checks file .bong/handoffs/ticket-415-checks.json has a failing rule:R1 result; "
+                "fix the rule break, then rerun gate-ticket"
+            ],
+        )
+
+    def test_failed_rule_results_keep_the_order_of_the_applied_rules(self) -> None:
+        self._write_rule_results(
+            416,
+            [
+                {"name": "rule:R3", "cmd": "make fmt", "exit": 2, "tail": ""},
+                {"name": "rule:R2", "cmd": "make test", "exit": 0, "tail": ""},
+                {"name": "rule:R1", "cmd": "make lint", "exit": 1, "tail": ""},
+            ],
+        )
+        applied = [
+            {"id": "R1", "check": "make lint"},
+            {"id": "R2", "check": "make test"},
+            {"id": "R3", "check": "make fmt"},
+        ]
+        self.assertEqual(
+            bong_flow._rule_result_problems(self.repo, 416, applied),
+            [
+                "checks file .bong/handoffs/ticket-416-checks.json has a failing rule:R1 result; "
+                "fix the rule break, then rerun gate-ticket",
+                "checks file .bong/handoffs/ticket-416-checks.json has a failing rule:R3 result; "
+                "fix the rule break, then rerun gate-ticket",
+            ],
+        )
+
+    def test_planted_violation_at_the_gate_is_reported_as_a_failing_result(self) -> None:
+        self._write_rules(rules_doc(RULE_FORBIDDEN))
+        self.tracker.add(make_issue(417, ["ticket", "in-progress"], issue_body(touches="src/**, forbidden.txt")))
+        wt = self._ticket(417, "forbidden.txt", "secret\n")
+        self.assertEqual(self._cli(["gate-ticket", "42", "417"]).exit_code, 1)
+        self._write_review(417, "PASS", self._head(wt), "Rules: R3 ok")
+        out = self._json(self._cli(["land-ticket", "42", "417"]))
+        self.assertEqual(out["status"], "refused")
+        self.assertIn(
+            "checks file .bong/handoffs/ticket-417-checks.json has a failing rule:R3 result; "
+            "fix the rule break, then rerun gate-ticket",
+            out["problems"],
+        )
+        self.assertFalse(any("rules changed after the gate ran" in p for p in out["problems"]), out["problems"])
+        self.assertNotIn("forbidden.txt", self._spec_files())
+
     def test_file_without_a_rules_section_changes_nothing(self) -> None:
         self._write_rules("# Project Rules\n\n## 1. Overview\n\n- R1 [must] not a rule here\n")
         self.tracker.add(make_issue(443, ["ticket", "ready-for-agent"], issue_body()))

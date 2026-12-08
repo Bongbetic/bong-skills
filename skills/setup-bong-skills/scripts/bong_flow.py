@@ -411,8 +411,8 @@ def _failed_rule_ids(failed: list[dict[str, Any]]) -> list[str]:
     return [item["name"][len("rule:"):] for item in failed if item["name"].startswith("rule:")]
 
 
-def _passed_check_names(repo_root: Path, ticket: int) -> set[str] | None:
-    """Names of the passing results in a ticket's checks evidence; None when that file cannot be read."""
+def _check_exit_codes(repo_root: Path, ticket: int) -> dict[str, list[Any]] | None:
+    """Exit codes of each named result in a ticket's checks evidence; None when that file cannot be read."""
     try:
         record = json.loads(checks_evidence_path(repo_root, ticket).read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -420,22 +420,34 @@ def _passed_check_names(repo_root: Path, ticket: int) -> set[str] | None:
     results = record.get("results") if isinstance(record, dict) else None
     if not isinstance(results, list):
         return None
-    return {item.get("name") for item in results if isinstance(item, dict) and item.get("exit") == 0}
+    codes: dict[str, list[Any]] = {}
+    for item in results:
+        if isinstance(item, dict):
+            codes.setdefault(item.get("name"), []).append(item.get("exit"))
+    return codes
 
 
 def _rule_result_problems(repo_root: Path, ticket: int, applied: list[dict[str, Any]]) -> list[str]:
-    """A must rule with a check needs a passing rule:<id> result. A rule added after the gate has none."""
+    """A must rule with a check needs a passing rule:<id> result. No result means the rule was added after the
+    gate; a result that did not exit 0 means the gate ran it and it failed, so the rule break needs fixing."""
     checked = [rule["id"] for rule in applied if rule["check"]]
-    passed = _passed_check_names(repo_root, ticket) if checked else set()
-    if passed is None:
+    codes = _check_exit_codes(repo_root, ticket) if checked else {}
+    if codes is None:
         return []  # evidence_problems already reports an unreadable checks file
     name = f"{HANDOFFS_DIR}/{checks_evidence_path(repo_root, ticket).name}"
-    return [
-        f"checks file {name} has no passing rule:{rule_id} result; the rules changed after the gate ran, "
-        "rerun gate-ticket"
-        for rule_id in checked
-        if f"rule:{rule_id}" not in passed
-    ]
+    problems = []
+    for rule_id in checked:
+        exits = codes.get(f"rule:{rule_id}")
+        if exits is None:
+            problems.append(
+                f"checks file {name} has no passing rule:{rule_id} result; the rules changed after the gate ran, "
+                "rerun gate-ticket"
+            )
+        elif 0 not in exits:
+            problems.append(
+                f"checks file {name} has a failing rule:{rule_id} result; fix the rule break, then rerun gate-ticket"
+            )
+    return problems
 
 
 def _checks_need_gate(
