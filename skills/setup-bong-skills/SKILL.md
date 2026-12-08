@@ -14,7 +14,7 @@ python3 .bong/scripts/bong_flow.py preflight --need 3
 - No `.bong/config.json` (a missing script is expected then): first run. Do steps 2 to 8.
 - `.bong/config.json` exists, and the script is missing or `version` fails: upgrade (last section). No interview.
 - `status` is `ok`: report checks and warnings, ask what to change, and change only that.
-- Another check fails (`remote`, `auth`, `herdr`, `config`, `rules`): give the exact fix and rerun; for `herdr`, also offer `subagents`. E.g. `gh`, `gt`, `glab` `auth login`; start inside Herdr. For `remote`, ask before any `git remote` change.
+- Another check fails (`tools`, `remote`, `auth`, `herdr`, `config`, `rules`): give the exact fix and rerun; for `tools`, give install guidance from `detail`; for `herdr`, also offer `subagents`. E.g. `gh`, `gt`, `glab` `auth login`; start inside Herdr. For `remote`, ask before any `git remote` change.
 
 ## 2. Detect before asking
 
@@ -56,4 +56,4 @@ Ask whether to commit the scaffolded files, saying why: ticket worktrees are cut
 
 ## Upgrade
 
-Repeat step 6, items 1 and 2, then run `python3 .bong/scripts/bong_tracker.py ensure-labels`. Add keys that `config.example.json` has and `.bong/config.json` lacks, keeping existing values. Ensure all `.gitignore` entries from step 6 item 6 are present. Never overwrite `docs/rules.md` or `docs/principles.md`; if `docs/rules.md` has no `Rules` section, offer the template's `Rules` section. Run step 7's preflight until `ok`, then ask whether to commit (step 8).
+Repeat step 6, items 1 and 2, then run `python3 .bong/scripts/bong_tracker.py ensure-labels`. Keep existing `.bong/config.json` values; add only behavior-preserving missing keys (`runtime.worker_timeout_ms`, `runtime.check_timeout_s`, `roles.advisor.enabled: false`). Never blindly copy `runtime.mode`, `context7.enabled`, or `remote.branch` from `config.example.json`: preserve effective defaults (`subagents`, `false`, omit/ask) or confirm with the user first. Ensure all `.gitignore` entries from step 6 item 6 are present. Never overwrite `docs/rules.md` or `docs/principles.md`; if `docs/rules.md` has no `Rules` section, offer the template's `Rules` section. Run step 7's preflight until `ok`, then ask whether to commit (step 8).

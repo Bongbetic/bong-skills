@@ -113,6 +113,7 @@ class FakeTracker:
         self.close_comments: dict[int, str] = {}
         self.fail_close: set[int] = set()
         self.close_parents: list[Any] = []
+        self.close_config_paths: list[str] = []
         self.state_error: Exception | None = None
         self.label_errors: dict[int, str] = {}
 
@@ -155,9 +156,11 @@ class FakeTracker:
         verified: bool,
         comment_text: str = "",
         parent: Any = None,
+        config_path: str = bong_common.DEFAULT_CONFIG_PATH,
     ) -> dict[str, Any]:
         number = self._id(ticket_id)
         self.close_parents.append(parent)
+        self.close_config_paths.append(config_path)
         if number in self.fail_close:
             raise RuntimeError(f"close of #{number} refused by the tracker")
         self.closed.append(number)
@@ -539,11 +542,12 @@ class TestPreflightTools(FlowRepoTestCase):
 
 
 ACTION_TABLE: list[tuple[str, dict[str, Any], str]] = [
-    ("needs-human", {}, "human"),
+    ("needs-human", {"blockers_closed": True}, "human"),
+    ("needs-human", {"blockers_closed": False}, "wait"),
     ("needs-grilling", {}, "human"),
     ("blocked", {}, "human"),
     ("none", {}, "human"),
-    ("needs-human", {"merged": True}, "human"),
+    ("needs-human", {"blockers_closed": True, "merged": True}, "human"),
     ("in-review", {"merged": True}, "close"),
     ("in-review", {"evidence_ok": True}, "land"),
     ("in-review", {"review_blocked": True}, "dispatch"),
@@ -1272,7 +1276,8 @@ class TestGateTicket(FlowRepoTestCase):
         out = self._json(result)
         self.assertEqual(out["stage"], "worktree")
         self.assertIn("start-ticket", out["reason"])
-        self.assertEqual(out["failure"]["consecutive_failures"], 1)
+        self.assertNotIn("failure", out)
+        self.assertNotIn("305", self._state_file().get("tickets", {}))
         self.assertEqual(self.tracker.state_calls, [])
 
     def test_issue_without_touches_fails_with_touches_stage(self) -> None:
@@ -2762,6 +2767,77 @@ class TestHardeningStep5(FlowRepoTestCase):
             "remote.branch is empty",
         ):
             self.assertTrue(any(expected in w for w in out["warnings"]), out["warnings"])
+
+    def test_gate_non_worker_stages_do_not_record_worker_failures(self) -> None:
+        # 1. Missing worktree
+        self.tracker.add(make_issue(711, ["ticket", "in-progress"], issue_body(touches="src/**")))
+        out = self._json(self._cli(["gate-ticket", "42", "711"]))
+        self.assertEqual((out["status"], out["stage"]), ("fail", "worktree"))
+        self.assertNotIn("failure", out)
+
+        # 2. Detached worktree
+        self.tracker.add(make_issue(712, ["ticket", "in-progress"], issue_body(touches="src/**")))
+        wt = self._ticket(712, "src/a.py")
+        self._git(wt, "checkout", "--detach")
+        self._commit(wt, "src/b.py", "b = 2\n", "detached")
+        out = self._json(self._cli(["gate-ticket", "42", "712"]))
+        self.assertEqual((out["status"], out["stage"]), ("fail", "worktree"))
+        self.assertNotIn("failure", out)
+
+        # 3. Empty issue Touches
+        self.tracker.add(make_issue(713, ["ticket", "in-progress"], "Parent: #42\n\nNo touches here.\n"))
+        self._ticket(713, "src/a.py")
+        out = self._json(self._cli(["gate-ticket", "42", "713"]))
+        self.assertEqual((out["status"], out["stage"]), ("fail", "touches"))
+        self.assertNotIn("failure", out)
+
+        # 4. Broken docs/rules.md
+        self._write_rules(rules_doc("- R3 [must] One", "- R3 [must] Two"))
+        self.tracker.add(make_issue(714, ["ticket", "in-progress"], issue_body(touches="src/**")))
+        self._ticket(714, "src/a.py")
+        out = self._json(self._cli(["gate-ticket", "42", "714"]))
+        self.assertEqual((out["status"], out["stage"]), ("fail", "rules"))
+        self.assertNotIn("failure", out)
+        self._write_rules(rules_doc())
+
+        # 5. Every configured check is none and ticket has no Verification
+        self._write_checks({"lint": "none", "test": "none"})
+        self.tracker.add(make_issue(715, ["ticket", "in-progress"], issue_body(verification="none")))
+        self._ticket(715, "src/a.py")
+        out = self._json(self._cli(["gate-ticket", "42", "715"]))
+        self.assertEqual((out["status"], out["stage"]), ("fail", "checks"))
+        self.assertEqual(out["reason"], bong_flow.GATE_NO_RUN_REASON)
+        self.assertNotIn("failure", out)
+
+        tickets_state = self._state_file().get("tickets", {})
+        for tid in ("711", "712", "713", "714", "715"):
+            self.assertNotIn(tid, tickets_state)
+
+    def test_resume_waits_on_blocked_needs_human_ticket_and_surfaces_when_unblocked(self) -> None:
+        blocker = make_issue(720, ["ticket", "in-progress"], issue_body(touches="src/a/**"))
+        human_body = issue_body(touches="src/b/**").replace("Blocked by: none", "Blocked by: #720")
+        human = make_issue(721, ["ticket", "needs-human"], human_body)
+        self.tracker.add(blocker, human)
+        rows = {row["number"]: row for row in self._json(self._cli(["resume", "--parent", "42"]))["tickets"]}
+        self.assertEqual(rows[721]["action"], "wait")
+
+        blocker["state"] = "CLOSED"
+        rows = {row["number"]: row for row in self._json(self._cli(["resume", "--parent", "42"]))["tickets"]}
+        self.assertEqual(rows[721]["action"], "human")
+
+    def test_close_wave_forwards_custom_config_path_to_ticket_close(self) -> None:
+        custom_cfg = ".bong/custom-config.json"
+        (self.repo / custom_cfg).write_text(config_text(PASS_CMD), encoding="utf-8")
+        self.tracker.add(make_issue(730, ["ticket", "in-progress"], issue_body(touches="src/**")))
+        self._ticket(730, "src/a.py")
+        gate = self._json(self._cli(["--config", custom_cfg, "gate-ticket", "42", "730"]))
+        self.assertEqual(gate["status"], "pass")
+        self._write_review(730, "PASS", gate["head_sha"])
+        land = self._json(self._cli(["--config", custom_cfg, "land-ticket", "42", "730"]))
+        self.assertEqual(land["status"], "merged")
+        closed = self._cli(["--config", custom_cfg, "close-wave", "42", "730"])
+        self.assertEqual(closed.exit_code, 0, closed.stderr)
+        self.assertEqual(self.tracker.close_config_paths, [custom_cfg])
 
 
 class TestCli(unittest.TestCase):

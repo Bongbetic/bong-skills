@@ -135,7 +135,43 @@ class TestTrackerLogic(unittest.TestCase):
 
         with mock.patch.object(bong_tracker, "run_cmd", return_value=_done([], cfg["remote"]["url"])):
             self.assertEqual(bong_tracker.verify_remote_lock(cfg)["normalized_origin"], "git.example:8443/bongbetic/subgroup/demo")
-            cfg["remote"]["repo"] = "subgroup/demo"
+            cfg["remote"]["repo"] = "Bongbetic/other"
+            with self.assertRaisesRegex(RuntimeError, "remote.repo"):
+                bong_tracker.verify_remote_lock(cfg)
+            cfg["remote"].update(repo="subgroup/demo", url="")
+            with self.assertRaisesRegex(RuntimeError, "remote.repo"):
+                bong_tracker.verify_remote_lock(cfg)
+
+    def test_verify_remote_lock_subpath_host_for_gitea_and_gitlab_only(self) -> None:
+        gitea_url = "https://git.example/gitea/owner/repo.git"
+        cfg = self._config("gitea")
+        cfg["remote"].update(repo="owner/repo", url=gitea_url)
+        with mock.patch.object(bong_tracker, "run_cmd", return_value=_done([], gitea_url + "\n")):
+            self.assertEqual(bong_tracker.verify_remote_lock(cfg)["repo"], "owner/repo")
+            for bad_repo in ("other/repo", "ner/repo", "repo"):
+                with self.subTest(platform="gitea", bad_repo=bad_repo):
+                    cfg["remote"]["repo"] = bad_repo
+                    with self.assertRaisesRegex(RuntimeError, "remote.repo"):
+                        bong_tracker.verify_remote_lock(cfg)
+            cfg["remote"].update(repo="owner/repo", url="")
+            with self.assertRaisesRegex(RuntimeError, "remote.repo"):
+                bong_tracker.verify_remote_lock(cfg)
+
+        gitlab_url = "https://git.example/gitlab/group/project.git"
+        cfg = self._config("gitlab")
+        cfg["remote"].update(repo="group/project", url=gitlab_url)
+        with mock.patch.object(bong_tracker, "run_cmd", return_value=_done([], gitlab_url + "\n")):
+            self.assertEqual(bong_tracker.verify_remote_lock(cfg)["repo"], "group/project")
+            for bad_repo in ("other/project", "roup/project", "project"):
+                with self.subTest(platform="gitlab", bad_repo=bad_repo):
+                    cfg["remote"]["repo"] = bad_repo
+                    with self.assertRaisesRegex(RuntimeError, "remote.repo"):
+                        bong_tracker.verify_remote_lock(cfg)
+
+        gh_subpath = "https://github.com/prefix/owner/repo.git"
+        cfg = self._config("github")
+        cfg["remote"].update(repo="owner/repo", url=gh_subpath)
+        with mock.patch.object(bong_tracker, "run_cmd", return_value=_done([], gh_subpath + "\n")):
             with self.assertRaisesRegex(RuntimeError, "remote.repo"):
                 bong_tracker.verify_remote_lock(cfg)
 
@@ -1422,11 +1458,34 @@ class TestFinishSpec(unittest.TestCase):
             return fake(cmd, cwd=cwd, input_text=input_text, check=check)
 
         with mock.patch.object(bong_tracker, "run_cmd", new=run):
-            result = bong_tracker.finish_spec(tracker_config("github"), repo, 1)
+            # Even with an approved decision in state, omitting --approval must refuse with no writes.
+            refused = bong_tracker.finish_spec(tracker_config("github"), repo, 1)
+            self.assertEqual(refused["status"], "refused")
+            self.assertEqual(_writes(fake.calls), [])
+            result = bong_tracker.finish_spec(tracker_config("github"), repo, 1, approval=revision)
         self.assertEqual(result["status"], "ok")
         self.assertEqual(REAL_RUN_CMD(["git", "rev-parse", "refs/heads/bong/spec-1"], cwd=remote).stdout.strip(), head)
         self.assertEqual(REAL_RUN_CMD(["git", "rev-parse", "@{upstream}"], cwd=repo).stdout.strip(), head)
         self.assertNotEqual(REAL_RUN_CMD(["git", "rev-parse", "HEAD"], cwd=repo).stdout.strip(), head)
+
+    def test_bare_finish_spec_refuses_without_approval_and_rejects_conflicting_flags(self) -> None:
+        repo = self._repo()
+        fake = FinishFake(CLOSED_CHILDREN, PARENT_VIEWS)
+        result = self._finish(fake, repo=repo)
+        self.assertEqual(result["status"], "refused")
+        self.assertIn("--no-approval", result["reason"])
+        self.assertEqual(_writes(fake.calls), [])
+
+        with self.assertRaisesRegex(ValueError, "Cannot combine --approval with --no-approval"):
+            self._finish(fake, repo=repo, approval="abc", no_approval=True)
+        with mock.patch.object(bong_tracker, "find_repo_root", return_value=repo):
+            cli_bare = run_tracker(tracker_config("github"), fake, ["finish-spec", "1"])
+        self.assertEqual(cli_bare.exit_code, 1)
+        self.assertEqual(json.loads(cli_bare.stdout)["status"], "refused")
+        self.assertEqual(_writes(fake.calls), [])
+
+        cli_conflict = run_cli(bong_tracker, ["finish-spec", "1", "--approval", "abc", "--no-approval"])
+        self.assertEqual(cli_conflict.exit_code, 2)
 
     def test_spec_branch_with_no_commits_ahead_is_refused(self) -> None:
         fake = FinishFake(CLOSED_CHILDREN, PARENT_VIEWS)
@@ -1457,15 +1516,19 @@ class TestFinishSpec(unittest.TestCase):
             bong_tracker.finish_spec(config, self._repo(1), "1")
 
     def test_failed_push_stops_before_pull_request_and_label(self) -> None:
+        repo = self._repo()
+        head = _rev(repo, "bong/spec-1")
         fake = FinishFake(CLOSED_CHILDREN, PARENT_VIEWS, push_fails=True)
         with self.assertRaisesRegex(RuntimeError, "git push"):
-            self._finish(fake)
-        self.assertEqual(_writes(fake.calls), [["git", "push", "-u", "origin", "bong/spec-1"]])
+            self._finish(fake, repo=repo, no_approval=True)
+        self.assertEqual(_writes(fake.calls), [pinned_push(head)])
         self.assertEqual(fake.bodies, [])
 
     def test_happy_path_pushes_creates_labels_then_comments(self) -> None:
+        repo = self._repo()
+        head = _rev(repo, "bong/spec-1")
         fake = FinishFake(CLOSED_CHILDREN, PARENT_VIEWS)
-        result = self._finish(fake)
+        result = self._finish(fake, repo=repo, no_approval=True)
         self.assertEqual(
             result,
             {
@@ -1485,7 +1548,7 @@ class TestFinishSpec(unittest.TestCase):
         self.assertEqual(
             writes,
             [
-                ["git", "push", "-u", "origin", "bong/spec-1"],
+                pinned_push(head),
                 ["gh", "pr", "create", "--base", "main", "--head", "bong/spec-1", "--title", "Auth spec", "--body-file", body_path, "-R", "Bongbetic/demo"],
                 ["gh", "issue", "edit", "1", "--add-label", "awaiting-merge", "-R", "Bongbetic/demo"],
                 ["gh", "issue", "comment", "1", "--body-file", "-", "-R", "Bongbetic/demo"],
@@ -1502,7 +1565,7 @@ class TestFinishSpec(unittest.TestCase):
         for message in ('a pull request already exists for "bong/spec-1"', "Pull request ALREADY EXISTS"):
             with self.subTest(message=message):
                 fake = FinishFake(CLOSED_CHILDREN, PARENT_VIEWS, create_rc=1, create_stdout="", create_stderr=message)
-                result = self._finish(fake)
+                result = self._finish(fake, no_approval=True)
                 self.assertEqual(result["status"], "ok")
                 self.assertEqual(result["pr"], "exists")
                 self.assertIn(["gh", "issue", "edit", "1", "--add-label", "awaiting-merge", "-R", "Bongbetic/demo"], fake.calls)
@@ -1512,13 +1575,13 @@ class TestFinishSpec(unittest.TestCase):
     def test_other_create_failure_stops_before_label_and_comment(self) -> None:
         fake = FinishFake(CLOSED_CHILDREN, PARENT_VIEWS, create_rc=1, create_stdout="", create_stderr="HTTP 422: no commits")
         with self.assertRaisesRegex(RuntimeError, "HTTP 422"):
-            self._finish(fake)
-        self.assertEqual([cmd[1:3] for cmd in _writes(fake.calls)], [["push", "-u"], ["pr", "create"]])
+            self._finish(fake, no_approval=True)
+        self.assertEqual([cmd[1:3] for cmd in _writes(fake.calls)], [["push", "--no-follow-tags"], ["pr", "create"]])
         self.assertEqual(fake.comments, [])
 
     def test_create_that_prints_no_url_reports_created(self) -> None:
         fake = FinishFake(CLOSED_CHILDREN, PARENT_VIEWS, create_stdout="")
-        result = self._finish(fake)
+        result = self._finish(fake, no_approval=True)
         self.assertEqual(result["pr"], "created")
         self.assertEqual(fake.comments, ["Spec branch bong/spec-1 pushed; its pull request waits for a person to merge."])
 
@@ -1528,11 +1591,13 @@ class TestFinishSpec(unittest.TestCase):
             PARENT_VIEWS,
             create_stdout="https://old.example.test/pulls/1\nCreating pull request\nhttps://git.example.test/pulls/9\n",
         )
-        self.assertEqual(self._finish(fake)["pr"], "https://git.example.test/pulls/9")
+        self.assertEqual(self._finish(fake, no_approval=True)["pr"], "https://git.example.test/pulls/9")
 
     def test_no_pr_pushes_and_labels_but_opens_no_pull_request(self) -> None:
+        repo = self._repo()
+        head = _rev(repo, "bong/spec-1")
         fake = FinishFake(CLOSED_CHILDREN, PARENT_VIEWS)
-        result = self._finish(fake, no_pr=True)
+        result = self._finish(fake, repo=repo, no_pr=True, no_approval=True)
         self.assertEqual(
             result,
             {
@@ -1543,7 +1608,7 @@ class TestFinishSpec(unittest.TestCase):
         self.assertEqual(
             _writes(fake.calls),
             [
-                ["git", "push", "-u", "origin", "bong/spec-1"],
+                pinned_push(head),
                 ["gh", "issue", "edit", "1", "--add-label", "awaiting-merge", "-R", "Bongbetic/demo"],
                 ["gh", "issue", "comment", "1", "--body-file", "-", "-R", "Bongbetic/demo"],
             ],
@@ -1552,7 +1617,7 @@ class TestFinishSpec(unittest.TestCase):
 
     def test_title_and_draft_reach_the_create_command(self) -> None:
         fake = FinishFake(CLOSED_CHILDREN, PARENT_VIEWS)
-        self._finish(fake, title="Release auth", draft=True)
+        self._finish(fake, title="Release auth", draft=True, no_approval=True)
         create = [cmd for cmd in _writes(fake.calls) if cmd[1:3] == ["pr", "create"]][0]
         self.assertEqual(create[create.index("--title") + 1], "Release auth")
         self.assertIn("--draft", create)
@@ -1563,7 +1628,7 @@ class TestFinishSpec(unittest.TestCase):
 
     def test_gitlab_run_opens_merge_request_with_the_body_as_description(self) -> None:
         fake = FinishFake(CLOSED_CHILDREN, PARENT_VIEWS)
-        result = self._finish(fake, platform="gitlab")
+        result = self._finish(fake, platform="gitlab", no_approval=True)
         self.assertEqual(result["pr"], PR_URL)
         creates = [cmd for cmd in _writes(fake.calls) if cmd[1:3] == ["mr", "create"]]
         self.assertEqual(
@@ -1579,9 +1644,9 @@ class TestFinishSpec(unittest.TestCase):
 
     def test_no_recorded_command_closes_the_parent(self) -> None:
         runs = {
-            "happy path": {},
-            "no pull request": {"no_pr": True},
-            "gitlab": {"platform": "gitlab"},
+            "happy path": {"no_approval": True},
+            "no pull request": {"no_pr": True, "no_approval": True},
+            "gitlab": {"platform": "gitlab", "no_approval": True},
         }
         for label, kwargs in runs.items():
             with self.subTest(run=label):
@@ -1616,8 +1681,8 @@ class TestFinishSpec(unittest.TestCase):
             create_stderr='a pull request already exists for "bong/spec-1"',
         )
         with mock.patch.object(bong_tracker, "find_repo_root", return_value=repo):
-            first_run = run_tracker(tracker_config("github"), first, ["finish-spec", "1"])
-            second_run = run_tracker(tracker_config("github"), second, ["finish-spec", "1"])
+            first_run = run_tracker(tracker_config("github"), first, ["finish-spec", "1", "--no-approval"])
+            second_run = run_tracker(tracker_config("github"), second, ["finish-spec", "1", "--no-approval"])
         self.assertEqual(first_run.exit_code, 0, first_run.stderr)
         self.assertEqual(len(first.comments), 1)
         self.assertEqual(second_run.exit_code, 0, second_run.stderr)
@@ -1631,8 +1696,8 @@ class TestFinishSpec(unittest.TestCase):
         labelled = {1: {**PARENT_VIEWS[1], "labels": [{"name": "spec"}, {"name": "awaiting-merge"}]}}
         first = FinishFake(CLOSED_CHILDREN, PARENT_VIEWS)
         second = FinishFake(CLOSED_CHILDREN, labelled)
-        first_result = self._finish(first, repo=repo, no_pr=True)
-        second_result = self._finish(second, repo=repo, no_pr=True)
+        first_result = self._finish(first, repo=repo, no_pr=True, no_approval=True)
+        second_result = self._finish(second, repo=repo, no_pr=True, no_approval=True)
         self.assertEqual(len(first.comments), 1)
         self.assertEqual(second.comments, [])
         self.assertEqual((second_result["status"], second_result["comment"]), ("ok", "skipped"))
@@ -1797,6 +1862,25 @@ class TestPrototypeCloseApproval(unittest.TestCase):
                 self._refuses(self._close(), "Status: active")
         (self.repo / self.DESIGN).write_bytes(b"Status: active\n\xff")
         self._refuses(self._close(), "Cannot verify approved design")
+
+    def test_body_status_lines_after_heading_do_not_block_prototype_close(self) -> None:
+        inactive_header = (
+            "# UI Design Contract\n\n"
+            "Status: pending\n\n"
+            "## Notes\n\n"
+            "Status: active\n"
+        )
+        self._commit_design(self.repo, inactive_header)
+        self._refuses(self._close(), "Status: active")
+
+        body_with_status = (
+            "# UI Design Contract\n\n"
+            "Status: active\n\n"
+            "## Required Interactive States\n\n"
+            "Status: loading / empty / error\n"
+        )
+        self._commit_design(self.repo, body_with_status)
+        self._closes(self._close())
 
     def test_approval_committed_only_on_main_cannot_close_an_existing_spec(self) -> None:
         _git(self.repo, "branch", "bong/spec-1")
@@ -3516,7 +3600,11 @@ class TestTicketEditAndFinishDrift(CliTestCase):
 
         fake = FinishFake(CLOSED_CHILDREN, PARENT_VIEWS)
         with mock.patch.object(bong_tracker, "run_cmd", new=fake):
-            out = bong_tracker.finish_spec(tracker_config("github"), repo, "1")
+            dry = bong_tracker.finish_spec(tracker_config("github"), repo, "1", dry_run=True)
+            out = bong_tracker.finish_spec(tracker_config("github"), repo, "1", no_approval=True)
+        self.assertEqual(dry["status"], "dry-run")
+        self.assertEqual(len(dry["warnings"]), 1)
+        self.assertIn("1 commit(s) behind origin/main", dry["warnings"][0])
         self.assertEqual(out["status"], "ok")
         self.assertEqual(len(out["warnings"]), 1)
         self.assertIn("1 commit(s) behind origin/main", out["warnings"][0])

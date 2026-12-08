@@ -63,7 +63,13 @@ def _command_problems(text: str) -> list[tuple[str, str]]:
     for call in check_skill.find_calls(text):
         if call.script in LIBRARY_SCRIPTS or call.args == ["--help"]:
             continue
-        problems.extend(("command", f"'{call.text}': {problem}") for problem in check_skill.split_call(call)[2])
+        problems.extend(
+            ("command", f"'{call.text}': {problem}") for problem in check_skill.split_call(call, check_required=True)[2]
+        )
+    for call in check_skill.find_shorthand_calls(text):
+        problems.extend(
+            ("command", f"'{call.text}': {problem}") for problem in check_skill.split_call(call, check_required=False)[2]
+        )
     return problems
 
 

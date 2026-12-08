@@ -7,7 +7,7 @@ For an external `needs-human` step, use `human-<T>` and a hash of the exact inst
 ## Publish
 
 1. When every child is closed, prune finished detail from `docs/context.md` (keep architecture, ADRs and gotchas). Commit changes in `.bong/worktrees/spec-<N>`. Run `python3 .bong/scripts/bong_worktree.py run-checks <N> --spec` (including e2e). Pass the spec's End-to-End Verification with `--cmd` if it differs from configured checks or all checks are `none`. Fix failures on the spec branch or make tickets. On resume, reuse clean passing evidence only when the head and required commands still match.
-2. Run `python3 .bong/scripts/bong_tracker.py finish-spec <N> --dry-run` with the desired publication options. Inspect its planned PR and use the returned `approval.key`, `approval.revision` and `approval.question` unchanged. Verify that `approval.head_sha` is the reviewed, checked commit. Open the decision and record an answer as above.
+2. Run `python3 .bong/scripts/bong_tracker.py finish-spec <N> --dry-run` with the desired publication options. Inspect its planned PR and any `warnings`, and use the returned `approval.key`, `approval.revision` and `approval.question` unchanged. Verify that `approval.head_sha` is the reviewed, checked commit. Open the decision and record an answer as above.
 3. On a matching approval, run `python3 .bong/scripts/bong_tracker.py finish-spec <N> --approval <revision>` with the same publication options. It pushes the approved commit, opens the PR and labels the parent `awaiting-merge`. If it refuses or the inputs changed, preview again and handle the resulting decision before any publish.
 
 ## Recover native workers

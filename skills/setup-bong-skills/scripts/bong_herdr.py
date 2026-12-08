@@ -519,11 +519,15 @@ def _blocked_result(agent_name: str, mode: str, root: Path) -> dict[str, Any]:
     }
 
 
-def _worker_handoff(path: str) -> bytes:
+def _worker_handoff(path: str) -> tuple[bytes, int | None]:
+    if not path:
+        return b"", None
     try:
-        return Path(path).read_bytes() if path else b""
+        target = Path(path)
+        data = target.read_bytes()
+        return data, target.stat().st_mtime_ns
     except FileNotFoundError:
-        return b""
+        return b"", None
 
 
 def _worker_observation(
@@ -545,9 +549,19 @@ def _worker_observation(
             return {**result, "status": "unknown", "message": "This older worker record has no submission history."}
         return {**result, "status": "ready"}
     handoff = attempt["handoff"]
-    data = _worker_handoff(handoff)
-    if data.strip() and hashlib.sha256(data).hexdigest() != attempt["previous_handoff"]:
-        return {**result, "status": "ok", "handoff_path": handoff, "handoff_content": data.decode("utf-8")}
+    data, mtime_ns = _worker_handoff(handoff)
+    prev_mtime_ns = attempt.get("previous_handoff_mtime_ns")
+    fresh = bool(data.strip()) and (
+        hashlib.sha256(data).hexdigest() != attempt["previous_handoff"]
+        or (isinstance(prev_mtime_ns, int) and mtime_ns is not None and mtime_ns > prev_mtime_ns)
+    )
+    if fresh:
+        return {
+            **result,
+            "status": "ok",
+            "handoff_path": handoff,
+            "handoff_content": data.decode("utf-8", errors="replace"),
+        }
     if lifecycle == "missing" or attempt["phase"] in {"accepted", "working"}:
         if not handoff and lifecycle != "missing" and attempt["phase"] == "accepted":
             return {**result, "status": "ok", "handoff_path": "", "handoff_content": ""}
@@ -572,8 +586,10 @@ def observe_worker(
 
 def _ask_tracked_worker(
     name: str, prompt: str, handoff: Path | None, wait_ms: int, root: Path, mode: str,
-    state_path: str, cwd: Path | None, retry: bool,
+    state_path: str, cwd: Path | None, retry: bool, force: bool = False,
 ) -> dict[str, Any] | None:
+    if force and not retry:
+        raise ValueError("--force requires --retry.")
     lock = resolve_repo_path(state_path, root).with_suffix(".lock")
     with _state_lock(lock):
         state = load_state(state_path, root)
@@ -586,19 +602,22 @@ def _ask_tracked_worker(
             _require_reusable_pane(name, record, "worker", cwd.resolve())
         lifecycle, detail = _worker_probe(name, record, root)
         observed = _worker_observation(name, record, root, mode, lifecycle, detail)
+        retryable = {"ok", "failed", "unknown"} if force else {"ok", "failed"}
         if lifecycle not in {"idle", "done"} or (
-            observed["status"] != "ready" and not (retry and observed["status"] in {"ok", "failed"})
+            observed["status"] != "ready" and not (retry and observed["status"] in retryable)
         ):
             return observed
         previous = (record.get("attempt") or {}).get("handoff")
         if cwd is not None and handoff is None and not previous:
             raise ValueError("Tracked worker dispatch requires --handoff.")
         target = str(resolve_repo_path(handoff, root).resolve()) if handoff is not None else previous or ""
+        prev_data, prev_mtime_ns = _worker_handoff(target)
         attempt = {
             "id": uuid4().hex,
             "phase": "pending",
             "handoff": target,
-            "previous_handoff": hashlib.sha256(_worker_handoff(target)).hexdigest(),
+            "previous_handoff": hashlib.sha256(prev_data).hexdigest(),
+            "previous_handoff_mtime_ns": prev_mtime_ns,
         }
         record["attempt"] = attempt
         save_state(state, state_path, root)
@@ -635,6 +654,7 @@ def ask_agent_pane(
     state_path: str = DEFAULT_STATE_PATH,
     cwd: Path | None = None,
     retry: bool = False,
+    force: bool = False,
 ) -> dict[str, Any]:
     """Send prompt to an active Herdr agent pane after guarding against blocked UI state.
 
@@ -642,12 +662,14 @@ def ask_agent_pane(
     A timeout from herdr returns status "timeout" with the last TAIL_LINES lines of the pane.
     A pane blocked before or after the prompt returns status "blocked": no answer came back.
     """
+    if force and not retry:
+        raise ValueError("--force requires --retry.")
     root = repo_root or find_repo_root()
     check_herdr_env(root, mode)
     agent_name = agent_name.strip().lower()
     wait_ms = DEFAULT_WORKER_TIMEOUT_MS if timeout_ms is None else timeout_ms
 
-    tracked = _ask_tracked_worker(agent_name, prompt_text, handoff_path, wait_ms, root, mode, state_path, cwd, retry)
+    tracked = _ask_tracked_worker(agent_name, prompt_text, handoff_path, wait_ms, root, mode, state_path, cwd, retry, force)
     if tracked is not None:
         return tracked
 
@@ -685,7 +707,7 @@ def ask_agent_pane(
 
     handoff_content = ""
     if handoff_path is not None and handoff_path.exists():
-        handoff_content = handoff_path.read_text(encoding="utf-8")
+        handoff_content = handoff_path.read_text(encoding="utf-8", errors="replace")
 
     return {
         "status": "ok",
@@ -998,10 +1020,15 @@ def escalate_to_advisor(
 def stop_panes(
     name: str | None = None,
     stop_all: bool = False,
+    forget: bool = False,
     state_path: str = DEFAULT_STATE_PATH,
     repo_root: Path | None = None,
 ) -> dict[str, Any]:
-    """Close only Herdr panes recorded in .bong/state.json. A record stays when its pane did not close."""
+    """Close only Herdr panes recorded in .bong/state.json.
+
+    A record stays when its pane did not close. With forget=True, stale records whose Herdr session or
+    terminal cannot be verified are dropped from state without closing an unverified pane.
+    """
     root = repo_root or find_repo_root()
     panes = load_state(state_path, root)["panes"]
 
@@ -1010,6 +1037,7 @@ def stop_panes(
 
     targets = list(panes.keys()) if stop_all else [name.strip().lower()]  # type: ignore[union-attr]
     closed: list[dict[str, str]] = []
+    forgotten: list[dict[str, str]] = []
     failed: list[dict[str, str]] = []
     for agent_name in targets:
         rec = panes.get(agent_name)
@@ -1017,7 +1045,10 @@ def stop_panes(
             continue
         pane_id = rec["pane_id"]
         if rec.get("socket") and rec["socket"] != os.environ.get("HERDR_SOCKET_PATH"):
-            failed.append({"agent": agent_name, "pane_id": pane_id, "error": "Tracked in a different Herdr session."})
+            if forget:
+                forgotten.append({"agent": agent_name, "pane_id": pane_id, "reason": "Tracked in a different Herdr session."})
+            else:
+                failed.append({"agent": agent_name, "pane_id": pane_id, "error": "Tracked in a different Herdr session."})
             continue
         if terminal_id := rec.get("terminal_id"):
             probe = run_cmd(["herdr", "pane", "get", pane_id], cwd=root, check=False)
@@ -1029,7 +1060,10 @@ def stop_panes(
             except (AttributeError, ValueError):
                 actual_id = None
             if probe.returncode or actual_id != terminal_id:
-                failed.append({"agent": agent_name, "pane_id": pane_id, "error": "Could not verify the tracked terminal."})
+                if forget:
+                    forgotten.append({"agent": agent_name, "pane_id": pane_id, "reason": "Could not verify the tracked terminal."})
+                else:
+                    failed.append({"agent": agent_name, "pane_id": pane_id, "error": "Could not verify the tracked terminal."})
                 continue
         close_error = _close_pane(pane_id, root)
         if close_error:
@@ -1037,14 +1071,19 @@ def stop_panes(
         else:
             closed.append({"agent": agent_name, "pane_id": pane_id})
 
-    def forget(locked: dict[str, Any]) -> None:
-        for item in closed:
+    to_drop = closed + forgotten
+
+    def drop_records(locked: dict[str, Any]) -> None:
+        for item in to_drop:
             rec = locked["panes"].get(item["agent"])
             if isinstance(rec, dict) and rec.get("pane_id") == item["pane_id"]:
                 locked["panes"].pop(item["agent"], None)
 
-    update_state(forget, state_path=state_path, repo_root=root)
-    return {"closed": closed, "failed": failed}
+    update_state(drop_records, state_path=state_path, repo_root=root)
+    out: dict[str, Any] = {"closed": closed, "failed": failed}
+    if forget or forgotten:
+        out["forgotten"] = forgotten
+    return out
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1068,6 +1107,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_ask.add_argument("--handoff", default=None, help="Expected handoff markdown path to read")
     p_ask.add_argument("--cwd", type=Path, help="Require a tracked worker for this worktree")
     p_ask.add_argument("--retry", action="store_true", help="Send a new brief after the tracked worker settles")
+    p_ask.add_argument(
+        "--force",
+        action="store_true",
+        help="With --retry, re-brief a tracked worker in unknown status only when confirmed idle or done",
+    )
     p_ask.add_argument(
         "--timeout",
         type=int,
@@ -1103,6 +1147,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_stop = sub.add_parser("stop", help="Close tracked Herdr panes created by bong-skills")
     p_stop.add_argument("--name", default=None, help="Specific agent pane to close")
     p_stop.add_argument("--all", action="store_true", help="Close all tracked panes")
+    p_stop.add_argument(
+        "--forget",
+        action="store_true",
+        help="Drop stale registrations when session or terminal cannot be verified without closing unverified panes",
+    )
 
     return parser
 
@@ -1121,7 +1170,13 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "reset-failures":
             out = reset_failures(args.ticket_id, state_path=args.state, repo_root=repo_root)
         elif args.command == "stop":
-            out = stop_panes(name=args.name, stop_all=args.all, state_path=args.state, repo_root=repo_root)
+            out = stop_panes(
+                name=args.name,
+                stop_all=args.all,
+                forget=args.forget,
+                state_path=args.state,
+                repo_root=repo_root,
+            )
             emit(out, pretty=args.pretty)
             return 1 if out["failed"] else 0
         else:
@@ -1153,6 +1208,7 @@ def main(argv: list[str] | None = None) -> int:
                     state_path=args.state,
                     cwd=args.cwd,
                     retry=args.retry,
+                    force=args.force,
                 )
             elif args.command == "observe":
                 out = observe_worker(args.name, config, args.cwd, args.state, repo_root)
@@ -1181,8 +1237,11 @@ def main(argv: list[str] | None = None) -> int:
                 return 2
 
         emit(out, pretty=args.pretty)
-        escalate_refused = args.command == "escalate" and out["status"] in {"already_consulted", "error"}
-        return 1 if escalate_refused else 0
+        failed_status = (
+            (args.command == "escalate" and out["status"] in {"already_consulted", "error"})
+            or (args.command in {"spawn", "ask"} and out.get("status") in {"failed", "unknown"})
+        )
+        return 1 if failed_status else 0
     except Exception as exc:
         print(json.dumps({"error": str(exc)}), file=sys.stderr)
         return 1

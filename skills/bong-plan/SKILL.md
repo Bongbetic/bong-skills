@@ -6,7 +6,7 @@ description: Use when the user wants a feature or project planned, specified, or
 # bong-plan
 
 1. Run `python3 .bong/scripts/bong_flow.py preflight --need 3`. If the script is missing or `status` is `fail`, stop and tell the user to run `setup-bong-skills`.
-2. Scale gate: a trivial or focused change (one file, one obvious fix, no design decision) needs no spec. Say so in one line, then stop: make the change directly, or let the user decide.
+2. Scale gate: Trivial (one file, obvious fix) or Focused (a few files, no design decision) needs no spec (`AGENTS.md`). Say so in one line, then stop: make the change directly, or let the user decide.
 3. Mirror each remaining step as a task in the host task-list tool; without one, keep `.bong/handoffs/tasks.md`.
 4. Read `docs/context.md`, `docs/rules.md` and `docs/design.md`. If one is missing, stop and run `setup-bong-skills`.
 5. Research before asking. Dispatch the Researcher role (read-only, or a Herdr `researcher` pane) to map affected files, types, tests and call sites. Follow `.bong/refs/context7.md` for library docs. Save non-trivial findings in `docs/research/YYYY-MM-DD-<topic>.md` with `file:line` and pinned versions.

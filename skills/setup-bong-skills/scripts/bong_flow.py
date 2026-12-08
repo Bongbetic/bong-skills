@@ -892,6 +892,8 @@ def _blockers_closed(
 def next_action(facts: dict[str, Any]) -> str:
     """Suggested action for one ticket from its facts; the first matching rule wins."""
     state = facts["state"]
+    if state == "needs-human" and not facts["blockers_closed"]:
+        return "wait"
     if state in HUMAN_STATES:
         return "human"
     if facts.get("landed", False):
@@ -963,7 +965,7 @@ def _ticket_facts(
                 "review_rules": [rule["id"] for rule in applied],
                 "review_context": context,
             }
-    if state == "ready-for-agent":
+    if state in ("ready-for-agent", "needs-human"):
         facts["blockers_closed"] = _blockers_closed(issue, by_num, config, repo_root)
     facts["landed"] = _landed_in_spec(repo_root, number, parent)
     if facts["landed"]:
@@ -1308,23 +1310,28 @@ def gate_ticket(
         }
     if not wt.is_dir():
         reason = f"ticket worktree {wt} does not exist; run start-ticket first"
-        return _gate_fail(**ctx, stage="worktree", reason=reason)
+        return {"status": "fail", "ticket": ticket, "stage": "worktree", "reason": _one_line(reason)}
     t_br = bong_worktree._ticket_branch(ticket)
     branch_head = _head_or_none(repo_root, ticket)
     if branch_head is None:
         reason = f"ticket branch {t_br} does not exist; the worktree {wt} cannot be checked against it"
-        return _gate_fail(**ctx, stage="worktree", reason=reason)
+        return {"status": "fail", "ticket": ticket, "stage": "worktree", "reason": _one_line(reason)}
     wt_head, wt_branch = _worktree_position(wt)
     if wt_head != branch_head:
         reason = _worktree_not_on_ticket_reason(wt, t_br, wt_head, wt_branch, branch_head)
-        return _gate_fail(**ctx, stage="worktree", reason=reason)
+        return {"status": "fail", "ticket": ticket, "stage": "worktree", "reason": _one_line(reason)}
     if not touches:
-        return _gate_fail(
-            **ctx, stage="touches", reason="the issue has no Touches", violations=[], protected_violations=[]
-        )
+        return {
+            "status": "fail",
+            "ticket": ticket,
+            "stage": "touches",
+            "reason": "the issue has no Touches",
+            "violations": [],
+            "protected_violations": [],
+        }
     parsed = load_rules(repo_root)
     if parsed["errors"]:
-        return _gate_fail(**ctx, stage="rules", reason=_first_rules_error(parsed))
+        return {"status": "fail", "ticket": ticket, "stage": "rules", "reason": _one_line(_first_rules_error(parsed))}
     applied = _applying_must(parsed, touches)
     try:
         bong_worktree.verify_touches(parent, ticket, touches, repo_root)
@@ -1364,10 +1371,20 @@ def gate_ticket(
     )
     if record["status"] != "pass":
         failed = _failed_results(record)
+        reason = _checks_reason(record, failed, GATE_NO_RUN_REASON)
+        if not failed and not record["results"]:
+            return {
+                "status": "fail",
+                "ticket": ticket,
+                "stage": "checks",
+                "reason": _one_line(reason),
+                "failed": failed,
+                "failed_rules": [],
+            }
         return _gate_fail(
             **ctx,
             stage="checks",
-            reason=_checks_reason(record, failed, GATE_NO_RUN_REASON),
+            reason=reason,
             failed=failed,
             failed_rules=_failed_rule_ids(failed),
         )
@@ -1583,7 +1600,7 @@ def close_wave(
         comment = f"Closed by close-wave: ticket head {ticket_head_sha(repo_root, ticket)[:12]}, {comment_tail}"
         try:
             close_result = bong_tracker.ticket_close(
-                config, repo_root, str(ticket), True, comment_text=comment, parent=parent
+                config, repo_root, str(ticket), True, comment_text=comment, parent=parent, config_path=config_path
             )
         except (RuntimeError, ValueError, OSError) as exc:
             close_errors.append({"ticket": ticket, "error": f"close failed: {_one_line(exc)}"})

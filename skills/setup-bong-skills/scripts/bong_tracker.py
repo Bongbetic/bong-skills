@@ -137,10 +137,18 @@ def verify_remote_lock(config: dict[str, Any], repo_root: Path | None = None) ->
     elif not repo:
         raise RuntimeError("Config remote.url and remote.repo are both empty; cannot verify remote lock.")
 
+    actual_path = actual_norm.partition("/")[2]
     repo_path = repo.lower().strip("/").removesuffix(".git")
     # Only a relative project path may omit the host. A URL must match the full remote identity.
-    relative_path = ":" not in repo_path and repo_path == actual_norm.partition("/")[2]
+    is_relative = bool(repo_path) and ":" not in repo_path and "/" in repo_path
     if platform in {"github", "gitea"} and repo_path.count("/") != 1:
+        is_relative = False
+    if is_relative:
+        if expected_norm and platform in {"gitea", "gitlab"}:
+            relative_path = actual_path == repo_path or actual_path.endswith(f"/{repo_path}")
+        else:
+            relative_path = actual_path == repo_path
+    else:
         relative_path = False
     if repo and not (relative_path or actual_norm in (repo_path, normalize_remote_url(repo))):
         raise RuntimeError(
@@ -1554,7 +1562,12 @@ def _verify_prototype_design(
         raise EvidenceError(tid, [f"Approved design file {approved} is missing; supply it with --approved-design."])
     approved_bytes = approved.read_bytes()
     design = approved_bytes.decode("utf-8")
-    status_lines = [line.strip() for line in _masked_lines(design.splitlines()) if re.match(r"\s*Status\s*:", line, re.I)]
+    header_lines: list[str] = []
+    for line in _masked_lines(design.splitlines()):
+        if re.match(r"\s*##\s+", line):
+            break
+        header_lines.append(line)
+    status_lines = [line.strip() for line in header_lines if re.match(r"\s*Status\s*:", line, re.I)]
     if status_lines != ["Status: active"]:
         raise EvidenceError(tid, [f"Approved design {approved} must contain exactly one explicit Status: active line."])
     hashed = subprocess.run(
@@ -1853,15 +1866,20 @@ def finish_spec(
     title: str | None = None,
     draft: bool = False,
     approval: str | None = None,
+    no_approval: bool = False,
     state_path: str = DEFAULT_STATE_PATH,
 ) -> dict[str, Any]:
     """Push bong/spec-<parent> and open a pull request into remote.branch; the parent gets awaiting-merge and stays open.
 
     Nothing here closes the parent. The merge of the pull request closes it through the body's "Closes #<parent>".
-    A refusal (an open child, or no commits ahead of the base) pushes nothing. dry_run runs only the read-only steps.
-    The parent gets a comment only when this run opened the pull request (with no_pr, when the parent did not yet
-    carry awaiting-merge), so a rerun posts nothing new; the result's "comment" says "posted" or "skipped".
+    A refusal (an open child, no commits ahead of the base, or missing publication approval) pushes nothing.
+    Pass approval=<revision> matching a recorded approved publish decision, or no_approval=True for manual CLI runs.
+    dry_run runs only the read-only steps. The parent gets a comment only when this run opened the pull request
+    (with no_pr, when the parent did not yet carry awaiting-merge), so a rerun posts nothing new; the result's
+    "comment" says "posted" or "skipped".
     """
+    if approval is not None and no_approval:
+        raise ValueError("Cannot combine --approval with --no-approval.")
     parent = validate_id(parent_id)
     base = _remote_base(config)
     lock = verify_remote_lock(config, repo_root)
@@ -1906,31 +1924,35 @@ def finish_spec(
         if not no_pr:
             commands.append(build_pr_create_cmd(platform, cli, repo, base, branch, pr_title, "<body-file>", body, draft))
         commands.append(label_cmd)
-        return {"status": "dry-run", "commands": commands, "body": body, "approval": approval_details}
+        dry_out: dict[str, Any] = {"status": "dry-run", "commands": commands, "body": body, "approval": approval_details}
+        if warnings:
+            dry_out["warnings"] = warnings
+        return dry_out
 
-    from bong_flow import current_decision
+    if not no_approval:
+        from bong_flow import current_decision
 
-    state = load_json(resolve_repo_path(state_path, repo_root), default={})
-    if not isinstance(state, dict):
-        raise ValueError("Publication decision state must be a JSON object.")
-    decision = current_decision(state, int(parent), approval_details["key"])
-    if approval is not None or decision is not None:
+        state = load_json(resolve_repo_path(state_path, repo_root), default={})
+        if not isinstance(state, dict):
+            raise ValueError("Publication decision state must be a JSON object.")
+        decision = current_decision(state, int(parent), approval_details["key"])
         revision = approval_details["revision"]
         if (
-            decision is None or decision["answer"] != "approve"
-            or decision["revision"] != revision or decision["question"] != approval_details["question"]
-            or (approval is not None and approval != revision)
+            approval is None
+            or decision is None
+            or decision["answer"] != "approve"
+            or decision["revision"] != revision
+            or decision["question"] != approval_details["question"]
+            or approval != revision
         ):
             return {
                 "status": "refused",
-                "reason": "Publication approval is missing, rejected, pending or stale; rerun finish-spec --dry-run.",
+                "reason": "Publication approval is missing, rejected, pending or stale; rerun finish-spec --dry-run (or pass --no-approval for manual runs).",
                 "approval": approval_details,
             }
-        run_cmd(pinned_push, cwd=repo_root)
-        if _ref_exists(repo_root, f"refs/remotes/origin/{branch}") and _ref_exists(repo_root, branch_ref):
-            run_cmd(["git", "branch", f"--set-upstream-to=origin/{branch}", branch], cwd=repo_root)
-    else:
-        run_cmd(["git", "push", "-u", "origin", branch], cwd=repo_root)
+    run_cmd(pinned_push, cwd=repo_root)
+    if _ref_exists(repo_root, f"refs/remotes/origin/{branch}") and _ref_exists(repo_root, branch_ref):
+        run_cmd(["git", "branch", f"--set-upstream-to=origin/{branch}", branch], cwd=repo_root)
     pr, url = "skipped", ""
     if no_pr:
         # Read the labels before the label step adds awaiting-merge, or every run would look already labelled.
@@ -2049,7 +2071,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_fin.add_argument("parent", help="Parent spec issue number")
     p_fin.add_argument("--no-pr", action="store_true", help="Push and label only; open no pull request")
     p_fin.add_argument("--dry-run", action="store_true", help="Print the commands and the body without running them")
-    p_fin.add_argument("--approval", metavar="REVISION", help="Require the matching recorded publication approval")
+    approval_mode = p_fin.add_mutually_exclusive_group()
+    approval_mode.add_argument("--approval", metavar="REVISION", help="Require the matching recorded publication approval")
+    approval_mode.add_argument(
+        "--no-approval",
+        action="store_true",
+        help="Skip publication approval check (manual CLI runs only)",
+    )
     p_fin.add_argument("--title", default=None, help="Pull request title; default is the parent issue title")
     p_fin.add_argument("--draft", action="store_true", help="Open the pull request as a draft")
 
@@ -2154,6 +2182,7 @@ def main(argv: list[str] | None = None) -> int:
                 title=args.title,
                 draft=args.draft,
                 approval=args.approval,
+                no_approval=args.no_approval,
                 state_path=args.state,
             )
             emit(result, pretty=args.pretty)

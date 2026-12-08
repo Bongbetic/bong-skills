@@ -37,7 +37,7 @@ Set `Status: active` in `docs/design.md` and fill every placeholder from the app
 
 ## Step 5: Verify the UI base and close the gate
 
-Check `bong/spec-<N>` if it exists, else the configured base locally or at `origin` (current checkout when unconfigured). Prepare the spec first if using an explicit base. Compare `git show <ref>:docs/design.md` and existing dependent UI branch and worktree copies with the approved file.
+Check `bong/spec-<N>` if it exists, else the configured base locally or at `origin` (current checkout when unconfigured). If using an explicit base, run `python3 .bong/scripts/bong_worktree.py prepare-spec <N> --base <ref>` first. Compare `git show <ref>:docs/design.md` and existing dependent UI branch and worktree copies with the approved file.
 
 If any copy is missing or differs, leave the gate open. Ask through the host question tool before committing or integrating `docs/design.md` and `docs/context.md`. Proceed only on a yes. Recheck the copies, then close the gate from the main checkout:
 

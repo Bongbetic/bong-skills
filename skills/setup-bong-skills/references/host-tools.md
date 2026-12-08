@@ -19,6 +19,6 @@ Limits are per host. Do not copy one host's limit into another host's text.
 - Only the Orchestrator asks the user. Workers never ask and never own the task list.
 - Put the detected or recommended value first. Free text comes through the tool's own "Other" choice where one exists.
 - Open-ended items (product journeys, domain invariants) stay as plain chat questions.
-- No question tool, or a non-interactive run: ask a numbered question in chat, or take the stated default and record it in `docs/context.md`.
+- No question tool, or a non-interactive run: ask a numbered question in chat. Taking a stated default (recorded in `docs/context.md`) applies only to non-approval setup/grilling preferences, never to approval gates (silence never approves).
 - No task-list tool: keep a checklist in `.bong/handoffs/tasks.md`.
 - Tracker labels are the source of truth. The task list is a mirror of them.

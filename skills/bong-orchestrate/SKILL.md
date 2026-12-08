@@ -21,24 +21,23 @@ description: Use when a parent spec issue with child tickets exists and the user
    - `needs_grilling` or `not_ready`: run `bong-triage` with `--parent <N>`. `blocked`: surface to the user (step 10).
    - `stalled`: stop and report each open ticket's blocker.
 
-4. Start: `python3 .bong/scripts/bong_flow.py start-ticket <N> <T>` per wave ticket (rerun for an in-flight brief). Dispatch only on `ok`; otherwise follow `error` or `reason`. Brief from the result:
+4. Start: `python3 .bong/scripts/bong_flow.py start-ticket <N> <T>` per wave ticket (rerun for in-flight brief). Dispatch on `ok` only; else follow `error`/`reason`. Brief:
    - work in `worktree_path` inside `touches`; `body`, `acceptance_criteria`, `verification`;
    - paste each `rules` text into every worker brief;
    - `docs/principles.md` by id; `docs/design.md` for UI; `docs/context.md` decisions that apply;
    - failing test first; commit when `verification` passes; write the summary to `handoff_path`;
    - never ask the user, edit issues, labels or the task list; if scope or rules block work, explain in the summary and stop.
-   Unknown library or module: read-only Researcher first, handoff at the absolute main-checkout path of `.bong/handoffs/ticket-<T>-context.md` (`.bong/refs/context7.md`).
+   Unknown library/module: read-only Researcher first, handoff at main-checkout absolute `.bong/handoffs/ticket-<T>-context.md` (`.bong/refs/context7.md`).
    Rule conflict: `python3 .bong/scripts/bong_tracker.py ticket-state <T> needs-grilling` (only the user changes rules). Touches too narrow: ask the user; on yes, run `python3 .bong/scripts/bong_tracker.py ticket-edit <T> --body-file <file>`, then `start-ticket <N> <T> --refresh`.
 
-5. Dispatch: `herdr` follows `references/herdr.md`; `subagents` one worker per ticket, in parallel, with `roles.worker` model/effort; `single` serially yourself. On timeout or resume, recover attempts per the corresponding reference (`references/decisions.md` for native workers). Retry or gate only after confirming the previous writer stopped. Record a confirmed failure once: `python3 .bong/scripts/bong_herdr.py record-failure <T> --reason "<reason>"`, then step 10. For dialogs, ask the user; never approve blindly.
+5. Dispatch: `herdr` follows `references/herdr.md`; `subagents` one worker per ticket, in parallel, with `roles.worker` model/effort; `single` serially yourself. On timeout/resume, recover attempts (`references/herdr.md` or `references/decisions.md`). Retry or gate only after confirming the previous writer stopped. Record a confirmed failure once: `python3 .bong/scripts/bong_herdr.py record-failure <T> --reason "<reason>"`, then step 10. For dialogs, ask the user; never approve blindly.
 
 6. Gate: `python3 .bong/scripts/bong_flow.py gate-ticket <N> <T>`.
    - `pass`: step 7 with `head_sha`, `review_path`, `review_rules`, `review_context`.
-   - `ticket-changed` (no failure recorded): read changed fields in `reason`. Ask the user; then `start-ticket <N> <T> --refresh`, or restore the issue.
-   - `fail`: send `stage`, `reason`, `failed` tails to the worker; step 10 on `failure`; gate after the fix.
-   - No checks or Verification: ask the user for a Verification command, then `start-ticket <N> <T> --refresh`.
+   - `fail` without `failure` (do not send to worker): `stage: "ticket-changed"` -> read `changed_fields`, ask user, then `start-ticket <N> <T> --refresh` or restore issue; `rules` -> user fixes `docs/rules.md`; `wrong-parent` or `worktree` -> show `reason` (or `start-ticket`); `landed` -> step 9; `label` -> retry `ticket-state <T> in-review` or show `error`; no checks/Verification or empty Touches -> ask user, `ticket-edit <T> --body-file <file>`, `start-ticket <N> <T> --refresh`, then re-gate.
+   - `fail` with `failure` (`checks`, `touches`, `uncommitted`, `no-commits`): send `stage`, `reason`, `failed` tails to worker; step 10; gate after fix.
 
-7. Review in a fresh context: `bong-review` in an independent subagent (`herdr` without subagents: a new pane, `references/herdr.md`); never in the worker or yourself. In `single` mode, pause and ask the user to run `bong-review` in a fresh session (or review and write `review_path`) before `land-ticket`. Pass `<N>`, `<T>`, `head_sha`, `review_path`, `review_rules`, `review_context`.
+7. Review in a fresh context: `bong-review` in an independent subagent (`herdr` without subagents: new pane, `references/herdr.md`), never worker or yourself. In `single` mode, pause for the user to run `bong-review` in a fresh session (or write `review_path`) before `land-ticket`. Pass `<N>`, `<T>`, `head_sha`, `review_path`, `review_rules`, `review_context`.
    - `PASS`: step 8.
    - `BLOCKED`: `record-failure <T> --reason "review: <first blocker>"`; `ticket-state <T> in-progress`; Blockers to the worker; step 10; step 6 after the fix.
 
@@ -48,14 +47,14 @@ description: Use when a parent spec issue with child tickets exists and the user
    - `head_moved`: step 6 (no merge needed). `ticket_dirty`: clean/commit in ticket worktree, then step 6.
    - Other status: stop; show the user `error`.
 
-9. Close the wave when every ticket is merged or parked: `python3 .bong/scripts/bong_flow.py close-wave <N> <T> [<T> ...]` (the merged tickets). All checks `none`: add `--cmd "<spec End-to-End command>"`.
-   - `fail`: nothing closed. Fix in `.bong/worktrees/spec-<N>` (obey protected files and rules; non-trivial fixes need review or a ticket), commit, rerun. Stage `rules`: user fixes `docs/rules.md`.
+9. Close the wave when every ticket is merged or parked (`blocked`, `needs-human`, `needs-grilling`): `python3 .bong/scripts/bong_flow.py close-wave <N> <T> [<T> ...]` (the merged tickets). All checks `none`: add `--cmd "<spec End-to-End command>"`.
+   - `fail`: nothing closed. Fix in `.bong/worktrees/spec-<N>` (obey protected files/rules; non-trivial fixes need review or a ticket), commit, rerun. Stage `rules`: user fixes `docs/rules.md`.
    - `partial`: handle each `skipped` and `close_errors` entry.
-   - `ok` (or `partial`, handled): update and commit `docs/context.md` in `.bong/worktrees/spec-<N>` (architecture, decisions, Active Focus; <100 lines) for later waves and PR; step 3.
+   - `ok` (or `partial`, handled): update and commit `docs/context.md` in `.bong/worktrees/spec-<N>` (architecture, decisions, Active Focus; <100 lines) for later waves/PR; step 3.
 
-10. Failures: read the `failure` object or `record-failure` output. `advisor_required` or `human_escalation_required`: read `references/escalation.md`. On human escalation, stop and ask the user: Retry, Release or Abandon. Neither: send the failure to the worker and try again.
+10. Failures and `blocked`: for a `blocked` ticket (no `failure` object), follow Human escalation in `references/escalation.md` directly (stop and ask the user: Retry, Release or Abandon). Otherwise read `failure` or `record-failure`: `advisor_required` or `human_escalation_required` -> `references/escalation.md`; neither -> send the failure to the worker and try again.
 
-11. When `all_children_closed`, follow final verification and durable publication approval in `references/decisions.md`. On publication success, stop Herdr panes and run `python3 .bong/scripts/bong_worktree.py cleanup-spec <N>`. A person merges the PR and the parent stays open until merge.
+11. When `all_children_closed`, follow final checks and durable publication approval in `references/decisions.md`. On publish, stop Herdr panes and run `python3 .bong/scripts/bong_worktree.py cleanup-spec <N>`. A person merges the PR; parent stays open until merge.
 
 ## Always
 

@@ -311,7 +311,49 @@ def _subcommands(parser: argparse.ArgumentParser) -> dict[str, argparse.Argument
     return {}
 
 
-def split_call(call: ScriptCall) -> tuple[str | None, list[str], list[str]]:
+_UNAMBIGUOUS_SUBCOMMANDS: dict[str, str] | None = None
+
+
+def _unambiguous_subcommands() -> dict[str, str]:
+    """Subcommands owned by exactly one script in SCRIPT_MODULES."""
+    global _UNAMBIGUOUS_SUBCOMMANDS
+    if _UNAMBIGUOUS_SUBCOMMANDS is None:
+        owners: dict[str, list[str]] = {}
+        for script in SCRIPT_MODULES:
+            for sub in _subcommands(_parser(script)):
+                owners.setdefault(sub, []).append(script)
+        _UNAMBIGUOUS_SUBCOMMANDS = {sub: scripts[0] for sub, scripts in owners.items() if len(scripts) == 1}
+    return _UNAMBIGUOUS_SUBCOMMANDS
+
+
+def _is_placeholder(token: str) -> bool:
+    """True when a command token stands for a user-supplied placeholder rather than a literal choice."""
+    if not token or token == "...":
+        return True
+    if "<" in token or ">" in token:
+        return True
+    return token.isupper() and any(ch.isalpha() for ch in token)
+
+
+def find_shorthand_calls(text: str) -> list[ScriptCall]:
+    """Find inline backtick shorthand calls to unambiguous known subcommands (without bong_*.py)."""
+    owners = _unambiguous_subcommands()
+    calls: list[ScriptCall] = []
+    for span in CODE_SPAN_RE.findall(FENCE_RE.sub("", text)):
+        if SCRIPT_RE.search(span):
+            continue
+        tokens = _split_args(span)
+        if len(tokens) < 2:
+            continue
+        sub = tokens[0]
+        if sub not in owners:
+            continue
+        if "-" in sub or sub == "spawn" or any(t.startswith("-") for t in tokens[1:]):
+            calls.append(ScriptCall(owners[sub], tokens))
+    return calls
+
+
+def split_call(call: ScriptCall, *, check_required: bool = True) -> tuple[str | None, list[str], list[str]]:
     """Return (subcommand, tokens after it, problems) for one script call, using the real parsers."""
     if call.script not in SCRIPT_MODULES:
         return None, [], [f"unknown script {call.script}"]
@@ -335,18 +377,80 @@ def split_call(call: ScriptCall) -> tuple[str | None, list[str], list[str]]:
     if subcommand not in subparsers:
         return None, [], problems + [f"unknown subcommand {subcommand}"]
     rest = tokens[i + 1:]
-    options = {**top_options, **_options(subparsers[subcommand])}
-    for token in rest:
-        flag = token.split("=", 1)[0]
-        if flag.startswith("--") and flag != "--" and flag not in options:
-            problems.append(f"unknown option {flag} for {subcommand}")
+    subparser = subparsers[subcommand]
+    options = _options(subparser)
+    positionals = [a for a in subparser._actions if not a.option_strings]
+    required_opts = [a for a in subparser._actions if a.option_strings and a.required]
+
+    seen_actions: set[int] = set()
+    pos_values: list[str] = []
+    j = 0
+    after_double_dash = False
+    while j < len(rest):
+        token = rest[j]
+        if not after_double_dash and token == "--":
+            after_double_dash = True
+            j += 1
+            continue
+        if not after_double_dash and token.startswith("-"):
+            flag, has_eq, eq_val = token.partition("=")
+            action = options.get(flag)
+            if action is None:
+                if len(flag) >= 2:
+                    problems.append(f"unknown option {flag} for {subcommand}")
+                j += 1
+                continue
+            seen_actions.add(id(action))
+            if action.nargs == 0:
+                j += 1
+                continue
+            if has_eq:
+                values = [eq_val]
+                j += 1
+            elif action.nargs in ("*", "+"):
+                values = []
+                j += 1
+                while j < len(rest) and not rest[j].startswith("-"):
+                    values.append(rest[j])
+                    j += 1
+            elif j + 1 < len(rest) and not rest[j + 1].startswith("-"):
+                values = [rest[j + 1]]
+                j += 2
+            else:
+                values = []
+                j += 1
+            if action.choices is not None:
+                for val in values:
+                    if not _is_placeholder(val) and val not in action.choices:
+                        choices_str = ", ".join(str(c) for c in action.choices)
+                        problems.append(f"invalid value '{val}' for {flag} in {subcommand} (choose from {choices_str})")
+        else:
+            pos_values.append(token)
+            j += 1
+
+    for idx, action in enumerate(positionals):
+        if action.choices is None or idx >= len(pos_values):
+            continue
+        val = pos_values[idx]
+        if not _is_placeholder(val) and val not in action.choices:
+            choices_str = ", ".join(str(c) for c in action.choices)
+            problems.append(f"invalid {action.dest} '{val}' for {subcommand} (choose from {choices_str})")
+
+    if check_required and rest and "--help" not in rest and "-h" not in rest:
+        for action in required_opts:
+            if id(action) not in seen_actions:
+                problems.append(f"missing required option {action.option_strings[0]} for {subcommand}")
+
     return subcommand, rest, problems
 
 
 def check_commands(text: str) -> list[tuple[str, str]]:
     problems = []
     for call in find_calls(text):
-        for problem in split_call(call)[2]:
+        for problem in split_call(call, check_required=True)[2]:
+            problems.append(("command", f"'{call.text}': {problem}"))
+    for call in find_shorthand_calls(text):
+        for problem in split_call(call, check_required=False)[2]:
             problems.append(("command", f"'{call.text}': {problem}"))
     return problems
 
@@ -545,8 +649,43 @@ def _self_test_samples() -> list[tuple[str, str, set[str]]]:
         ("script file named in prose", GOOD_SAMPLE + "The `bong_flow.py` script lives in `.bong/scripts/`.\n", set()),
         (
             "invented label in a fenced command",
-            GOOD_SAMPLE + "```bash\npython3 .bong/scripts/bong_flow.py release-ticket 5 --to in-reveiw\n```\n",
+            GOOD_SAMPLE + "```bash\npython3 .bong/scripts/bong_tracker.py ticket-label 5 --add in-reveiw\n```\n",
             {"label"},
+        ),
+        (
+            "top-level option placed after subcommand",
+            GOOD_SAMPLE + "```bash\npython3 .bong/scripts/bong_flow.py resume --parent 1 --pretty\n```\n",
+            {"command"},
+        ),
+        (
+            "invalid option choice",
+            GOOD_SAMPLE + "```bash\npython3 .bong/scripts/bong_flow.py release-ticket 5 --to in-review\n```\n",
+            {"command"},
+        ),
+        (
+            "invalid positional choice",
+            GOOD_SAMPLE + "```bash\npython3 .bong/scripts/bong_tracker.py ticket-state 5 prototype\n```\n",
+            {"command"},
+        ),
+        (
+            "invalid spawn role choice",
+            GOOD_SAMPLE + "```bash\npython3 .bong/scripts/bong_herdr.py spawn helper --name helper-1\n```\n",
+            {"command"},
+        ),
+        (
+            "missing required option on full command",
+            GOOD_SAMPLE + "```bash\npython3 .bong/scripts/bong_flow.py decision-open 1 publish rev1\n```\n",
+            {"command"},
+        ),
+        (
+            "shorthand call with misspelled flag",
+            GOOD_SAMPLE + "After editing, run `start-ticket <N> <T> --refesh`.\n",
+            {"command"},
+        ),
+        (
+            "shorthand call with invalid choice",
+            GOOD_SAMPLE + "Run `ticket-state <T> closed` after merging.\n",
+            {"command"},
         ),
     ]
 

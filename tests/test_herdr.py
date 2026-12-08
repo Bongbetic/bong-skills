@@ -1394,12 +1394,12 @@ class TestTrackedWorkerRecovery(_HerdrCliRepo):
         self.handoff = self.root / "worker.md"
         self.handoff.write_text("Older worker summary", encoding="utf-8")
 
-    def ask_worker(self, *extra: str) -> dict:
+    def ask_worker(self, *extra: str, expected_exit: int = 0) -> dict:
         result = self.run_main(
             self.config(), "ask", "worker-7", "--cwd", str(self.root),
             "--handoff", str(self.handoff), "--prompt", "Implement ticket", "--timeout", "50", *extra,
         )
-        self.assertEqual(result.exit_code, 0, result.stderr)
+        self.assertEqual(result.exit_code, expected_exit, result.stderr)
         return json.loads(result.stdout)
 
     def observe(self) -> dict:
@@ -1445,10 +1445,10 @@ class TestTrackedWorkerRecovery(_HerdrCliRepo):
 
     def test_settled_worker_with_stale_handoff_fails_until_explicit_rebrief(self) -> None:
         self.herdr["state_after_prompt"] = "done"
-        output = self.ask_worker()
+        output = self.ask_worker(expected_exit=1)
         self.assertEqual(output["status"], "failed")
         self.assertNotIn("handoff_content", output)
-        self.assertEqual(self.ask_worker()["status"], "failed")
+        self.assertEqual(self.ask_worker(expected_exit=1)["status"], "failed")
         self.herdr["on_prompt"] = lambda: self.handoff.write_text("Fresh summary", encoding="utf-8")
         retry = self.ask_worker("--retry")
         self.assertEqual((retry["status"], retry["handoff_content"]), ("ok", "Fresh summary"))
@@ -1456,22 +1456,26 @@ class TestTrackedWorkerRecovery(_HerdrCliRepo):
 
     def test_ambiguous_request_cannot_be_retried_while_submission_unknown(self) -> None:
         self.herdr.update(prompt_fail=(1, PROMPT_TIMEOUT_STDERR), state_after_prompt="idle")
-        self.assertEqual(self.ask_worker()["status"], "unknown")
-        self.assertEqual(self.ask_worker("--retry")["status"], "unknown")
+        self.assertEqual(self.ask_worker(expected_exit=1)["status"], "unknown")
+        self.assertEqual(self.ask_worker("--retry", expected_exit=1)["status"], "unknown")
         self.assertEqual(sum(cmd[:3] == ["herdr", "agent", "prompt"] for cmd in self.calls), 1)
 
     def test_transient_lookup_and_identity_mismatch_refuse_to_spawn_or_prompt(self) -> None:
         for options in ({"get_fails": True}, {"agent_pane_id": "w7:p1"}, {"agent_missing": True}):
             with self.subTest(options=options), mock.patch.dict(self.herdr, options):
-                self.assertEqual(self.ask_worker()["status"], "unknown")
+                self.assertEqual(self.ask_worker(expected_exit=1)["status"], "unknown")
                 result = self.run_main(self.config(), "spawn", "worker", "--name", "worker-7", "--cwd", str(self.root))
+                self.assertEqual(result.exit_code, 1)
                 self.assertEqual(json.loads(result.stdout)["status"], "unknown")
         self.assertFalse(any(cmd[2:3] in (["split"], ["start"], ["prompt"]) for cmd in self.calls))
 
     def test_missing_pane_is_failure_and_stop_clears_its_record(self) -> None:
         self.herdr.update(agent_missing=True, pane_missing=True)
         self.assertEqual(self.observe()["status"], "failed")
-        self.assertEqual(self.ask_worker("--retry")["status"], "failed")
+        self.assertEqual(self.ask_worker("--retry", expected_exit=1)["status"], "failed")
+        spawned = self.run_main(self.config(), "spawn", "worker", "--name", "worker-7", "--cwd", str(self.root))
+        self.assertEqual(spawned.exit_code, 1)
+        self.assertEqual(json.loads(spawned.stdout)["status"], "failed")
         self.assertFalse(any(cmd[:3] == ["herdr", "agent", "prompt"] for cmd in self.calls))
         stopped = self.run_main(self.config(), "stop", "--name", "worker-7")
         self.assertEqual(stopped.exit_code, 0, stopped.stderr)
@@ -1482,18 +1486,116 @@ class TestTrackedWorkerRecovery(_HerdrCliRepo):
         del state["panes"]["worker-7"]["attempt"]
         self.write_state(state)
         self.assertEqual(self.observe()["status"], "unknown")
-        self.assertEqual(self.ask_worker("--retry")["status"], "unknown")
+        self.assertEqual(self.ask_worker("--retry", expected_exit=1)["status"], "unknown")
         self.assertFalse(any(cmd[:3] == ["herdr", "agent", "prompt"] for cmd in self.calls))
 
     def test_replaced_terminal_cannot_inherit_the_old_worker_record(self) -> None:
         state = self.state()
         state["panes"]["worker-7"]["terminal_id"] = "term_before_restart"
         self.write_state(state)
-        self.assertEqual(self.ask_worker()["status"], "unknown")
+        self.assertEqual(self.ask_worker(expected_exit=1)["status"], "unknown")
         stopped = self.run_main(self.config(), "stop", "--name", "worker-7")
         self.assertEqual(stopped.exit_code, 1)
         self.assertFalse(any(cmd[:3] == ["herdr", "agent", "prompt"] for cmd in self.calls))
         self.assertFalse(any(cmd[:3] == ["herdr", "pane", "close"] for cmd in self.calls))
+
+    def test_stop_forget_drops_cross_session_and_unverified_terminal_without_closing_pane(self) -> None:
+        # Case 1: terminal_id mismatch with --name --forget
+        state = self.state()
+        state["panes"]["worker-7"]["terminal_id"] = "term_before_restart"
+        self.write_state(state)
+        stopped = self.run_main(self.config(), "stop", "--name", "worker-7", "--forget")
+        self.assertEqual(stopped.exit_code, 0, stopped.stderr)
+        out = json.loads(stopped.stdout)
+        self.assertEqual(out["failed"], [])
+        self.assertEqual(out["closed"], [])
+        self.assertEqual(len(out["forgotten"]), 1)
+        self.assertEqual(out["forgotten"][0]["agent"], "worker-7")
+        self.assertNotIn("worker-7", self.state()["panes"])
+        self.assertFalse(any(cmd[:3] == ["herdr", "pane", "close"] for cmd in self.calls))
+
+        # Case 2: socket mismatch with --all --forget
+        self.seed_panes({"worker-8": "w2:p1"})
+        state = self.state()
+        state["panes"]["worker-8"]["socket"] = "/tmp/other-session.sock"
+        self.write_state(state)
+        self.calls.clear()
+        stopped_all = self.run_main(self.config(), "stop", "--all", "--forget")
+        self.assertEqual(stopped_all.exit_code, 0, stopped_all.stderr)
+        out_all = json.loads(stopped_all.stdout)
+        self.assertEqual(out_all["failed"], [])
+        self.assertEqual(len(out_all["forgotten"]), 1)
+        self.assertEqual(out_all["forgotten"][0]["agent"], "worker-8")
+        self.assertNotIn("worker-8", self.state()["panes"])
+        self.assertFalse(any(cmd[:3] == ["herdr", "pane", "close"] for cmd in self.calls))
+
+    def test_ask_retry_force_recovers_confirmed_idle_unknown_only(self) -> None:
+        # --force without --retry is rejected
+        bad = self.run_main(
+            self.config(), "ask", "worker-7", "--cwd", str(self.root),
+            "--handoff", str(self.handoff), "--prompt", "Implement ticket", "--force",
+        )
+        self.assertEqual(bad.exit_code, 1)
+        self.assertIn("--force requires --retry", json.loads(bad.stderr)["error"])
+
+        # Put worker-7 into unknown status with confirmed idle lifecycle
+        self.herdr.update(prompt_fail=(1, PROMPT_TIMEOUT_STDERR), state_after_prompt="idle")
+        self.assertEqual(self.ask_worker(expected_exit=1)["status"], "unknown")
+        self.assertEqual(self.ask_worker("--retry", expected_exit=1)["status"], "unknown")
+
+        # --retry --force recovers confirmed idle worker
+        self.herdr["prompt_fail"] = None
+        self.herdr["state_after_prompt"] = "done"
+        self.herdr["on_prompt"] = lambda: self.handoff.write_text("Recovered summary", encoding="utf-8")
+        recovered = self.ask_worker("--retry", "--force")
+        self.assertEqual((recovered["status"], recovered["handoff_content"]), ("ok", "Recovered summary"))
+        self.assertEqual(sum(cmd[:3] == ["herdr", "agent", "prompt"] for cmd in self.calls), 2)
+
+        # --retry --force NEVER prompts when lifecycle is working, blocked, missing, or unknown
+        state = self.state()
+        state["panes"]["worker-7"]["attempt"] = None
+        self.write_state(state)
+        for label, opts, expected_status, expected_exit in (
+            ("working", {"agent_state": "working"}, "working", 0),
+            ("blocked", {"agent_state": "blocked"}, "blocked", 0),
+            ("missing", {"agent_missing": True, "pane_missing": True}, "failed", 1),
+            ("unknown", {"get_fails": True}, "unknown", 1),
+        ):
+            with self.subTest(lifecycle=label), mock.patch.dict(self.herdr, opts):
+                before = sum(cmd[:3] == ["herdr", "agent", "prompt"] for cmd in self.calls)
+                res = self.ask_worker("--retry", "--force", expected_exit=expected_exit)
+                self.assertEqual(res["status"], expected_status)
+                self.assertEqual(sum(cmd[:3] == ["herdr", "agent", "prompt"] for cmd in self.calls), before)
+
+    def test_identical_handoff_rewrite_with_newer_mtime_counts_as_fresh(self) -> None:
+        self.herdr["state_after_prompt"] = "done"
+        old_mtime = self.handoff.stat().st_mtime_ns
+
+        def rewrite_same_text() -> None:
+            self.handoff.write_text("Older worker summary", encoding="utf-8")
+            os.utime(self.handoff, ns=(old_mtime + 10_000_000, old_mtime + 10_000_000))
+
+        self.herdr["on_prompt"] = rewrite_same_text
+        output = self.ask_worker()
+        self.assertEqual((output["status"], output["handoff_content"]), ("ok", "Older worker summary"))
+
+        # Backward compatibility: older record without previous_handoff_mtime_ns still uses hash comparison.
+        state = self.state()
+        del state["panes"]["worker-7"]["attempt"]["previous_handoff_mtime_ns"]
+        self.write_state(state)
+        self.assertEqual(self.observe()["status"], "failed")
+        self.handoff.write_text("Changed text", encoding="utf-8")
+        self.assertEqual(self.observe()["status"], "ok")
+
+    def test_non_utf8_handoff_bytes_do_not_crash_observe_or_ask(self) -> None:
+        self.herdr["state_after_prompt"] = "done"
+        self.herdr["on_prompt"] = lambda: self.handoff.write_bytes(b"Summary \xff\xfe ok\n")
+        output = self.ask_worker()
+        self.assertEqual(output["status"], "ok")
+        self.assertIn("\ufffd", output["handoff_content"])
+        obs = self.observe()
+        self.assertEqual(obs["status"], "ok")
+        self.assertIn("\ufffd", obs["handoff_content"])
 
 
 if __name__ == "__main__":

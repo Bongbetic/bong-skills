@@ -17,7 +17,7 @@
 
 ## Ticket states
 
-Set any state with one command: `python3 .bong/scripts/bong_tracker.py ticket-state <id> <state>`
+Set an open workflow state label: `python3 .bong/scripts/bong_tracker.py ticket-state <id> <state>`
 
 | State | Use when |
 |---|---|
@@ -27,7 +27,8 @@ Set any state with one command: `python3 .bong/scripts/bong_tracker.py ticket-st
 | `blocked` | waiting on a dependency, or released at the failure cap |
 | `needs-human` | a person must act first, for example on an external step |
 | `needs-grilling` | ambiguous, needs user decisions, or cannot be done without breaking a rule |
-| `closed` | `close-wave` closes it after `land-ticket`; `ticket-close --verified` alone refuses an unlanded ticket |
+
+- `close-wave` closes landed tickets (`ticket-close --verified` refuses unlanded ones) and clears state labels; `closed` is not a `ticket-state` value.
 
 - One workflow label at a time: `ticket-state` removes the other state labels and `needs-triage`.
 - `gate-ticket` sets `in-review` on pass; `release-ticket <T> --to` sets `ready-for-agent` or `blocked`.
