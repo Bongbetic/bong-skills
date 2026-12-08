@@ -4,9 +4,11 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
+import subprocess
 import sys
 import tempfile
 from collections import defaultdict, deque
@@ -21,6 +23,7 @@ if str(SCRIPT_DIR) not in sys.path:
 
 from bong_common import (
     DEFAULT_CONFIG_PATH,
+    DEFAULT_STATE_PATH,
     add_common_args,
     emit,
     error_detail,
@@ -28,10 +31,12 @@ from bong_common import (
     find_repo_root,
     has_unwrapped_shell_syntax,
     load_config,
+    load_json,
     masked_lines,
     matches_no_path,
     normalize_remote_url,
     paths_conflict,
+    resolve_repo_path,
     run_cmd,
     ticket_head_sha,
     validate_config,
@@ -129,13 +134,18 @@ def verify_remote_lock(config: dict[str, Any], repo_root: Path | None = None) ->
                 f"Remote lock mismatch: origin is '{actual_url}' ({actual_norm}), "
                 f"expected '{locked_url}' ({expected_norm})."
             )
-    elif repo:
-        if not actual_norm.endswith("/" + repo.lower().strip("/")):
-            raise RuntimeError(
-                f"Remote lock mismatch: origin '{actual_url}' does not target locked repo '{repo}'."
-            )
-    else:
+    elif not repo:
         raise RuntimeError("Config remote.url and remote.repo are both empty; cannot verify remote lock.")
+
+    repo_path = repo.lower().strip("/").removesuffix(".git")
+    # Only a relative project path may omit the host. A URL must match the full remote identity.
+    relative_path = ":" not in repo_path and repo_path == actual_norm.partition("/")[2]
+    if platform in {"github", "gitea"} and repo_path.count("/") != 1:
+        relative_path = False
+    if repo and not (relative_path or actual_norm in (repo_path, normalize_remote_url(repo))):
+        raise RuntimeError(
+            f"Remote lock mismatch: origin '{actual_url}' does not target configured remote.repo '{repo}'."
+        )
 
     return {
         "platform": platform,
@@ -1003,9 +1013,6 @@ def compute_ready_wave(
         labels = _extract_labels(iss)
         entry = _wave_entry(iss, full)
 
-        if "needs-human" in labels:
-            needs_human.append(entry)
-            continue
         if "needs-grilling" in labels or "needs-triage" in labels:
             needs_grilling.append(entry)
             continue
@@ -1018,7 +1025,7 @@ def compute_ready_wave(
         if "blocked" in labels:
             blocked.append(entry)
             continue
-        if "ready-for-agent" not in labels:
+        if not labels.intersection({"ready-for-agent", "needs-human"}):
             not_ready.append(entry)
             continue
 
@@ -1040,7 +1047,10 @@ def compute_ready_wave(
             waiting_on_blockers.append(entry)
             continue
 
-        ready_candidates.append(entry)
+        if "needs-human" in labels:
+            needs_human.append(entry)
+        else:
+            ready_candidates.append(entry)
 
     wave: list[dict[str, Any]] = []
     deferred_conflicts: list[dict[str, Any]] = []
@@ -1054,12 +1064,12 @@ def compute_ready_wave(
         conflicts_with_wave = any(paths_conflict(cand["touches"], picked["touches"]) for picked in wave)
         if conflicts_with_active or conflicts_with_wave:
             deferred_conflicts.append(cand)
-        elif len(wave) >= max_workers:
+        elif len(in_progress) + len(wave) >= max_workers:
             deferred_capacity.append(cand)
         else:
             wave.append(cand)
 
-    stalled = bool(open_children) and not wave and not in_progress and not in_review
+    stalled = bool(open_children) and not any((wave, in_progress, in_review, needs_human, needs_grilling, not_ready))
 
     return {
         "parent": parent_id,
@@ -1150,11 +1160,11 @@ def list_issues(config: dict[str, Any], repo_root: Path, state: str = "all", lim
     raise ValueError(f"Unsupported platform: {platform}")
 
 
-def list_triage_issues(all_issues: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def list_triage_issues(all_issues: list[dict[str, Any]], parent: int | None = None) -> list[dict[str, Any]]:
     """Filter open issues needing triage or grilling."""
     out: list[dict[str, Any]] = []
     for iss in all_issues:
-        if _issue_state(iss) == "closed":
+        if _issue_state(iss) == "closed" or (parent is not None and _extract_parent_from_issue(iss) != parent):
             continue
         labels = _extract_labels(iss)
         if "needs-triage" in labels or "needs-grilling" in labels or not (labels & TRIAGE_SKIP_LABELS):
@@ -1400,19 +1410,17 @@ def _rule_evidence_problems(config: dict[str, Any], repo_root: Path, tid: str, h
     """Problems that block closing a ticket at head: the rules file, the evidence files and the rule results.
 
     This is the check land-ticket and close-wave make (bong_flow), read from the main checkout's rules. Only the
-    must rules the ticket's gate ran under bind the rule results (see bong_flow._close_bound_rules).
+    must rules the ticket's gate ran under bind the rule results.
     """
     # bong_flow imports this module when it loads, so it is imported here, when both are loaded.
     import bong_flow
 
     parsed = bong_flow.load_rules(repo_root)
     try:
-        applied = bong_flow._close_bound_rules(
-            repo_root, int(tid), bong_flow._ticket_applying_must(config, repo_root, int(tid), parsed)
-        )
+        applied = bong_flow._ticket_applying_must(config, repo_root, int(tid), parsed)
     except (RuntimeError, ValueError, OSError) as exc:
         return [f"cannot read ticket #{tid} for its Touches: {bong_flow._one_line(exc)}"]
-    return bong_flow._ticket_evidence_problems(repo_root, int(tid), head, parsed, applied)
+    return bong_flow._historical_evidence_problems(repo_root, int(tid), head, parsed, applied)
 
 
 def _in_spec_branch(repo_root: Path, head: str, branch: str | None = None) -> bool:
@@ -1491,6 +1499,123 @@ def _clear_state_labels(config: dict[str, Any], repo_root: Path, tid: str) -> di
     return {"labels": "cleared"}
 
 
+def _open_prototype_dependents(
+    issues: list[dict[str, Any]], ticket: int, parent: int | None,
+) -> list[int]:
+    """Find direct and indirect open dependents in the prototype's spec."""
+    downstream: dict[int, list[int]] = defaultdict(list)
+    for issue in issues:
+        if _issue_state(issue) == "closed" or _extract_parent_from_issue(issue) != parent:
+            continue
+        number = _issue_num(issue)
+        for blocker in _extract_blockers_from_issue(issue):
+            downstream[blocker].append(number)
+    affected = {ticket}
+    pending = deque([ticket])
+    while pending:
+        for number in downstream.get(pending.popleft(), []):
+            if number not in affected:
+                affected.add(number)
+                pending.append(number)
+    return sorted(affected - {ticket})
+
+
+def _design_blob(path: Path, checkout: Path) -> str:
+    """Hash the file as Git would stage it at docs/design.md, including line-ending conversion."""
+    result = run_cmd(
+        ["git", "hash-object", "--path=docs/design.md", "--", str(path)],
+        cwd=checkout,
+    )
+    return result.stdout.strip()
+
+
+def _verify_prototype_design(
+    config: dict[str, Any],
+    repo_root: Path,
+    tid: str,
+    issue: dict[str, Any],
+    approved_design: str | None,
+    config_path: str,
+) -> dict[str, Any]:
+    """Check approved design against the committed UI base and already-existing dependent worktrees."""
+    from bong_worktree import (
+        _branch_exists,
+        _checked_out_worktrees,
+        _default_base_branch,
+        _spec_branch,
+        _spec_worktree,
+        _ticket_branch,
+        _ticket_worktree,
+    )
+
+    design_path = "docs/design.md"
+    approved = repo_root / (approved_design if approved_design is not None else design_path)
+    if not approved.is_file():
+        raise EvidenceError(tid, [f"Approved design file {approved} is missing; supply it with --approved-design."])
+    approved_bytes = approved.read_bytes()
+    design = approved_bytes.decode("utf-8")
+    status_lines = [line.strip() for line in _masked_lines(design.splitlines()) if re.match(r"\s*Status\s*:", line, re.I)]
+    if status_lines != ["Status: active"]:
+        raise EvidenceError(tid, [f"Approved design {approved} must contain exactly one explicit Status: active line."])
+    hashed = subprocess.run(
+        ["git", "hash-object", "--path=docs/design.md", "--stdin"],
+        cwd=repo_root,
+        input=approved_bytes,
+        capture_output=True,
+    )
+    if hashed.returncode != 0:
+        raise EvidenceError(tid, [f"Cannot hash approved design {approved}: {hashed.stderr.decode(errors='replace').strip()}"])
+    blob = hashed.stdout.decode("ascii").strip()
+
+    parent = _extract_parent_from_issue(issue)
+    spec_branch = _spec_branch(parent) if parent is not None else None
+    active_spec = spec_branch is not None and _branch_exists(repo_root, spec_branch)
+    base = f"refs/heads/{spec_branch}" if active_spec else _default_base_branch(repo_root, config_path)
+    refs = [base]
+    branches = {spec_branch} if active_spec else set()
+    checkouts = _checked_out_worktrees(repo_root)
+    problems = []
+    if parent is not None:
+        spec_path = _spec_worktree(repo_root, parent).resolve()
+        if (spec_path.exists() or spec_path in checkouts) and (
+            checkouts.get(spec_path) != spec_branch or not (spec_path / ".git").exists()
+        ):
+            problems.append(f"{spec_path} must check out {spec_branch}; restore that worktree before closing the prototype.")
+    issues = list_issues(config, repo_root, state="open")
+    for dependent in _open_prototype_dependents(issues, int(tid), parent):
+        branch = _ticket_branch(dependent)
+        path = _ticket_worktree(repo_root, dependent).resolve()
+        if _branch_exists(repo_root, branch):
+            refs.append(f"refs/heads/{branch}")
+            branches.add(branch)
+        if (path.exists() or path in checkouts) and (
+            checkouts.get(path) != branch or not (path / ".git").exists()
+        ):
+            problems.append(f"{path} must check out {branch}; restore that worktree before closing the prototype.")
+
+    for ref in refs:
+        source = f"{ref}:{design_path}"
+        committed = run_cmd(["git", "rev-parse", "--verify", source], cwd=repo_root, check=False)
+        if committed.returncode != 0:
+            problems.append(f"{source} is missing; commit or integrate the approved design on {ref}.")
+        elif committed.stdout.strip() != blob:
+            problems.append(f"{source} differs from the approved design; integrate the approved design on {ref}.")
+
+    worktrees = []
+    for checkout, branch in sorted(checkouts.items()):
+        if branch not in branches:
+            continue
+        path = checkout / design_path
+        worktrees.append(str(checkout))
+        if not path.is_file() or path.is_symlink():
+            problems.append(f"{path} is missing or not a regular file; restore the approved design in this worktree.")
+        elif _design_blob(path, checkout) != blob:
+            problems.append(f"{path} differs from the approved design; update this worktree.")
+    if problems:
+        raise EvidenceError(tid, problems)
+    return {"blob": blob, "refs": refs, "worktrees": worktrees}
+
+
 def ticket_close(
     config: dict[str, Any],
     repo_root: Path,
@@ -1499,6 +1624,8 @@ def ticket_close(
     comment_text: str = "",
     no_evidence: str | None = None,
     parent: str | int | None = None,
+    approved_design: str | None = None,
+    config_path: str = DEFAULT_CONFIG_PATH,
 ) -> dict[str, Any]:
     """Close an issue ONLY when --verified is asserted and its evidence passes, or no_evidence gives a reason.
 
@@ -1527,6 +1654,17 @@ def ticket_close(
     if _is_parent_spec(issue):
         raise EvidenceError(tid, [PARENT_SPEC_REFUSAL.format(number=tid)])
 
+    design = None
+    if "prototype" in _extract_labels(issue):
+        try:
+            design = _verify_prototype_design(config, repo_root, tid, issue, approved_design, config_path)
+        except EvidenceError:
+            raise
+        except (RuntimeError, ValueError, OSError) as exc:
+            raise EvidenceError(tid, [f"Cannot verify approved design: {exc}"]) from exc
+    elif approved_design is not None:
+        raise EvidenceError(tid, ["--approved-design only applies to prototype tickets."])
+
     if reason is None:
         evidence: dict[str, Any] = {
             "evidence": "checked",
@@ -1550,6 +1688,11 @@ def ticket_close(
     lines = [comment_text] if comment_text else []
     if reason is not None:
         lines.append(f"Closed without evidence files: {reason}")
+    if design is not None:
+        result["prototype_design"] = design
+        refs = ", ".join(design["refs"])
+        worktrees = f" and {len(design['worktrees'])} checked-out worktree(s)" if design["worktrees"] else ""
+        lines.append(f"Verified approved docs/design.md (blob {design['blob']}) on {refs}{worktrees}.")
     body = "\n".join(lines)
     if not body:
         return {**result, "comment": "none"}
@@ -1689,6 +1832,18 @@ def _finish_comment(branch: str, pr: str, url: str) -> str:
     return f"Spec branch {branch} pushed; its pull request waits for a person to merge."
 
 
+def _publish_approval(
+    head: str, branch: str, base: str, lock: dict[str, str], no_pr: bool,
+    draft: bool, title: str | None, body: str,
+) -> dict[str, str]:
+    destination = lock["normalized_origin"]
+    operation = "push only" if no_pr else f"open a {'draft ' if draft else ''}pull request into {base}"
+    question = f"Publish {branch} at {head} to {destination} ({operation})?"
+    inputs = [head, branch, base, destination, lock["platform"], lock["repo"], no_pr, draft, title, body]
+    revision = hashlib.sha256(json.dumps(inputs, ensure_ascii=True).encode("ascii")).hexdigest()
+    return {"key": "publish", "head_sha": head, "revision": revision, "question": question}
+
+
 def finish_spec(
     config: dict[str, Any],
     repo_root: Path,
@@ -1697,6 +1852,8 @@ def finish_spec(
     dry_run: bool = False,
     title: str | None = None,
     draft: bool = False,
+    approval: str | None = None,
+    state_path: str = DEFAULT_STATE_PATH,
 ) -> dict[str, Any]:
     """Push bong/spec-<parent> and open a pull request into remote.branch; the parent gets awaiting-merge and stays open.
 
@@ -1707,24 +1864,27 @@ def finish_spec(
     """
     parent = validate_id(parent_id)
     base = _remote_base(config)
-    verify_remote_lock(config, repo_root)
+    lock = verify_remote_lock(config, repo_root)
     platform, cli, repo, _ = get_remote_spec(config)
     branch = f"bong/spec-{parent}"
-    if not _ref_exists(repo_root, f"refs/heads/{branch}"):
+    branch_ref = f"refs/heads/{branch}"
+    head_result = run_cmd(["git", "rev-parse", "--verify", branch_ref], cwd=repo_root, check=False)
+    if head_result.returncode != 0:
         raise RuntimeError(f"Local branch {branch} not found; run the spec's ticket merges first, then finish spec #{parent}.")
+    head = head_result.stdout.strip()
 
     open_children, closed_children = _spec_children(config, repo_root, int(parent))
     if open_children:
         return {"status": "refused", "open_children": sorted(_issue_num(iss) for iss in open_children)}
 
     base_ref = _base_ref(repo_root, base)
-    ahead = int(run_cmd(["git", "rev-list", "--count", f"{base_ref}..{branch}"], cwd=repo_root).stdout.strip())
+    ahead = int(run_cmd(["git", "rev-list", "--count", f"{base_ref}..{head}"], cwd=repo_root).stdout.strip())
     if ahead == 0:
         return {"status": "refused", "reason": f"spec branch has no commits ahead of {base}"}
     warnings: list[str] = []
     if _ref_exists(repo_root, f"refs/remotes/origin/{base}"):
         behind = int(
-            run_cmd(["git", "rev-list", "--count", f"{branch}..origin/{base}"], cwd=repo_root).stdout.strip()
+            run_cmd(["git", "rev-list", "--count", f"{head}..origin/{base}"], cwd=repo_root).stdout.strip()
         )
         if behind > 0:
             warnings.append(
@@ -1733,18 +1893,44 @@ def finish_spec(
             )
 
     body = _pr_body(int(parent), closed_children)
-    push_cmd = ["git", "push", "-u", "origin", branch]
+    push_urls = run_cmd(["git", "remote", "get-url", "--push", "--all", "origin"], cwd=repo_root).stdout.splitlines()
+    if not push_urls or any(normalize_remote_url(url) != lock["normalized_origin"] for url in push_urls):
+        raise RuntimeError("Remote lock mismatch: origin push URLs must target the locked repository.")
     label_cmd = build_label_edit_cmd(platform, cli, repo, parent, [FINISH_SPEC_LABEL], [])
     pr_title = None if no_pr else _pr_title(config, repo_root, parent, title)
+    approval_details = _publish_approval(head, branch, base, lock, no_pr, draft, pr_title, body)
+    pinned_push = ["git", "push", "--no-follow-tags", "--recurse-submodules=no", "origin", f"{head}:{branch_ref}"]
 
     if dry_run:
-        commands = [push_cmd]
+        commands = [pinned_push]
         if not no_pr:
             commands.append(build_pr_create_cmd(platform, cli, repo, base, branch, pr_title, "<body-file>", body, draft))
         commands.append(label_cmd)
-        return {"status": "dry-run", "commands": commands, "body": body}
+        return {"status": "dry-run", "commands": commands, "body": body, "approval": approval_details}
 
-    run_cmd(push_cmd, cwd=repo_root)
+    from bong_flow import current_decision
+
+    state = load_json(resolve_repo_path(state_path, repo_root), default={})
+    if not isinstance(state, dict):
+        raise ValueError("Publication decision state must be a JSON object.")
+    decision = current_decision(state, int(parent), approval_details["key"])
+    if approval is not None or decision is not None:
+        revision = approval_details["revision"]
+        if (
+            decision is None or decision["answer"] != "approve"
+            or decision["revision"] != revision or decision["question"] != approval_details["question"]
+            or (approval is not None and approval != revision)
+        ):
+            return {
+                "status": "refused",
+                "reason": "Publication approval is missing, rejected, pending or stale; rerun finish-spec --dry-run.",
+                "approval": approval_details,
+            }
+        run_cmd(pinned_push, cwd=repo_root)
+        if _ref_exists(repo_root, f"refs/remotes/origin/{branch}") and _ref_exists(repo_root, branch_ref):
+            run_cmd(["git", "branch", f"--set-upstream-to=origin/{branch}", branch], cwd=repo_root)
+    else:
+        run_cmd(["git", "push", "-u", "origin", branch], cwd=repo_root)
     pr, url = "skipped", ""
     if no_pr:
         # Read the labels before the label step adds awaiting-merge, or every run would look already labelled.
@@ -1784,6 +1970,7 @@ def _max_workers_arg(text: str) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="bong-skills issue tracker CLI (gh / gt / glab)")
     parser.add_argument("--config", default=DEFAULT_CONFIG_PATH, help="Path to .bong/config.json")
+    parser.add_argument("--state", default=DEFAULT_STATE_PATH, help="Path to .bong/state.json")
     add_common_args(parser)
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -1803,7 +1990,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_wave.add_argument("--max-workers", type=_max_workers_arg, default=None, help="Override runtime.max_parallel_workers")
     p_wave.add_argument("--full", action="store_true", help="Add each ticket's blocked_by and body")
 
-    sub.add_parser("list-triage", help="List open issues needing triage or grilling")
+    p_triage = sub.add_parser("list-triage", help="List open issues needing triage or grilling")
+    triage_scope = p_triage.add_mutually_exclusive_group()
+    triage_scope.add_argument("--parent", help="Only list children of this spec issue")
+    triage_scope.add_argument("--ticket", help="Only list this issue")
 
     p_view = sub.add_parser("ticket-view", help="View issue brief as JSON; --full adds body and comments")
     p_view.add_argument("ticket_id", help="Issue number")
@@ -1846,6 +2036,11 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="<reason>",
         help="Close without evidence files (prototype or needs-human tickets); the reason goes in the closing comment",
     )
+    p_cls.add_argument(
+        "--approved-design",
+        metavar="FILE",
+        help="Approved prototype design to verify before closing; defaults to the main checkout's docs/design.md",
+    )
 
     p_fin = sub.add_parser(
         "finish-spec",
@@ -1854,6 +2049,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_fin.add_argument("parent", help="Parent spec issue number")
     p_fin.add_argument("--no-pr", action="store_true", help="Push and label only; open no pull request")
     p_fin.add_argument("--dry-run", action="store_true", help="Print the commands and the body without running them")
+    p_fin.add_argument("--approval", metavar="REVISION", help="Require the matching recorded publication approval")
     p_fin.add_argument("--title", default=None, help="Pull request title; default is the parent issue title")
     p_fin.add_argument("--draft", action="store_true", help="Open the pull request as a draft")
 
@@ -1909,9 +2105,11 @@ def main(argv: list[str] | None = None) -> int:
                 full=args.full,
             )
         elif args.command == "list-triage":
+            parent = int(validate_id(args.parent)) if args.parent is not None else None
+            ticket = validate_id(args.ticket) if args.ticket is not None else None
             verify_remote_lock(config, repo_root)
-            issues = list_issues(config, repo_root, state="open")
-            out = {"triage": list_triage_issues(issues)}
+            issues = [ticket_view(config, repo_root, ticket)] if ticket else list_issues(config, repo_root, state="open")
+            out = {"triage": list_triage_issues(issues, parent)}
         elif args.command == "ticket-view":
             tid = validate_id(args.ticket_id)
             verify_remote_lock(config, repo_root)
@@ -1943,7 +2141,8 @@ def main(argv: list[str] | None = None) -> int:
             tid = validate_id(args.ticket_id)
             text = _read_text_arg(args.comment, args.comment_file)
             out = ticket_close(
-                config, repo_root, tid, args.verified, comment_text=text, no_evidence=args.no_evidence
+                config, repo_root, tid, args.verified, comment_text=text, no_evidence=args.no_evidence,
+                approved_design=args.approved_design, config_path=args.config,
             )
         elif args.command == "finish-spec":
             result = finish_spec(
@@ -1954,6 +2153,8 @@ def main(argv: list[str] | None = None) -> int:
                 dry_run=args.dry_run,
                 title=args.title,
                 draft=args.draft,
+                approval=args.approval,
+                state_path=args.state,
             )
             emit(result, pretty=args.pretty)
             return 0 if result["status"] in ("ok", "dry-run") else 1

@@ -45,7 +45,7 @@ BUDGETS = {
     "setup-bong-skills": 4800,
     "bong-plan": 4600,
     "bong-review": 3300,
-    "bong-prototype": 3100,
+    "bong-prototype": 3300,  # Describe how to check the spec base and any existing UI branches and worktrees.
     "bong-triage": 3100,
 }
 DESCRIPTION_LIMIT = 200
@@ -64,6 +64,10 @@ MUST_KEEP = {
     },
     "bong-prototype": {
         "no production UI before approval": "no production ui before",
+        "inspect committed design": "git show <ref>:docs/design.md",
+        "keep gate open on stale design": "if any copy is missing or differs, leave the gate open",
+        "recheck before close": "recheck the copies, then close",
+        "close validates even without evidence": "even with `--no-evidence`",
     },
     "bong-triage": {
         "no close without confirmation": "never close a ticket without",
@@ -74,6 +78,8 @@ MUST_KEEP = {
         "fresh-context review": "fresh context",
         "context sync": "docs/context.md",
         "pause on needs-human": "needs-human",
+        "durable publication approval": "durable publication approval",
+        "confirm worker stopped": "confirming the previous writer stopped",
         "stop after post-advisor cap": "stop and ask the user",
         "a person merges": "a person merges",
     },
@@ -121,7 +127,7 @@ Keep the queue clean so workers only get unambiguous tickets.
 ## Step 1: Preflight
 
 ```bash
-python3 .bong/scripts/bong_flow.py preflight --need 2
+python3 .bong/scripts/bong_flow.py preflight --need 3
 ```
 
 ## Step 2: Classify
@@ -421,8 +427,8 @@ def check_preflight(body: str) -> list[tuple[str, str]]:
         value = int(need)
     except ValueError:
         return [("preflight", f"--need value '{need}' is not an integer")]
-    if not 2 <= value <= BONG_VERSION:
-        return [("preflight", f"--need {value} is outside 2..{BONG_VERSION}")]
+    if value != BONG_VERSION:
+        return [("preflight", f"--need {value} must match the bundled script version {BONG_VERSION}")]
     return []
 
 
@@ -515,7 +521,12 @@ def _self_test_samples() -> list[tuple[str, str, set[str]]]:
         ("oversized file", GOOD_SAMPLE + "Keep the queue clean for every worker.\n" * 80, {"budget"}),
         (
             "first call not preflight",
-            _edit(GOOD_SAMPLE, "bong_flow.py preflight --need 2", "bong_tracker.py verify"),
+            _edit(GOOD_SAMPLE, "bong_flow.py preflight --need 3", "bong_tracker.py verify"),
+            {"preflight"},
+        ),
+        (
+            "preflight accepts scripts older than the skill pack",
+            _edit(GOOD_SAMPLE, "preflight --need 3", "preflight --need 2"),
             {"preflight"},
         ),
         ("removed config key", GOOD_SAMPLE + "Set `roles.worker.spawn` to `eager` in the config.\n", {"removed-key"}),

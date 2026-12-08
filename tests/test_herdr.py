@@ -58,7 +58,13 @@ def _herdr_fake(calls: list[list[str]], options: dict) -> Callable[..., subproce
 
     def fake_run(cmd, cwd=None, input_text=None, check=True):
         calls.append(list(cmd))
-        stdout = json.dumps({"result": {"pane": {"pane_id": "w1:p9"}, "agent": {"state": options["agent_state"]}}})
+        agent = {
+            "agent_status": options["agent_state"],
+            "pane_id": options.get("agent_pane_id", "w1:p9"),
+            "terminal_id": options.get("terminal_id", "term_9"),
+        }
+        pane = {"pane_id": "w1:p9", "terminal_id": options.get("pane_terminal_id", "term_9")}
+        stdout = json.dumps({"result": {"pane": pane, "agent": agent}})
         stderr, code = "", 0
         if cmd[:3] == ["herdr", "agent", "start"] and options["start_fails"]:
             code, stderr = 1, "start boom"
@@ -74,8 +80,14 @@ def _herdr_fake(calls: list[list[str]], options: dict) -> Callable[..., subproce
             code, stderr = 1, "split boom"
         elif cmd[:3] == ["herdr", "agent", "get"] and options.get("get_fails"):
             code, stderr = 1, "get boom"
-        if cmd[:3] == ["herdr", "agent", "prompt"] and code == 0 and options.get("state_after_prompt"):
+        elif cmd[:3] == ["herdr", "agent", "get"] and options.get("agent_missing"):
+            code, stderr = 1, json.dumps({"error": {"code": "agent_not_found"}})
+        elif cmd[:3] in (["herdr", "pane", "get"], ["herdr", "pane", "close"]) and options.get("pane_missing"):
+            code, stderr = 1, json.dumps({"error": {"code": "pane_not_found"}})
+        if cmd[:3] == ["herdr", "agent", "prompt"] and options.get("state_after_prompt"):
             options["agent_state"] = options["state_after_prompt"]
+            if callback := options.get("on_prompt"):
+                callback()
         if check and code != 0:
             raise RuntimeError(f"Command failed ({code}): {' '.join(cmd)}\n{stderr}")
         return subprocess.CompletedProcess(cmd, code, stdout=stdout, stderr=stderr)
@@ -168,18 +180,23 @@ class TestAdvisorConsultationCounter(_HerdrRepo):
 
 
 class TestSpawnAndStopPanes(_HerdrRepo):
-    def test_failed_agent_start_closes_the_new_pane(self) -> None:
+    def test_ambiguous_worker_start_retains_pane_for_reconnect(self) -> None:
         self.herdr["start_fails"] = True
-        with self.assertRaisesRegex(RuntimeError, r"pane w1:p9 closed: yes"):
+        with self.assertRaisesRegex(RuntimeError, r"Could not confirm start.*pane w1:p9"):
             bong_herdr.spawn_agent_pane(self.config(), "worker", name="worker-1", repo_root=self.root)
-        self.assertIn(["herdr", "pane", "close", "w1:p9"], self.calls)
-        self.assertNotIn("worker-1", self.state()["panes"])
+        self.assertNotIn(["herdr", "pane", "close", "w1:p9"], self.calls)
+        self.assertEqual(self.state()["panes"]["worker-1"]["pane_id"], "w1:p9")
+        self.calls.clear()
+        self.herdr["agent_state"] = "working"
+        recovered = bong_herdr.spawn_agent_pane(self.config(), "worker", name="worker-1", repo_root=self.root)
+        self.assertEqual((recovered["status"], recovered["lifecycle"]), ("reused", "working"))
+        self.assertEqual(self.calls, [["herdr", "status"], ["herdr", "agent", "get", "worker-1"]])
 
     def test_failed_close_after_failed_start_is_reported(self) -> None:
         self.herdr["start_fails"] = True
         self.herdr["close_fails"] = True
         with self.assertRaisesRegex(RuntimeError, r"pane w1:p9 closed: no"):
-            bong_herdr.spawn_agent_pane(self.config(), "worker", name="worker-1", repo_root=self.root)
+            bong_herdr.spawn_agent_pane(self.config(), "advisor", repo_root=self.root)
         self.assertIn(["herdr", "pane", "close", "w1:p9"], self.calls)
 
     def seed_worker_pane(self) -> None:
@@ -384,7 +401,7 @@ class TestHerdrAndAdvisorEscalation(unittest.TestCase):
                 if cmd[:3] == ["herdr", "agent", "start"]:
                     return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"ok": True}), stderr="")
                 if cmd[:3] == ["herdr", "agent", "get"]:
-                    return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"result": {"agent": {"state": "blocked"}}}), stderr="")
+                    return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"result": {"agent": {"state": "blocked", "pane_id": "w1:p2"}}}), stderr="")
                 if cmd[:3] == ["herdr", "agent", "read"]:
                     return subprocess.CompletedProcess(cmd, 0, stdout="Approve tool?", stderr="")
                 raise AssertionError(f"Unexpected cmd: {cmd}")
@@ -584,9 +601,11 @@ class _HerdrCliRepo(_HerdrRepo):
 
     def seed_panes(self, panes: dict[str, str]) -> None:
         """Write state.json with one tracked pane per agent: agent name -> pane id."""
-        pane = {"role": "worker", "kind": "codex", "model": "", "effort": "", "cwd": str(self.root)}
+        pane = {"role": "worker", "kind": "codex", "model": "", "effort": "", "cwd": str(self.root), "attempt": None}
         records = {name: {"pane_id": pane_id, **pane} for name, pane_id in panes.items()}
         self.write_state({"panes": records, "tickets": {}})
+        if len(panes) == 1:
+            self.herdr["agent_pane_id"] = next(iter(panes.values()))
 
 
 class TestHerdrSubcommands(_HerdrCliRepo):
@@ -936,6 +955,7 @@ class TestSpawnReuseMatch(_HerdrCliRepo):
         self.addCleanup(links.cleanup)
         link = Path(links.name) / "repo-link"
         os.symlink(self.root, link)
+        self.herdr["agent_pane_id"] = "w1:p2"
         self.write_state(
             {
                 "panes": {
@@ -1365,6 +1385,115 @@ class TestHerdrConfigAndNormalization(_HerdrCliRepo):
             statuses = sorted([f1.result()["status"], f2.result()["status"]])
         self.assertEqual(statuses, ["already_consulted", "brief_ready"])
         self.assertEqual(self.state()["tickets"]["21"]["advisor_consultations"], 1)
+
+
+class TestTrackedWorkerRecovery(_HerdrCliRepo):
+    def setUp(self) -> None:
+        super().setUp()
+        self.seed_panes({"worker-7": "w1:p9"})
+        self.handoff = self.root / "worker.md"
+        self.handoff.write_text("Older worker summary", encoding="utf-8")
+
+    def ask_worker(self, *extra: str) -> dict:
+        result = self.run_main(
+            self.config(), "ask", "worker-7", "--cwd", str(self.root),
+            "--handoff", str(self.handoff), "--prompt", "Implement ticket", "--timeout", "50", *extra,
+        )
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def observe(self) -> dict:
+        result = self.run_main(self.config(), "observe", "worker-7", "--cwd", str(self.root))
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def test_timeout_while_working_is_read_only_on_reconnect_and_recovers_new_handoff(self) -> None:
+        self.herdr.update(prompt_fail=(1, PROMPT_TIMEOUT_STDERR), state_after_prompt="working")
+        self.herdr["on_prompt"] = lambda: self.assertEqual(self.state()["panes"]["worker-7"]["attempt"]["phase"], "pending")
+        output = self.ask_worker()
+        self.assertEqual((output["status"], output["timeout_ms_used"]), ("working", 50))
+        self.assertEqual(
+            self.calls,
+            [
+                ["herdr", "status"],
+                ["herdr", "agent", "get", "worker-7"],
+                ["herdr", "agent", "prompt", "worker-7", "Implement ticket", "--wait", "--timeout", "50"],
+                ["herdr", "agent", "get", "worker-7"],
+            ],
+        )
+        state = (self.root / ".bong" / "state.json").read_bytes()
+        self.calls.clear()
+        self.assertEqual(self.observe()["status"], "working")
+        self.assertEqual(self.ask_worker("--retry")["status"], "working")
+        self.assertEqual(self.calls, [["herdr", "status"], ["herdr", "agent", "get", "worker-7"]] * 2)
+        self.assertEqual((self.root / ".bong" / "state.json").read_bytes(), state)
+
+        self.herdr["agent_state"] = "done"
+        self.handoff.write_text("New worker summary", encoding="utf-8")
+        recovered = self.observe()
+        self.assertEqual((recovered["status"], recovered["handoff_content"]), ("ok", "New worker summary"))
+        self.assertEqual(self.ask_worker()["status"], "ok")
+        self.assertFalse(any(cmd[:3] == ["herdr", "agent", "prompt"] for cmd in self.calls))
+
+    def test_timeout_with_blocked_worker_surfaces_dialog(self) -> None:
+        self.herdr.update(prompt_fail=(1, PROMPT_TIMEOUT_STDERR), state_after_prompt="blocked")
+        output = self.ask_worker()
+        self.assertEqual(output["status"], "blocked")
+        self.assertIn("terminal_output", output)
+        self.assertEqual(self.ask_worker("--retry")["status"], "blocked")
+        self.assertEqual(sum(cmd[:3] == ["herdr", "agent", "prompt"] for cmd in self.calls), 1)
+
+    def test_settled_worker_with_stale_handoff_fails_until_explicit_rebrief(self) -> None:
+        self.herdr["state_after_prompt"] = "done"
+        output = self.ask_worker()
+        self.assertEqual(output["status"], "failed")
+        self.assertNotIn("handoff_content", output)
+        self.assertEqual(self.ask_worker()["status"], "failed")
+        self.herdr["on_prompt"] = lambda: self.handoff.write_text("Fresh summary", encoding="utf-8")
+        retry = self.ask_worker("--retry")
+        self.assertEqual((retry["status"], retry["handoff_content"]), ("ok", "Fresh summary"))
+        self.assertEqual(sum(cmd[:3] == ["herdr", "agent", "prompt"] for cmd in self.calls), 2)
+
+    def test_ambiguous_request_cannot_be_retried_while_submission_unknown(self) -> None:
+        self.herdr.update(prompt_fail=(1, PROMPT_TIMEOUT_STDERR), state_after_prompt="idle")
+        self.assertEqual(self.ask_worker()["status"], "unknown")
+        self.assertEqual(self.ask_worker("--retry")["status"], "unknown")
+        self.assertEqual(sum(cmd[:3] == ["herdr", "agent", "prompt"] for cmd in self.calls), 1)
+
+    def test_transient_lookup_and_identity_mismatch_refuse_to_spawn_or_prompt(self) -> None:
+        for options in ({"get_fails": True}, {"agent_pane_id": "w7:p1"}, {"agent_missing": True}):
+            with self.subTest(options=options), mock.patch.dict(self.herdr, options):
+                self.assertEqual(self.ask_worker()["status"], "unknown")
+                result = self.run_main(self.config(), "spawn", "worker", "--name", "worker-7", "--cwd", str(self.root))
+                self.assertEqual(json.loads(result.stdout)["status"], "unknown")
+        self.assertFalse(any(cmd[2:3] in (["split"], ["start"], ["prompt"]) for cmd in self.calls))
+
+    def test_missing_pane_is_failure_and_stop_clears_its_record(self) -> None:
+        self.herdr.update(agent_missing=True, pane_missing=True)
+        self.assertEqual(self.observe()["status"], "failed")
+        self.assertEqual(self.ask_worker("--retry")["status"], "failed")
+        self.assertFalse(any(cmd[:3] == ["herdr", "agent", "prompt"] for cmd in self.calls))
+        stopped = self.run_main(self.config(), "stop", "--name", "worker-7")
+        self.assertEqual(stopped.exit_code, 0, stopped.stderr)
+        self.assertNotIn("worker-7", self.state()["panes"])
+
+    def test_legacy_idle_worker_with_no_submission_history_is_ambiguous(self) -> None:
+        state = self.state()
+        del state["panes"]["worker-7"]["attempt"]
+        self.write_state(state)
+        self.assertEqual(self.observe()["status"], "unknown")
+        self.assertEqual(self.ask_worker("--retry")["status"], "unknown")
+        self.assertFalse(any(cmd[:3] == ["herdr", "agent", "prompt"] for cmd in self.calls))
+
+    def test_replaced_terminal_cannot_inherit_the_old_worker_record(self) -> None:
+        state = self.state()
+        state["panes"]["worker-7"]["terminal_id"] = "term_before_restart"
+        self.write_state(state)
+        self.assertEqual(self.ask_worker()["status"], "unknown")
+        stopped = self.run_main(self.config(), "stop", "--name", "worker-7")
+        self.assertEqual(stopped.exit_code, 1)
+        self.assertFalse(any(cmd[:3] == ["herdr", "agent", "prompt"] for cmd in self.calls))
+        self.assertFalse(any(cmd[:3] == ["herdr", "pane", "close"] for cmd in self.calls))
 
 
 if __name__ == "__main__":

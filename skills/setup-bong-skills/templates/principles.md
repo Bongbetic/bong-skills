@@ -16,14 +16,14 @@ Priority order: Security; Correctness and data integrity; Change discipline and 
 - **P5 Validate at boundaries:** Validate untrusted input, payloads, uploads and config. Skip checks types already prove.
 - **P6 Actionable errors:** Errors name operation, identifier (no secrets) and cause. Never swallow them or fall back silently.
 - **P7 Explicit states:** Encode states, transitions and units in types or constraints, not loose flags or magic strings.
-- **P8 Atomic state:** Check preconditions before mutating; wrap multi-record changes in transactions; make retries idempotent.
+- **P8 Atomic state:** Check preconditions and apply writes in one transaction or critical section. Across systems, make retries idempotent and handle partial success.
 - **P9 Compatibility and migrations:** No breaking change to a public contract or stored data without a ticket naming it. Migrations are reversible or have a rollback.
 - **P10 Concurrency:** Shared mutable state has one owner or a lock. Assume concurrent callers unless code proves otherwise.
 
 ## Change discipline and agent conduct
 
-- **P11 Change discipline:** Do only what the ticket asks; nothing speculative. Touch only what the change needs; remove only orphans you made.
-- **P12 Agent conduct:** Stop and ask when unclear or two readings exist. Never run destructive or irreversible commands (data deletion, force-push, production changes) without the user.
+- **P11 Change discipline:** Follow the requested task and target, including during review and triage. Touch only what the change needs and remove only orphans you made.
+- **P12 Agent conduct:** Resolve routine, reversible choices from evidence. Seek user approval for consequential ambiguity or destructive or irreversible actions. Workers escalate through the Orchestrator and never ask the user directly.
 
 ## Simplicity and design
 
@@ -47,4 +47,4 @@ Priority order: Security; Correctness and data integrity; Change discipline and 
 - **P24 TDD:** For logic and fixes: failing test first, minimal code to pass, then refactor, tests green.
 - **P25 Behavior, not mocks:** Assert observable outcomes, boundaries and failures with literal values. Never mock the unit under test or weaken assertions.
 - **P26 Never silence checks:** Fix root causes of lint, type, security and coverage failures. No suppressions or type escapes; document real false positives inline.
-- **P27 Honest verification:** After final edits, run every check in `.bong/config.json` (`checks`), the only home of check commands. Report commands, results and gaps.
+- **P27 Honest verification:** Bind approvals and results to the exact revision, acceptance criteria and rules. After final edits, run the stage's configured checks, ticket Verification and applicable mandatory rule checks. Run end-to-end checks at spec completion. Report commands, results and omissions.

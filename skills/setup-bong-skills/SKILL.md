@@ -8,7 +8,7 @@ description: Use when a repository has no .bong/config.json, preflight reports m
 ## 1. Pick the path
 
 ```bash
-python3 .bong/scripts/bong_flow.py preflight --need 2
+python3 .bong/scripts/bong_flow.py preflight --need 3
 ```
 
 - No `.bong/config.json` (a missing script is expected then): first run. Do steps 2 to 8.
@@ -40,7 +40,7 @@ Show the proposed config, the rules, and every file to create or change. Get the
 
 After approval:
 1. Create `.bong/scripts/`, `.bong/refs/`, `docs/plans/` and `.claude/`.
-2. Copy `<skill_dir>/scripts/*.py` to `.bong/scripts/` (`chmod +x`). Copy `protocol.md`, `host-tools.md`, `context7.md` from `<skill_dir>/references/` to `.bong/refs/` (not `interview.md`).
+2. Copy `<skill_dir>/scripts/*.py` to `.bong/scripts/` (`chmod +x`). Copy `protocol.md`, `host-tools.md`, `context7.md` and `human-decisions.md` from `<skill_dir>/references/` to `.bong/refs/` (not `interview.md`).
 3. Write `.bong/config.json` from `<skill_dir>/templates/config.example.json` with the approved values.
 4. Write `AGENTS.md`, `docs/principles.md`, `docs/rules.md`, `docs/design.md` and `docs/context.md` from `<skill_dir>/templates/`, merging into existing files. Approved rules go in the `Rules` section of `docs/rules.md`. No GUI: `Status: none` in `docs/design.md`.
 5. `ln -sfn AGENTS.md CLAUDE.md`, unless `CLAUDE.md` is a real file with its own content (then tell the user). Merge `"plansDirectory": "docs/plans"` into `.claude/settings.json`.

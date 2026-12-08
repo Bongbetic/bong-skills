@@ -22,7 +22,7 @@ try:
 except ImportError:  # Non-POSIX platform: state updates run unlocked.
     fcntl = None
 
-BONG_VERSION = 2
+BONG_VERSION = 3
 DEFAULT_CONFIG_PATH = ".bong/config.json"
 DEFAULT_STATE_PATH = ".bong/state.json"
 DEFAULT_WORKER_TIMEOUT_MS = 1800000
@@ -268,26 +268,27 @@ def _last_error_paragraph(paragraphs: list[str]) -> str:
 
 
 def normalize_remote_url(url: str) -> str:
-    """Normalize git remote URLs (HTTPS, SSH, scp-like) to 'host/owner/repo'."""
+    """Normalize network remotes to 'host/owner/repo' and retain exact local paths."""
     raw = url.strip()
     if not raw:
         return ""
-    raw = raw.rstrip("/")
-    if raw.endswith(".git"):
-        raw = raw[:-4]
 
     scp_match = re.match(r"^(?:[^@]+@)?([^:/]+):(.+)$", raw)
     if "://" not in raw and scp_match:
         host = scp_match.group(1).lower()
-        path = scp_match.group(2).strip("/")
+        path = scp_match.group(2).strip("/").removesuffix(".git")
         return f"{host}/{path.lower()}"
 
     parsed = urlparse(raw)
     host = (parsed.hostname or "").lower()
-    path = parsed.path.strip("/").lower()
+    path = parsed.path.strip("/").removesuffix(".git").lower()
     if host and path:
+        port = parsed.port
+        default_port = {"http": 80, "https": 443, "ssh": 22, "git": 9418}.get(parsed.scheme)
+        if port is not None and port != default_port:
+            host = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
         return f"{host}/{path}"
-    return raw.lower()
+    return f"local:{raw.rstrip('/')}"
 
 
 def normalize_pattern(pattern: str) -> str:
@@ -619,6 +620,7 @@ def validate_id(value: Any) -> str:
 HANDOFFS_DIR = ".bong/handoffs"
 _VERDICT_LINES = {"Verdict: PASS": "PASS", "Verdict: BLOCKED": "BLOCKED"}
 _HEAD_LINE = re.compile(r"Head: ([0-9a-fA-F]{7,64})")
+_CONTEXT_LINE = re.compile(r"Context: ([0-9a-f]{64})")
 _RULE_ITEM = re.compile(r"(R[0-9]+) (ok|fail)")
 _REVIEW_HEAD_MIN_CHARS = 7
 
@@ -661,14 +663,14 @@ def _parse_rules_line(line: str, problems: list[str]) -> dict[str, str] | None:
 
 
 def parse_review_evidence(text: str) -> dict[str, Any]:
-    """Read the first three non-empty lines of a review file: verdict, head sha and rules.
+    """Read the review header: verdict, head SHA, rules and gate context.
 
     Returns verdict ("PASS", "BLOCKED" or None), head (lower-case sha or None), rules (rule id to
     "ok"/"fail", {} for 'Rules: none', None when the line is missing or malformed) and problems, one
     plain sentence per format problem.
     """
-    lines = [line.strip() for line in text.splitlines() if line.strip()][:3]
-    lines += [""] * (3 - len(lines))
+    lines = [line.strip() for line in text.splitlines() if line.strip()][:4]
+    lines += [""] * (4 - len(lines))
     problems: list[str] = []
 
     verdict = _VERDICT_LINES.get(lines[0])
@@ -681,7 +683,9 @@ def parse_review_evidence(text: str) -> dict[str, Any]:
         problems.append("line 2 is not 'Head: <sha>'")
 
     rules = _parse_rules_line(lines[2], problems)
-    return {"verdict": verdict, "head": head, "rules": rules, "problems": problems}
+    context_match = _CONTEXT_LINE.fullmatch(lines[3])
+    context = context_match.group(1) if context_match else None
+    return {"verdict": verdict, "head": head, "rules": rules, "context": context, "problems": problems}
 
 
 def review_head_matches(review_head: str | None, head_sha: str) -> bool:
@@ -727,7 +731,9 @@ def _checks_problems(path: Path, head_sha: str) -> list[str]:
     return problems
 
 
-def _review_problems(path: Path, head_sha: str, required_rules: tuple[str, ...] | list[str]) -> list[str]:
+def _review_problems(
+    path: Path, head_sha: str, required_rules: tuple[str, ...] | list[str], review_context: str | None
+) -> list[str]:
     name = _evidence_name(path)
     if not path.is_file():
         return [f"review file {name} is missing"]
@@ -739,6 +745,8 @@ def _review_problems(path: Path, head_sha: str, required_rules: tuple[str, ...] 
         problems.append(
             f"review file {name} is stale: Head {_short_sha(parsed['head'])} is not {_short_sha(head_sha)}"
         )
+    if review_context is not None and parsed["context"] != review_context:
+        problems.append(f"review file {name} needs a fresh review for the gate's brief and mandatory rule definitions")
 
     rules = parsed["rules"]
     if rules is None:
@@ -767,11 +775,12 @@ def evidence_problems(
     ticket_id: str | int,
     head_sha: str,
     required_rules: tuple[str, ...] | list[str] = (),
+    review_context: str | None = None,
 ) -> list[str]:
     """Reasons the evidence for a ticket is not acceptable at head_sha. An empty list means acceptable."""
     tid = validate_id(ticket_id)
     return _checks_problems(checks_evidence_path(repo_root, tid), head_sha) + _review_problems(
-        review_evidence_path(repo_root, tid), head_sha, required_rules
+        review_evidence_path(repo_root, tid), head_sha, required_rules, review_context
     )
 
 

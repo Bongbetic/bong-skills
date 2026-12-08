@@ -816,6 +816,57 @@ class TestWorktreeSubcommands(_RepoTestCase):
         self.assertIn("git branch bong/spec-78 no-such-branch", error)
         self.assertFalse(self._branch_exists("bong/spec-78"))
 
+    def test_prepare_spec_uses_the_configured_origin_ref_from_a_feature_checkout(self) -> None:
+        self._git(self.repo, "update-ref", "refs/remotes/origin/main", "main")
+        self._git(self.repo, "switch", "-c", "feature")
+        self._git(self.repo, "branch", "-d", "main")
+        self._commit(self.repo, "feature.txt", "feature\n", "feature commit")
+
+        result = self._cli(["prepare-spec", "78"])
+
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["base"], "refs/remotes/origin/main")
+        self.assertEqual(
+            self._git(self.repo, "rev-parse", "bong/spec-78"),
+            self._git(self.repo, "rev-parse", "refs/remotes/origin/main"),
+        )
+        self.assertEqual(self._branch(self.repo), "feature")
+
+    def test_prepare_spec_prefers_the_configured_local_branch(self) -> None:
+        self._git(self.repo, "update-ref", "refs/remotes/origin/main", "main~1")
+        self._git(self.repo, "tag", "main", "main~1")
+        self._git(self.repo, "switch", "-c", "feature")
+
+        result = self._cli(["prepare-spec", "78"])
+
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        self.assertEqual(
+            self._git(self.repo, "rev-parse", "bong/spec-78"),
+            self._git(self.repo, "rev-parse", "refs/heads/main"),
+        )
+
+    def test_prepare_spec_refuses_a_missing_configured_base(self) -> None:
+        self._git(self.repo, "switch", "-c", "feature")
+        self._git(self.repo, "branch", "-d", "main")
+
+        error = self.assert_json_error(self._cli(["prepare-spec", "78"]))
+
+        self.assertIn("Configured base 'main' is missing", error)
+        self.assertFalse(self._branch_exists("bong/spec-78"))
+
+    def test_prepare_spec_uses_current_checkout_without_a_configured_base(self) -> None:
+        path = self.repo / ".bong" / "config.json"
+        config = json.loads(path.read_text(encoding="utf-8"))
+        del config["remote"]["branch"]
+        path.write_text(json.dumps(config), encoding="utf-8")
+        self._git(self.repo, "switch", "-c", "feature")
+        self._commit(self.repo, "feature.txt", "feature\n", "feature commit")
+
+        result = self._cli(["prepare-spec", "78"])
+
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        self.assertEqual(self._git(self.repo, "rev-parse", "bong/spec-78"), self._git(self.repo, "rev-parse", "HEAD"))
+
     def test_create_ticket_adds_a_worktree_on_the_ticket_branch(self) -> None:
         result = self._cli(["create-ticket", "42", "601"])
         self.assertEqual(result.exit_code, 0, result.stderr)

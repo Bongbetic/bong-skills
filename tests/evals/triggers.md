@@ -50,6 +50,15 @@ Must not trigger:
 - "write the API endpoint that saves settings" → no skill: backend work, no UI prototype.
 - "the onboarding prototype is approved in docs/design.md, build the real screen" → no skill: build from the approved prototype.
 
+Workflow checks for an open prototype gate:
+
+- Approve the prototype but decline committing the design. While the approved file exists only as an edit, keep the gate open.
+- Approve and commit the design on the configured base after a spec branch already exists. Keep the gate open until that spec branch and any dependent UI branch and worktree have the approved design.
+- Once the approved design is present on the actual base and every existing dependent UI branch and worktree, close the gate.
+- Attempt to close a stale gate with `--no-evidence`. The tracker refuses and names the copies that need the approved design.
+- Approve the design in a spec worktree. Close with `--approved-design` pointing at the approved file once every relevant copy matches.
+- Restart after submitting a fingerprinted prototype for approval. Recover the prior question and answer. Editing the preview invalidates approval; ask for approval of the new revision before activating the design.
+
 ## bong-triage
 
 Should start when open issues have no workflow label or carry needs-triage or needs-grilling, or the user asks to sort the queue.
@@ -59,6 +68,9 @@ Must trigger:
 - "go through the open issues and sort out the ones nobody has labelled"
 - "clean up the issue queue, a bunch of them still say needs-triage"
 - "which of the backlog issues are actually ready to pick up?"
+- "triage the issues under parent #72" → scope to parent #72.
+- "triage #42" → scope to #42. Report its disposition without implementing it, even if it is ready and has no parent.
+- "I confirmed #42 duplicates prototype gate #53. Move its dependent tickets to #53 and close #42." → verify that the dependent blockers now point to #53 before removing the old `prototype` label and closing #42.
 
 Must not trigger:
 
@@ -75,6 +87,13 @@ Must trigger:
 - "run the child tickets under the CSV export spec issue, start to finish"
 - "spec 31 is planned and its tickets are ready, go ahead and build it"
 - "execute the billing spec through its tickets and tell me when it's ready to merge"
+
+Resume scenarios:
+
+- Restart after the publication question is saved. Recover the pending question and do not publish until the user answers. After approval, restart again and publish the same previewed commit using the saved answer.
+- Move the spec head or change the destination options after approval. A new preview and answer are required before publication. A delayed answer tied to the previous ID is refused.
+- Restart or time out while a Herdr worker is still writing. Observe the existing worker and use its current settled handoff before gating. Do not spawn a replacement or resend the brief while it is working or its state is unknown.
+- Resume when the native subagent handle is unavailable and the prior writer's status cannot be established. Pause for user intervention before retrying or gating.
 
 Must not trigger:
 

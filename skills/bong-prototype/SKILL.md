@@ -10,51 +10,41 @@ Write no production UI before the user approves the prototype and `docs/design.m
 ## Step 1: Preflight
 
 ```bash
-python3 .bong/scripts/bong_flow.py preflight --need 2
+python3 .bong/scripts/bong_flow.py preflight --need 3
 ```
 
 Stop if the script is missing or preflight fails: tell the user to run `setup-bong-skills`.
 
-Read `docs/rules.md`, `docs/context.md`, `docs/design.md` and the open `prototype` ticket `<T>`, if any: `python3 .bong/scripts/bong_tracker.py ticket-view <T> --full`.
+Read `docs/rules.md`, `docs/context.md`, `docs/design.md` and any open `prototype` ticket: `python3 .bong/scripts/bong_tracker.py ticket-view <T> --full`. Identify the parent and dependent UI tickets.
 
-List flows, user roles, data density, breakpoints and states (`default`, `loading`, `empty`, `validation error`, `failure`). Ask gaps in plain chat. Continue when every flow is listed.
+List flows, roles, data density, breakpoints and states (`default`, `loading`, `empty`, `validation error`, `failure`). Resolve gaps in chat.
 
 ## Step 2: Build
 
-- Write a self-contained clickable `.bong/prototypes/<slug>.html`, or a preview route if the project has a frontend framework. Keep it apart from production code.
+- Write a clickable `.bong/prototypes/<slug>.html` or framework preview route, separate from production code.
 - If the visual direction is open, build 2 or 3 distinct directions the user can switch between.
-- Wire real transitions: tabs, loading, empty and error states, dialogs, forms. No backend persistence.
-
-Continue when every required state is clickable.
+- Make every required state clickable. Wire tabs, dialogs and forms without backend persistence.
 
 ## Step 3: Present and decide
 
-1. Give the user the exact path or URL and the key choices: layout, palette, typography, flow.
-2. Ask through the host question tool (`.bong/refs/protocol.md`): `Approve`, `Iterate`, `New direction`, recommended first. No question tool: numbered question in chat.
-3. On `Iterate` or `New direction`, change the prototype in step 2 and ask again.
-
-Continue only when the answer is `Approve`.
+1. Give the user the exact preview and its layout, palette, type and flow.
+2. For a spec ticket with a fingerprintable preview, use the `prototype-<T>` decision in `.bong/refs/human-decisions.md`. Otherwise ask manually.
+3. For pending or manual decisions, ask using `.bong/refs/protocol.md`: `Approve`, `Iterate`, `New direction`, recommended first. Continue only with approval of the exact preview. Both alternatives reject its revision. Revise and ask again.
 
 ## Step 4: Lock design.md
 
-Set `Status: active` in `docs/design.md`. Fill each placeholder from the approved prototype:
+Set `Status: active` in `docs/design.md` and fill every placeholder from the approved preview. Include its path and approval date, tokens, component and layout patterns, interactive states, breakpoints, keyboard and contrast. Target `WCAG 2.2 AA` unless the user specifies another standard. Record the decision in `docs/context.md`.
 
-- `## Approved Prototype`: path and approval date.
-- `## Design Tokens`: colors (background, surface, text, accent, semantic states), typography, spacing, radii, elevation.
-- `## Components & Layout Patterns`: navigation shell, grid rules, component anatomy.
-- `## Required Interactive States`: hover, focus-visible, loading, empty, validation error, failure.
-- `## Responsive Breakpoints & Accessibility`: breakpoints, keyboard, contrast; target `WCAG 2.2 AA` unless the user names another.
+## Step 5: Verify the UI base and close the gate
 
-Record the decision in `docs/context.md`. Continue when `docs/design.md` has no placeholder left. Ask through the host question tool whether to commit `docs/design.md` and `docs/context.md` (worktrees cut from committed history would otherwise see `Status: pending`); commit only on a yes.
+Check `bong/spec-<N>` if it exists, else the configured base locally or at `origin` (current checkout when unconfigured). Prepare the spec first if using an explicit base. Compare `git show <ref>:docs/design.md` and existing dependent UI branch and worktree copies with the approved file.
 
-## Step 5: Close the gate ticket
-
-Close the `prototype` gate ticket `<T>` so its UI tickets can start:
+If any copy is missing or differs, leave the gate open. Ask through the host question tool before committing or integrating `docs/design.md` and `docs/context.md`. Proceed only on a yes. Recheck the copies, then close the gate from the main checkout:
 
 ```bash
-python3 .bong/scripts/bong_tracker.py ticket-close <T> --verified --no-evidence "prototype approved by user"
+python3 .bong/scripts/bong_tracker.py ticket-close <T> --verified --no-evidence "approved design verified on the UI base"
 ```
 
-If it exits 1, tell the user why and stop. Without a gate ticket, skip this step.
+Close verifies the approved design again, even with `--no-evidence`. Pass `--approved-design <file>` if the approved design is outside the main checkout. Report refusals and keep the gate open. With no gate ticket, verify manually before handing off.
 
 Next: `bong-orchestrate`, or `bong-plan` when no spec exists yet.

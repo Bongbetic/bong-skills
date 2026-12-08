@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -12,6 +13,7 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -104,20 +106,23 @@ def _extract_agent_state(payload: dict[str, Any]) -> str:
     result = payload.get("result") if isinstance(payload.get("result"), dict) else payload
     if isinstance(result, dict):
         agent_obj = result.get("agent") if isinstance(result.get("agent"), dict) else result
-        for key in ("state", "status"):
+        for key in ("agent_status", "state", "status"):
             val = agent_obj.get(key)
             if isinstance(val, str) and val.strip():
                 return val.strip().lower()
     return "unknown"
 
 
-def _extract_pane_id(payload: dict[str, Any]) -> str:
+def _herdr_resource(payload: dict[str, Any], kind: str) -> dict[str, Any]:
     result = payload.get("result") if isinstance(payload.get("result"), dict) else payload
-    if isinstance(result, dict):
-        pane = result.get("pane") if isinstance(result.get("pane"), dict) else result
-        pid = pane.get("pane_id") or pane.get("id")
-        if isinstance(pid, str) and pid.strip():
-            return pid.strip()
+    return result.get(kind) if isinstance(result.get(kind), dict) else result
+
+
+def _extract_pane_id(payload: dict[str, Any]) -> str:
+    pane = _herdr_resource(payload, "pane")
+    pid = pane.get("pane_id") or pane.get("id")
+    if isinstance(pid, str) and pid.strip():
+        return pid.strip()
     raise ValueError(f"Could not extract pane_id from herdr output: {payload!r}")
 
 
@@ -286,7 +291,7 @@ def _close_pane(pane_id: str, root: Path) -> str:
         proc = run_cmd(["herdr", "pane", "close", pane_id], cwd=root, check=False)
     except (OSError, RuntimeError) as exc:
         return str(exc)
-    if proc.returncode == 0:
+    if proc.returncode == 0 or _herdr_error_code(proc) == "pane_not_found":
         return ""
     detail = error_detail(proc)
     return f"exit {proc.returncode}" + (f": {detail}" if detail else "")
@@ -304,6 +309,45 @@ def _require_reusable_pane(agent_name: str, existing: dict[str, Any], role: str,
         f"{recorded_cwd!r}; this request needs role {role!r} and cwd {str(target_cwd)!r}. "
         f"Run `stop --name {agent_name}` first or use another --name."
     )
+
+
+def _herdr_error_code(proc: subprocess.CompletedProcess[str]) -> str:
+    for output in (proc.stderr, proc.stdout):
+        try:
+            error = json.loads(output or "{}").get("error", {})
+            if isinstance(error, dict) and isinstance(error.get("code"), str):
+                return error["code"]
+        except (ValueError, AttributeError):
+            pass
+    return ""
+
+
+def _worker_probe(name: str, record: dict[str, Any], root: Path) -> tuple[str, str]:
+    """Read the named agent and verify it belongs to the recorded pane."""
+    pane_id = record["pane_id"]
+    if record.get("socket") and record["socket"] != os.environ.get("HERDR_SOCKET_PATH"):
+        return "unknown", "The worker was recorded in a different Herdr session."
+    try:
+        probe = run_cmd(["herdr", "agent", "get", name], cwd=root, check=False)
+        if probe.returncode:
+            if _herdr_error_code(probe) == "agent_not_found":
+                pane = run_cmd(["herdr", "pane", "get", pane_id], cwd=root, check=False)
+                if pane.returncode and _herdr_error_code(pane) == "pane_not_found":
+                    return "missing", f"Tracked pane {pane_id} is gone."
+            return "unknown", error_detail(probe) or "Could not verify the named worker."
+        payload = _parse_json_output(probe.stdout)
+        agent = _herdr_resource(payload, "agent")
+        actual_pane = agent.get("pane_id") or _extract_pane_id(payload)
+        if actual_pane != pane_id:
+            return "unknown", f"Herdr reports {name} in pane {actual_pane}; expected {pane_id}."
+        if record.get("terminal_id") and agent.get("terminal_id") != record["terminal_id"]:
+            return "unknown", f"Herdr reports a different terminal for tracked pane {pane_id}."
+        actual_cwd = agent.get("cwd")
+        if actual_cwd and Path(actual_cwd).resolve() != Path(record["cwd"]).resolve():
+            return "unknown", f"Herdr reports {name} in {actual_cwd}; expected {record['cwd']}."
+        return _extract_agent_state(payload), ""
+    except (AttributeError, KeyError, OSError, RuntimeError, TypeError, ValueError) as exc:
+        return "unknown", str(exc)
 
 
 def spawn_agent_pane(
@@ -341,6 +385,23 @@ def spawn_agent_pane(
         # Reuse existing tracked pane if still alive in Herdr.
         existing = state["panes"].get(agent_name)
         if isinstance(existing, dict) and existing.get("pane_id"):
+            if role == "worker" or existing.get("role") == "worker":
+                _require_reusable_pane(agent_name, existing, role, target_cwd)
+                lifecycle, detail = _worker_probe(agent_name, existing, root)
+                result = {
+                    "status": "reused" if lifecycle in {"idle", "done", "working", "blocked"} else "unknown",
+                    "mode": mode,
+                    "agent": agent_name,
+                    "role": role,
+                    "pane_id": existing["pane_id"],
+                    "lifecycle": lifecycle,
+                    "cwd": existing["cwd"],
+                }
+                if lifecycle == "missing":
+                    result["status"] = "failed"
+                if detail:
+                    result["message"] = detail
+                return result
             probe = run_cmd(["herdr", "agent", "get", agent_name], cwd=root, check=False)
             if probe.returncode == 0:
                 info = _parse_json_output(probe.stdout)
@@ -367,18 +428,8 @@ def spawn_agent_pane(
             ["herdr", "pane", "split", *pane_target, "--direction", direction, "--cwd", str(target_cwd), "--no-focus"],
             cwd=root,
         )
-        pane_id = _extract_pane_id(_parse_json_output(split_proc.stdout))
-
-        start_cmd = ["herdr", "agent", "start", agent_name, "--kind", kind, "--pane", pane_id]
-        if agent_flags:
-            start_cmd.append("--")
-            start_cmd.extend(agent_flags)
-        try:
-            run_cmd(start_cmd, cwd=root)
-        except (OSError, RuntimeError) as exc:
-            close_error = _close_pane(pane_id, root)
-            closed = "closed: yes" if not close_error else f"closed: no, {close_error}"
-            raise HerdrStartError(f"herdr agent start failed for {agent_name!r} (pane {pane_id} {closed}): {exc}") from exc
+        split = _parse_json_output(split_proc.stdout)
+        pane_id = _extract_pane_id(split)
 
         record = {
             "pane_id": pane_id,
@@ -388,8 +439,41 @@ def spawn_agent_pane(
             "effort": role_cfg.get("effort", ""),
             "cwd": str(target_cwd),
         }
-        state["panes"][agent_name] = record
-        save_state(state, state_path, root)
+        if role == "worker":
+            record["attempt"] = None
+            if socket := os.environ.get("HERDR_SOCKET_PATH"):
+                record["socket"] = socket
+            if terminal_id := _herdr_resource(split, "pane").get("terminal_id"):
+                record["terminal_id"] = terminal_id
+            state["panes"][agent_name] = record
+            save_state(state, state_path, root)
+
+        start_cmd = ["herdr", "agent", "start", agent_name, "--kind", kind, "--pane", pane_id]
+        if agent_flags:
+            start_cmd.append("--")
+            start_cmd.extend(agent_flags)
+        try:
+            started = run_cmd(start_cmd, cwd=root)
+        except (OSError, RuntimeError) as exc:
+            if role == "worker":
+                raise HerdrStartError(
+                    f"Could not confirm start of {agent_name!r} in pane {pane_id}: {exc}. Observe the tracked pane."
+                ) from exc
+            close_error = _close_pane(pane_id, root)
+            closed = "closed: yes" if not close_error else f"closed: no, {close_error}"
+            raise HerdrStartError(f"herdr agent start failed for {agent_name!r} (pane {pane_id} {closed}): {exc}") from exc
+
+        if role == "worker" and not record.get("terminal_id"):
+            try:
+                terminal_id = _herdr_resource(_parse_json_output(started.stdout), "agent").get("terminal_id")
+            except (AttributeError, ValueError):
+                terminal_id = None
+            if terminal_id:
+                record["terminal_id"] = terminal_id
+                save_state(state, state_path, root)
+        elif role != "worker":
+            state["panes"][agent_name] = record
+            save_state(state, state_path, root)
 
     return {
         "status": "spawned",
@@ -435,6 +519,112 @@ def _blocked_result(agent_name: str, mode: str, root: Path) -> dict[str, Any]:
     }
 
 
+def _worker_handoff(path: str) -> bytes:
+    try:
+        return Path(path).read_bytes() if path else b""
+    except FileNotFoundError:
+        return b""
+
+
+def _worker_observation(
+    name: str, record: dict[str, Any], root: Path, mode: str, lifecycle: str, detail: str,
+) -> dict[str, Any]:
+    result = {"agent": name, "mode": mode, "pane_id": record["pane_id"], "cwd": record["cwd"], "lifecycle": lifecycle}
+    if lifecycle == "blocked":
+        return {**result, **_blocked_result(name, mode, root)}
+    if lifecycle == "working":
+        return {**result, "status": "working"}
+    if lifecycle not in {"idle", "done", "missing"}:
+        return {**result, "status": "unknown", "message": detail or "Herdr cannot determine the worker lifecycle."}
+
+    attempt = record.get("attempt")
+    if attempt is None:
+        if lifecycle == "missing":
+            return {**result, "status": "failed", "message": detail}
+        if "attempt" not in record:
+            return {**result, "status": "unknown", "message": "This older worker record has no submission history."}
+        return {**result, "status": "ready"}
+    handoff = attempt["handoff"]
+    data = _worker_handoff(handoff)
+    if data.strip() and hashlib.sha256(data).hexdigest() != attempt["previous_handoff"]:
+        return {**result, "status": "ok", "handoff_path": handoff, "handoff_content": data.decode("utf-8")}
+    if lifecycle == "missing" or attempt["phase"] in {"accepted", "working"}:
+        if not handoff and lifecycle != "missing" and attempt["phase"] == "accepted":
+            return {**result, "status": "ok", "handoff_path": "", "handoff_content": ""}
+        return {**result, "status": "failed", "message": detail or "Worker settled without a current handoff."}
+    return {**result, "status": "unknown", "message": "Submission was not confirmed and no current handoff exists."}
+
+
+def observe_worker(
+    name: str, config: dict[str, Any], cwd: Path | None, state_path: str, root: Path,
+) -> dict[str, Any]:
+    """Observe a tracked worker without submitting input or changing its recorded state."""
+    mode = runtime_mode(config)
+    check_herdr_env(root, mode)
+    name = name.strip().lower()
+    record = load_state(state_path, root)["panes"].get(name)
+    if not isinstance(record, dict) or record.get("role") != "worker" or not record.get("pane_id"):
+        raise RuntimeError(f"No tracked worker named {name!r}.")
+    if cwd is not None:
+        _require_reusable_pane(name, record, "worker", cwd.resolve())
+    return _worker_observation(name, record, root, mode, *_worker_probe(name, record, root))
+
+
+def _ask_tracked_worker(
+    name: str, prompt: str, handoff: Path | None, wait_ms: int, root: Path, mode: str,
+    state_path: str, cwd: Path | None, retry: bool,
+) -> dict[str, Any] | None:
+    lock = resolve_repo_path(state_path, root).with_suffix(".lock")
+    with _state_lock(lock):
+        state = load_state(state_path, root)
+        record = state["panes"].get(name)
+        if not isinstance(record, dict) or record.get("role") != "worker" or not record.get("pane_id"):
+            if cwd is not None or retry:
+                raise RuntimeError(f"No tracked worker named {name!r}.")
+            return None
+        if cwd is not None:
+            _require_reusable_pane(name, record, "worker", cwd.resolve())
+        lifecycle, detail = _worker_probe(name, record, root)
+        observed = _worker_observation(name, record, root, mode, lifecycle, detail)
+        if lifecycle not in {"idle", "done"} or (
+            observed["status"] != "ready" and not (retry and observed["status"] in {"ok", "failed"})
+        ):
+            return observed
+        previous = (record.get("attempt") or {}).get("handoff")
+        if cwd is not None and handoff is None and not previous:
+            raise ValueError("Tracked worker dispatch requires --handoff.")
+        target = str(resolve_repo_path(handoff, root).resolve()) if handoff is not None else previous or ""
+        attempt = {
+            "id": uuid4().hex,
+            "phase": "pending",
+            "handoff": target,
+            "previous_handoff": hashlib.sha256(_worker_handoff(target)).hexdigest(),
+        }
+        record["attempt"] = attempt
+        save_state(state, state_path, root)
+
+    prompt_cmd = ["herdr", "agent", "prompt", name, prompt, "--wait", "--timeout", str(wait_ms)]
+    try:
+        response = run_cmd(prompt_cmd, cwd=root, check=False)
+    except (OSError, RuntimeError) as exc:
+        response = subprocess.CompletedProcess(prompt_cmd, 1, stdout="", stderr=str(exc))
+    lifecycle, detail = _worker_probe(name, record, root)
+    phase = "accepted" if response.returncode == 0 else "working" if lifecycle == "working" else "pending"
+    with _state_lock(lock):
+        state = load_state(state_path, root)
+        current = state["panes"].get(name) or {}
+        if (current.get("attempt") or {}).get("id") == attempt["id"]:
+            current["attempt"]["phase"] = phase
+            save_state(state, state_path, root)
+    attempt["phase"] = phase
+    observed = _worker_observation(name, record, root, mode, lifecycle, detail)
+    if response.returncode != 0:
+        observed["prompt_error"] = error_detail(response)
+        if _names_timeout(response):
+            observed["timeout_ms_used"] = wait_ms
+    return observed
+
+
 def ask_agent_pane(
     agent_name: str,
     prompt_text: str,
@@ -442,6 +632,9 @@ def ask_agent_pane(
     timeout_ms: int | None = None,
     repo_root: Path | None = None,
     mode: str = "herdr",
+    state_path: str = DEFAULT_STATE_PATH,
+    cwd: Path | None = None,
+    retry: bool = False,
 ) -> dict[str, Any]:
     """Send prompt to an active Herdr agent pane after guarding against blocked UI state.
 
@@ -453,6 +646,10 @@ def ask_agent_pane(
     check_herdr_env(root, mode)
     agent_name = agent_name.strip().lower()
     wait_ms = DEFAULT_WORKER_TIMEOUT_MS if timeout_ms is None else timeout_ms
+
+    tracked = _ask_tracked_worker(agent_name, prompt_text, handoff_path, wait_ms, root, mode, state_path, cwd, retry)
+    if tracked is not None:
+        return tracked
 
     if _agent_lifecycle(agent_name, root) == "blocked":
         return _blocked_result(agent_name, mode, root)
@@ -819,6 +1016,21 @@ def stop_panes(
         if not isinstance(rec, dict) or not rec.get("pane_id"):
             continue
         pane_id = rec["pane_id"]
+        if rec.get("socket") and rec["socket"] != os.environ.get("HERDR_SOCKET_PATH"):
+            failed.append({"agent": agent_name, "pane_id": pane_id, "error": "Tracked in a different Herdr session."})
+            continue
+        if terminal_id := rec.get("terminal_id"):
+            probe = run_cmd(["herdr", "pane", "get", pane_id], cwd=root, check=False)
+            if probe.returncode and _herdr_error_code(probe) == "pane_not_found":
+                closed.append({"agent": agent_name, "pane_id": pane_id})
+                continue
+            try:
+                actual_id = _herdr_resource(_parse_json_output(probe.stdout), "pane").get("terminal_id")
+            except (AttributeError, ValueError):
+                actual_id = None
+            if probe.returncode or actual_id != terminal_id:
+                failed.append({"agent": agent_name, "pane_id": pane_id, "error": "Could not verify the tracked terminal."})
+                continue
         close_error = _close_pane(pane_id, root)
         if close_error:
             failed.append({"agent": agent_name, "pane_id": pane_id, "error": close_error})
@@ -854,12 +1066,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_ask.add_argument("--prompt", default=None, help="Prompt text")
     p_ask.add_argument("--prompt-file", default=None, help="File containing prompt text")
     p_ask.add_argument("--handoff", default=None, help="Expected handoff markdown path to read")
+    p_ask.add_argument("--cwd", type=Path, help="Require a tracked worker for this worktree")
+    p_ask.add_argument("--retry", action="store_true", help="Send a new brief after the tracked worker settles")
     p_ask.add_argument(
         "--timeout",
         type=int,
         default=None,
         help="Wait timeout in milliseconds (default: runtime.worker_timeout_ms, else 1800000)",
     )
+
+    p_observe = sub.add_parser("observe", help="Read a tracked worker's lifecycle and current handoff")
+    p_observe.add_argument("name", help="Tracked Herdr worker name")
+    p_observe.add_argument("--cwd", type=Path, help="Require this worktree to match the tracked worker")
 
     p_rec = sub.add_parser("record-failure", help="Record a consecutive ticket failure")
     p_rec.add_argument("ticket_id", help="Ticket issue number")
@@ -932,7 +1150,12 @@ def main(argv: list[str] | None = None) -> int:
                     timeout_ms=worker_timeout_ms(config, args.timeout),
                     repo_root=repo_root,
                     mode=runtime_mode(config),
+                    state_path=args.state,
+                    cwd=args.cwd,
+                    retry=args.retry,
                 )
+            elif args.command == "observe":
+                out = observe_worker(args.name, config, args.cwd, args.state, repo_root)
             elif args.command == "record-failure":
                 out = record_failure(
                     config,

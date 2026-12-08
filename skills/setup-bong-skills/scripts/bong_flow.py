@@ -8,11 +8,13 @@ so a skill makes one call where it used to make several.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import shlex
 import shutil
 import sys
+import uuid
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -58,6 +60,9 @@ START_STATES = frozenset({"ready-for-agent", "in-progress", "in-review"})
 WARNED_PATHS = ("AGENTS.md", "docs/rules.md", ".bong/scripts", ".bong/config.json")
 OPTIONAL_WARNED_PATHS = ("docs/principles.md", "docs/design.md", ".bong/refs")
 OK_STATUSES = frozenset({"ok", "pass", "merged"})
+_DECISION_KEY_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}")
+_DECISION_REVISION_RE = re.compile(r"[^\s\x00-\x1f\x7f]{1,128}")
+_DECISION_ID_RE = re.compile(r"[0-9a-f]{32}")
 EMPTY_VERIFICATION = frozenset({"", "none", "-", "n/a"})
 RULES_RELPATH = "docs/rules.md"
 RULE_LIMIT = 30
@@ -319,15 +324,14 @@ def _ticket_applying_must(
 
 
 def _issue_brief(issue: dict[str, Any]) -> dict[str, Any]:
-    """The Touches and Verification command of an issue, as the gate records them in the checks evidence."""
-    touches = bong_tracker._extract_touches_from_issue(issue)
-    return {"touches": touches, "verification": parse_verification(_issue_body(issue))}
-
-
-def _ticket_issue_brief(config: dict[str, Any], repo_root: Path, ticket: int) -> tuple[list[str], str]:
-    """Touches and Verification command of a ticket's issue, read from the tracker every time."""
-    brief = _issue_brief(bong_tracker.ticket_view(config, repo_root, str(ticket)))
-    return brief["touches"], brief["verification"]
+    """The review brief as it appears in the issue, plus its parsed gate inputs."""
+    body = _issue_body(issue)
+    return {
+        "title": issue.get("title", ""),
+        "body": body,
+        "touches": bong_tracker._extract_touches_from_issue(issue),
+        "verification": parse_verification(body),
+    }
 
 
 def _wrong_parent_reason(issue: dict[str, Any], parent: int) -> str:
@@ -368,61 +372,90 @@ def _checks_record_or_none(repo_root: Path, ticket: int) -> dict[str, Any] | Non
     return record if isinstance(record, dict) else None
 
 
-def _checks_brief_problems(repo_root: Path, ticket: int, live: dict[str, Any]) -> list[str]:
-    """A problem when gate-written checks ran under other Touches or Verification than the issue has now."""
+def _review_context(ticket: int, brief: dict[str, Any], definitions: list[dict[str, Any]]) -> str:
+    payload = json.dumps([ticket, brief, definitions], sort_keys=True, ensure_ascii=True)
+    return hashlib.sha256(payload.encode("ascii")).hexdigest()
+
+
+def _rule_definitions(applied: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Applicable mandatory definitions in stable order, independent of their positions in docs/rules.md."""
+    return sorted((_public_rule(rule) for rule in applied), key=lambda rule: rule["id"])
+
+
+def _gate_fields(ticket: int, live: dict[str, Any], applied: list[dict[str, Any]]) -> dict[str, Any]:
+    definitions = _rule_definitions(applied)
+    return {
+        "brief": live,
+        "rules": [rule["id"] for rule in applied],
+        "rule_definitions": definitions,
+        "review_context": _review_context(ticket, live, definitions),
+    }
+
+
+def _checks_input_problems(
+    repo_root: Path, ticket: int, live: dict[str, Any], applied: list[dict[str, Any]]
+) -> list[str]:
     record = _checks_record_or_none(repo_root, ticket)
-    if record is None or record.get("gate") is not True or record.get("brief") == live:
+    if record is None or record.get("gate") is not True:
         return []
-    return ["checks ran under another Touches or Verification; rerun gate-ticket"]
+    expected = _gate_fields(ticket, live, applied)
+    if record.get("brief") != live:
+        return ["checks ran under another ticket brief; rerun gate-ticket"]
+    if record.get("rule_definitions") != expected["rule_definitions"]:
+        return ["mandatory rule definitions changed or were not recorded; rerun gate-ticket"]
+    if record.get("review_context") != expected["review_context"]:
+        return ["checks have no matching review context; rerun gate-ticket"]
+    return []
 
 
-def _close_bound_rules(repo_root: Path, ticket: int, applied: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """The applying must rules that bind a ticket's close: the ones its gate ran under (rules in the checks record).
-
-    A checks record without the rules list was written before the list existed, so every applying rule binds it.
-    """
-    record = _checks_record_or_none(repo_root, ticket)
-    listed = record.get("rules") if record is not None else None
-    if not isinstance(listed, list):
-        return applied
-    return [rule for rule in applied if rule["id"] in listed]
-
-
-def _ticket_issue_touches(config: dict[str, Any], repo_root: Path, ticket: int) -> list[str]:
-    """Touches of a ticket's issue, read from the tracker every time."""
-    return _ticket_issue_brief(config, repo_root, ticket)[0]
+def _historical_rule_definitions(record: dict[str, Any]) -> list[dict[str, Any]] | None:
+    definitions = record.get("rule_definitions")
+    if not isinstance(definitions, list) or any(
+        not isinstance(rule, dict)
+        or not isinstance(rule.get("id"), str)
+        or not isinstance(rule.get("check"), str)
+        or not isinstance(rule.get("applies"), list)
+        or not all(isinstance(glob, str) for glob in rule["applies"])
+        for rule in definitions
+    ):
+        return None
+    return definitions
 
 
 def _brief_record(state_path: str, repo_root: Path, ticket: int) -> dict[str, Any] | None:
-    """The Touches and Verification start-ticket recorded for a ticket; None when there is no record."""
+    """The brief start-ticket recorded for a ticket; None when there is no record."""
     briefs = load_state(state_path, repo_root).get("briefs")
     entry = briefs.get(str(ticket)) if isinstance(briefs, dict) else None
     return entry if isinstance(entry, dict) else None
 
 
-def _brief_changed(record: dict[str, Any], touches: list[str], verification: str) -> bool:
-    return record.get("touches") != touches or record.get("verification") != verification
+def _brief_changed(record: dict[str, Any], live: dict[str, Any]) -> bool:
+    # Older start records covered only Touches and Verification.
+    return any(live.get(key) != value for key, value in record.items())
 
 
 def _brief_change_reason(parent: int, ticket: int) -> str:
     return (
-        "the issue's Touches or Verification changed since start-ticket; "
+        "the ticket brief changed since start-ticket; "
         f"rerun start-ticket {parent} {ticket} --refresh to accept the change"
     )
 
 
 def _record_brief(
-    state_path: str, repo_root: Path, ticket: int, touches: list[str], verification: str, refresh: bool
+    state_path: str, repo_root: Path, ticket: int, live: dict[str, Any], refresh: bool
 ) -> None:
-    """Store the Touches and Verification start-ticket saw; an existing record stays unless refresh is set."""
+    """Store the brief, extending a compatible legacy start record on upgrade."""
     key = str(ticket)
 
     def store(state: dict[str, Any]) -> None:
         briefs = state.get("briefs")
         if not isinstance(briefs, dict):
             briefs = state["briefs"] = {}
-        if refresh or not isinstance(briefs.get(key), dict):
-            briefs[key] = {"touches": touches, "verification": verification}
+        record = briefs.get(key)
+        if refresh or not isinstance(record, dict) or (
+            live.keys() - record.keys() and not _brief_changed(record, live)
+        ):
+            briefs[key] = live
 
     update_state(store, state_path=state_path, repo_root=repo_root)
 
@@ -505,20 +538,42 @@ def _checks_need_gate(
     return bool(
         checks_problems(repo_root, ticket, head)
         or _rule_result_problems(repo_root, ticket, applied)
-        or _checks_brief_problems(repo_root, ticket, live)
+        or _checks_input_problems(repo_root, ticket, live, applied)
     )
 
 
 def _ticket_evidence_problems(
-    repo_root: Path, ticket: int, head: str, parsed: dict[str, Any], applied: list[dict[str, Any]]
+    repo_root: Path, ticket: int, head: str, parsed: dict[str, Any],
+    applied: list[dict[str, Any]], review_context: str | None = None,
 ) -> list[str]:
-    """Everything that blocks landing or closing a ticket at head: the rules file, the evidence and rule results."""
-    required = [rule["id"] for rule in applied]
+    """Everything that blocks landing or closing a ticket at head."""
     return (
         _rules_file_problems(parsed)
-        + evidence_problems(repo_root, ticket, head, required)
+        + evidence_problems(repo_root, ticket, head, [rule["id"] for rule in applied], review_context)
         + _rule_result_problems(repo_root, ticket, applied)
     )
+
+
+def _historical_evidence_problems(
+    repo_root: Path, ticket: int, head: str, parsed: dict[str, Any], applied: list[dict[str, Any]],
+) -> list[str]:
+    """Validate evidence against the gate inputs in force when an already merged ticket landed."""
+    record = _checks_record_or_none(repo_root, ticket) or {}
+    definitions = _historical_rule_definitions(record)
+    if "rule_definitions" in record or "review_context" in record:
+        brief = record.get("brief")
+        if definitions is None or not isinstance(brief, dict):
+            return ["checks are missing the historical brief or mandatory rule definitions"]
+        context = _review_context(ticket, brief, definitions)
+        if record.get("review_context") != context:
+            return ["checks have no matching historical review context"]
+        return _ticket_evidence_problems(repo_root, ticket, head, parsed, definitions, context)
+
+    # Already merged legacy tickets have no definition snapshot. Preserve their original close path.
+    listed = record.get("rules")
+    if isinstance(listed, list):
+        applied = [rule for rule in applied if rule["id"] in listed]
+    return _ticket_evidence_problems(repo_root, ticket, head, parsed, applied)
 
 
 def _load_valid_config(config_path: str, repo_root: Path) -> dict[str, Any]:
@@ -783,7 +838,9 @@ def _head_or_none(repo_root: Path, ticket: int) -> str | None:
         return None
 
 
-def _checks_failed_for(repo_root: Path, ticket: int, head: str | None, live: dict[str, Any]) -> bool:
+def _checks_failed_for(
+    repo_root: Path, ticket: int, head: str | None, live: dict[str, Any], applied: list[dict[str, Any]]
+) -> bool:
     """True when gate-ticket already recorded a failing checks result at head under the current brief."""
     if head is None:
         return False
@@ -794,17 +851,22 @@ def _checks_failed_for(repo_root: Path, ticket: int, head: str | None, live: dic
         record.get("gate") is True
         and record.get("head_sha") == head
         and record.get("status") == "fail"
-        and record.get("brief") == live
+        and record.get("review_context") == _gate_fields(ticket, live, applied)["review_context"]
     )
 
 
-def _review_blocked_for(repo_root: Path, ticket: int, head: str | None) -> bool:
+def _review_blocked_for(repo_root: Path, ticket: int, head: str | None, review_context: str) -> bool:
     """True when the review file for the current head says BLOCKED."""
     path = review_evidence_path(repo_root, ticket)
     if head is None or not path.is_file():
         return False
     parsed = parse_review_evidence(path.read_text(encoding="utf-8", errors="replace"))
-    return parsed["verdict"] == "BLOCKED" and review_head_matches(parsed["head"], head)
+    return (
+        not parsed["problems"]
+        and parsed["verdict"] == "BLOCKED"
+        and review_head_matches(parsed["head"], head)
+        and parsed["context"] == review_context
+    )
 
 
 def _blocker_closed(num: int, by_num: dict[int, dict[str, Any]], config: dict[str, Any], repo_root: Path) -> bool:
@@ -883,26 +945,31 @@ def _ticket_facts(
     }
     if state in ("in-review", "in-progress"):
         head = _head_or_none(repo_root, number)
-        facts["review_blocked"] = _review_blocked_for(repo_root, number, head)
         live = _issue_brief(issue)
+        applied = _applying_must(parsed, live["touches"])
+        context = _gate_fields(number, live, applied)["review_context"]
+        facts["review_blocked"] = _review_blocked_for(repo_root, number, head, context)
         if state == "in-progress":
-            facts["checks_failed"] = _checks_failed_for(repo_root, number, head, live)
+            facts["checks_failed"] = _checks_failed_for(repo_root, number, head, live, applied)
         if state == "in-review":
-            applied = _applying_must(parsed, live["touches"])
             facts["evidence_ok"] = head is not None and not (
-                _ticket_evidence_problems(repo_root, number, head, parsed, applied)
-                or _checks_brief_problems(repo_root, number, live)
+                _ticket_evidence_problems(repo_root, number, head, parsed, applied, context)
+                or _checks_input_problems(repo_root, number, live, applied)
             )
             facts["checks_stale"] = _checks_need_gate(repo_root, number, head, applied, live)
+            facts["review_inputs"] = {
+                "head_sha": head,
+                "review_path": str(review_evidence_path(repo_root, number)),
+                "review_rules": [rule["id"] for rule in applied],
+                "review_context": context,
+            }
     if state == "ready-for-agent":
         facts["blockers_closed"] = _blockers_closed(issue, by_num, config, repo_root)
     facts["landed"] = _landed_in_spec(repo_root, number, parent)
     if facts["landed"]:
         head = _head_or_none(repo_root, number)
-        applied = _close_bound_rules(
-            repo_root, number, _applying_must(parsed, bong_tracker._extract_touches_from_issue(issue))
-        )
-        facts["landed_evidence_ok"] = head is not None and not _ticket_evidence_problems(
+        applied = _applying_must(parsed, bong_tracker._extract_touches_from_issue(issue))
+        facts["landed_evidence_ok"] = head is not None and not _historical_evidence_problems(
             repo_root, number, head, parsed, applied
         )
     return facts
@@ -912,6 +979,125 @@ def _failure_count(state_data: dict[str, Any], number: int) -> int:
     entry = state_data["tickets"].get(str(number))
     value = entry.get("consecutive_failures", 0) if isinstance(entry, dict) else 0
     return value if isinstance(value, int) else 0
+
+
+def _spec_decisions(state: dict[str, Any], parent: int, *, create: bool = False) -> dict[str, Any]:
+    if not isinstance(state, dict):
+        raise ValueError("decision state must be a JSON object")
+    by_spec = state.setdefault("decisions", {}) if create else state.get("decisions", {})
+    if not isinstance(by_spec, dict):
+        raise ValueError("state decisions must be an object")
+    spec = by_spec.setdefault(str(parent), {}) if create else by_spec.get(str(parent), {})
+    if not isinstance(spec, dict):
+        raise ValueError(f"state decisions for spec #{parent} must be an object")
+    return spec
+
+
+def current_decision(state: dict[str, Any], parent: int, key: str) -> dict[str, Any] | None:
+    """Return the current decision or None if the key is absent. Refuse corrupt records."""
+    spec = _spec_decisions(state, parent)
+    if key not in spec:
+        return None
+    record = spec[key]
+    current = record.get("current") if isinstance(record, dict) else None
+    prefix = f"Malformed decision {key!r} for spec #{parent}"
+    if not isinstance(current, dict):
+        raise ValueError(f"{prefix}: expected a current decision object")
+    if current.get("key") != key:
+        raise ValueError(f"{prefix}: invalid current key")
+    decision_id = current.get("id")
+    if not isinstance(decision_id, str) or not _DECISION_ID_RE.fullmatch(decision_id):
+        raise ValueError(f"{prefix}: invalid current ID")
+    revision = current.get("revision")
+    if not isinstance(revision, str) or not _DECISION_REVISION_RE.fullmatch(revision):
+        raise ValueError(f"{prefix}: invalid current revision")
+    question = current.get("question")
+    if not isinstance(question, str) or not question.strip():
+        raise ValueError(f"{prefix}: invalid current question")
+    if "answer" not in current or current["answer"] not in (None, "approve", "reject"):
+        raise ValueError(f"{prefix}: invalid current answer")
+    return current
+
+
+def _decision_identity(parent: int, key: str, revision: str) -> None:
+    if parent < 1:
+        raise ValueError("decision parent must be a positive spec issue number")
+    if not _DECISION_KEY_RE.fullmatch(key):
+        raise ValueError("decision key must have 1 to 128 letters, digits or ._:/- and start with a letter or digit")
+    if not _DECISION_REVISION_RE.fullmatch(revision):
+        raise ValueError("decision revision must have 1 to 128 characters without spaces or control characters")
+
+
+def _validate_decision_id(decision_id: str) -> None:
+    if not _DECISION_ID_RE.fullmatch(decision_id):
+        raise ValueError("decision ID must be copied from the current decision")
+
+
+def decision_open(
+    repo_root: Path, state_path: str, parent: int, key: str, revision: str, question: str,
+    replaces: str | None = None,
+) -> dict[str, Any]:
+    """Open a decision or recover the current decision with the same question and revision."""
+    _decision_identity(parent, key, revision)
+    if replaces is not None:
+        _validate_decision_id(replaces)
+    if not question.strip():
+        raise ValueError("decision question must not be empty")
+
+    def store(state: dict[str, Any]) -> None:
+        current = current_decision(state, parent, key)
+        spec = _spec_decisions(state, parent, create=True)
+        record = spec.setdefault(key, {"current": None, "history": []})
+        history = record["history"]
+        if current is not None:
+            if any(row["revision"] == revision and row["question"] != question for row in [current, *history]):
+                raise ValueError(f"decision {key} already uses revision {revision} for a different question")
+            previous_id = history[-1]["id"] if history else None
+            if current["revision"] == revision and replaces in (None, previous_id):
+                return
+        expected = current["id"] if current is not None else None
+        if replaces != expected:
+            if expected is None:
+                raise ValueError(f"decision {key} is new; omit --replaces")
+            raise ValueError(f"decision {key} has current ID {expected}; use --replaces {expected} to supersede it")
+        if current is not None:
+            history.append(current)
+        record["current"] = {
+            "id": uuid.uuid4().hex,
+            "key": key,
+            "revision": revision,
+            "question": question,
+            "answer": None,
+        }
+
+    state = update_state(store, state_path=state_path, repo_root=repo_root)
+    return {"status": "ok", "decision": current_decision(state, parent, key)}
+
+
+def decision_answer(
+    repo_root: Path, state_path: str, parent: int, key: str, revision: str, decision_id: str, answer: str,
+) -> dict[str, Any]:
+    """Record the explicit answer for the current revision once."""
+    _decision_identity(parent, key, revision)
+    _validate_decision_id(decision_id)
+    if answer not in ("approve", "reject"):
+        raise ValueError("decision answer must be approve or reject")
+
+    def store(state: dict[str, Any]) -> None:
+        current = current_decision(state, parent, key)
+        if current is None:
+            raise ValueError(f"decision {key} is not open for spec #{parent}")
+        if current["revision"] != revision or current["id"] != decision_id:
+            raise ValueError(
+                f"decision {key} is at revision {current['revision']} with ID {current['id']}; "
+                "answer its current question"
+            )
+        if current["answer"] is not None and current["answer"] != answer:
+            raise ValueError(f"decision {key} revision {revision} already has answer {current['answer']}")
+        current["answer"] = answer
+
+    state = update_state(store, state_path=state_path, repo_root=repo_root)
+    return {"status": "ok", "decision": current_decision(state, parent, key)}
 
 
 def resume(config: dict[str, Any], repo_root: Path, parent: int, state_path: str) -> dict[str, Any]:
@@ -937,13 +1123,16 @@ def resume(config: dict[str, Any], repo_root: Path, parent: int, state_path: str
             "failures": _failure_count(state_data, number),
             "action": next_action(facts),
         }
+        if row["action"] == "review":
+            row.update(facts["review_inputs"])
         if facts["landed"] and not facts["landed_evidence_ok"]:
             row["note"] = LANDED_NOTE
         rows.append(row)
     summary: dict[str, int] = {}
     for row in rows:
         summary[row["action"]] = summary.get(row["action"], 0) + 1
-    return {"parent": parent, "tickets": rows, "summary": summary}
+    current = [current_decision(state_data, parent, key) for key in sorted(_spec_decisions(state_data, parent))]
+    return {"parent": parent, "tickets": rows, "summary": summary, "decisions": current}
 
 
 def _start_refusal(state: str, touches: list[str]) -> str:
@@ -969,7 +1158,7 @@ def start_ticket(
     state_path: str = DEFAULT_STATE_PATH,
     refresh: bool = False,
 ) -> dict[str, Any]:
-    """Create the ticket worktree, record its Touches and Verification, set in-progress and return the brief.
+    """Create the ticket worktree, record its brief, set in-progress and return the brief.
 
     The record is what gate-ticket and land-ticket compare the live issue with. refresh replaces it.
     A closed issue is refused first, before any write, refresh included.
@@ -1002,9 +1191,9 @@ def start_ticket(
         "worktree_path": wt["worktree_path"],
         "branch": wt["branch"],
     }
-    body = _issue_body(issue)
-    verification = parse_verification(body)
-    _record_brief(state_path, repo_root, ticket, touches, verification, refresh)
+    live = _issue_brief(issue)
+    body, verification = live["body"], live["verification"]
+    _record_brief(state_path, repo_root, ticket, live, refresh)
     try:
         bong_tracker.ticket_state(config, repo_root, str(ticket), "in-progress")
     except (RuntimeError, ValueError, OSError) as exc:
@@ -1106,14 +1295,15 @@ def gate_ticket(
     wt = bong_worktree._ticket_worktree(repo_root, ticket)
     ctx = {"config": config, "repo_root": repo_root, "state_path": state_path, "ticket": ticket}
 
-    record = _brief_record(state_path, repo_root, ticket)
-    if record is not None and _brief_changed(record, touches, verification):
+    started_brief = _brief_record(state_path, repo_root, ticket)
+    if started_brief is not None and _brief_changed(started_brief, live):
         return {
             "status": "fail",
             "ticket": ticket,
             "stage": "ticket-changed",
             "reason": _brief_change_reason(parent, ticket),
-            "recorded": {"touches": record.get("touches"), "verification": record.get("verification")},
+            "changed_fields": [key for key, value in started_brief.items() if live.get(key) != value],
+            "recorded": {"touches": started_brief.get("touches"), "verification": started_brief.get("verification")},
             "current": {"touches": touches, "verification": verification},
         }
     if not wt.is_dir():
@@ -1160,6 +1350,7 @@ def gate_ticket(
         reason = "ticket branch has no commits; nothing to review"
         return _gate_fail(**ctx, stage="no-commits", reason=reason)
 
+    fields = _gate_fields(ticket, live, applied)
     record = bong_worktree.run_checks(
         parent,
         ticket,
@@ -1169,7 +1360,7 @@ def gate_ticket(
         named_cmds=_rule_check_cmds(applied),
         exclude=list(END_ONLY_CHECKS),
         gate=True,
-        record_fields={"brief": live, "rules": [rule["id"] for rule in applied]},
+        record_fields=fields,
     )
     if record["status"] != "pass":
         failed = _failed_results(record)
@@ -1186,6 +1377,8 @@ def gate_ticket(
         reason = f"a check changed files in the worktree {wt}; commit or discard them, then rerun gate-ticket"
         return _gate_fail(**ctx, stage="uncommitted", reason=reason)
 
+    if started_brief is not None and live.keys() - started_brief.keys():
+        _record_brief(state_path, repo_root, ticket, live, refresh=False)
     try:
         bong_tracker.ticket_state(config, repo_root, str(ticket), "in-review")
     except (RuntimeError, ValueError, OSError) as exc:
@@ -1202,7 +1395,8 @@ def gate_ticket(
         "head_sha": record["head_sha"],
         "evidence_path": record["evidence_path"],
         "review_path": str(review_evidence_path(repo_root, ticket)),
-        "review_rules": [rule["id"] for rule in applied],
+        "review_rules": fields["rules"],
+        "review_context": fields["review_context"],
     }
 
 
@@ -1217,7 +1411,7 @@ def land_ticket(
     """Merge the ticket into the spec worktree when its Touches, evidence and rules are valid at head.
 
     The merge takes the head the evidence was checked against, so a commit made after that is refused.
-    A live issue whose Touches or Verification differ from the start-ticket record is refused too.
+    A live issue whose brief differ from the start-ticket record is refused too.
     Never closes.
     """
     parsed = load_rules(repo_root)
@@ -1230,9 +1424,9 @@ def land_ticket(
     if wrong:
         return {"status": "refused", "ticket": ticket, "problems": [wrong]}
     live = _issue_brief(issue)
-    touches, verification = live["touches"], live["verification"]
+    touches = live["touches"]
     record = _brief_record(state_path, repo_root, ticket)
-    if record is not None and _brief_changed(record, touches, verification):
+    if record is not None and _brief_changed(record, live):
         return {"status": "refused", "ticket": ticket, "problems": [_brief_change_reason(parent, ticket)]}
     if not touches:
         return {"status": "refused", "ticket": ticket, "problems": ["the issue has no Touches"]}
@@ -1241,8 +1435,9 @@ def land_ticket(
     except bong_worktree.WorktreeError as err:
         return {"status": "refused", "ticket": ticket, "problems": [str(err)]}
     head = ticket_head_sha(repo_root, ticket)
-    problems = _checks_brief_problems(repo_root, ticket, live) + _ticket_evidence_problems(
-        repo_root, ticket, head, parsed, _applying_must(parsed, touches)
+    applied = _applying_must(parsed, touches)
+    problems = _checks_input_problems(repo_root, ticket, live, applied) + _ticket_evidence_problems(
+        repo_root, ticket, head, parsed, applied, _gate_fields(ticket, live, applied)["review_context"]
     )
     if problems:
         return {"status": "refused", "ticket": ticket, "problems": problems}
@@ -1274,10 +1469,8 @@ def _not_closable(
     head = ticket_head_sha(repo_root, ticket)
     if not _is_ancestor(repo_root, head, spec_head):
         return "merged after the spec checks ran; run close-wave again"
-    applied = _close_bound_rules(
-        repo_root, ticket, _applying_must(parsed, bong_tracker._extract_touches_from_issue(issue))
-    )
-    return "; ".join(_ticket_evidence_problems(repo_root, ticket, head, parsed, applied))
+    applied = _applying_must(parsed, bong_tracker._extract_touches_from_issue(issue))
+    return "; ".join(_historical_evidence_problems(repo_root, ticket, head, parsed, applied))
 
 
 def _spec_dirty(spec_wt: Path, after_checks: bool) -> dict[str, Any]:
@@ -1458,6 +1651,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_res = sub.add_parser("resume", help="One suggested action per open child ticket of a parent")
     p_res.add_argument("--parent", required=True, help="Parent spec issue number")
 
+    p_dec_open = sub.add_parser("decision-open", help="Record the exact question for a revision of a human decision")
+    p_dec_answer = sub.add_parser("decision-answer", help="Record an explicit human answer for the current revision")
+    for p_decision in (p_dec_open, p_dec_answer):
+        p_decision.add_argument("parent", help="Parent spec issue number")
+        p_decision.add_argument("key", help="Stable decision key within the spec")
+        p_decision.add_argument("revision", help="Fingerprint of the inputs to the decision")
+    p_dec_open.add_argument("--question", required=True, help="Exact question shown to the human")
+    p_dec_open.add_argument("--replaces", help="Current decision ID being replaced")
+    p_dec_answer.add_argument("--id", required=True, help="Decision ID shown with the question")
+    p_dec_answer.add_argument("--answer", required=True, choices=("approve", "reject"), help="Explicit human answer")
+
     for name, help_text in (
         ("start-ticket", "Create the ticket worktree, set in-progress and return the worker brief"),
         ("gate-ticket", "Check Touches, a clean commit and the checks; pass sets in-review"),
@@ -1499,6 +1703,10 @@ def _run(args: argparse.Namespace, repo_root: Path) -> dict[str, Any]:
         return preflight(args.need, args.config, repo_root)
     if args.command == "rules":
         return rules_listing(repo_root, args.touches, args.lint)
+    if args.command == "decision-open":
+        return decision_open(repo_root, args.state, _num(args.parent), args.key, args.revision, args.question, args.replaces)
+    if args.command == "decision-answer":
+        return decision_answer(repo_root, args.state, _num(args.parent), args.key, args.revision, args.id, args.answer)
     config = _load_valid_config(args.config, repo_root)
     if args.command == "release-ticket":
         return release_ticket(config, repo_root, _num(args.ticket), args.to, args.reason)

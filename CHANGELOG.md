@@ -14,17 +14,21 @@ All notable changes to bong-skills are listed here. The format follows [Keep a C
 - Project rules: `docs/rules.md` gets a `## Rules` section with one rule per line, `- R1 [must|should] text | applies: glob | check: command`.
 - `start-ticket` returns the issue body and the text of each `must` rule that applies to the ticket, for the worker brief.
 - `start-ticket` returns `handoff_path`: the absolute path of the worker's summary file, `ticket-<id>-worker.md`, in the main checkout.
-- `start-ticket` records the ticket's Touches and Verification; `start-ticket --refresh` replaces them with the issue's current values.
+- `start-ticket` records the issue title, body, Touches and Verification. `start-ticket --refresh` adopts the current brief.
 - `gate-ticket` runs the `check` command of each applying `must` rule and records the result in the checks file.
 - `land-ticket` refuses a review whose `Rules:` line does not name every applying `must` rule.
 - `rules --lint` reports rule errors: duplicate ids, more than 30 rules, and rule text over 160 characters.
-- Evidence files per ticket: `ticket-<id>-checks.json` written by `gate-ticket`, and `ticket-<id>-review.md` with the verdict; both count only at the ticket branch's current head commit.
+- Evidence files per ticket include `ticket-<id>-checks.json` from `gate-ticket` and `ticket-<id>-review.md`. New review evidence carries the `Context:` value returned as `review_context` by the gate.
+- `list-triage --parent <N>` selects issues under a parent spec and `list-triage --ticket <T>` selects one issue.
+- `decision-open` and `decision-answer` save spec-scoped questions and explicit answers in local state. `resume` returns the current decisions. Replacement and answer commands check the decision ID so a delayed answer cannot authorize a changed proposal.
+- `finish-spec --dry-run` previews the publication approval inputs. `finish-spec --approval <revision>` verifies the recorded decision and pushes the approved commit. A saved publication decision also applies when the flag is omitted.
+- `bong_herdr.py observe` reconnects to a tracked worker and reports the current attempt and handoff without sending a prompt. Repeating `ask` observes the worker. Explicit `ask --retry` re-briefs a settled worker.
 - `ticket-state <id> <state>` sets one workflow label and removes the other state labels in one call.
 - `lint-plan` checks a plan file for publish errors, including `blocker-cycle` errors, and runs no tracker command.
 - `finish-spec` pushes the spec branch, opens a pull request into the configured base branch and labels the parent issue `awaiting-merge`; the parent stays open.
 - `run-checks` in `bong_worktree.py` runs the configured checks and `--cmd` commands for one ticket or the spec, with `--only` and `--exclude` to select checks.
 - `close-wave` refuses a spec worktree with uncommitted changes, including changes a spec check writes, and reports stage `spec-dirty`.
-- Reference files: `bong-orchestrate` reads `references/herdr.md` and `references/escalation.md`; setup reads `references/interview.md` on a first run. The shared files `protocol.md`, `host-tools.md` and `context7.md` are copied to `.bong/refs/`.
+- Reference files: `bong-orchestrate` reads `references/herdr.md`, `references/escalation.md` and `references/decisions.md`; setup reads `references/interview.md` on a first run. The shared files `protocol.md`, `host-tools.md`, `context7.md` and `human-decisions.md` are copied to `.bong/refs/`.
 - Principles in `templates/principles.md` have ids `P1` to `P27`; new principles P9 (compatibility and migrations), P10 (concurrency), P11 (change discipline), P12 (agent conduct) and P18 (resource and memory efficiency).
 - `tests/check_skill.py` checks each SKILL.md for unknown subcommands and flags, removed config keys, invented labels, missing reference files, the size budget, the `Use when` description and the must-keep rules.
 - Continuous integration in `.github/workflows/test.yml` runs the unit tests, the CLI help commands and the skill checker self-test on Python 3.10 and the newest Python 3.
@@ -34,7 +38,7 @@ All notable changes to bong-skills are listed here. The format follows [Keep a C
 
 ### Changed
 
-- All six skills are rewritten: shorter text, a `Use when` description, a `bong_flow.py preflight --need 2` first step, and the rules each one must keep.
+- All six skills are rewritten: shorter text, a `Use when` description, a `bong_flow.py preflight --need 3` first step, and the rules each one must keep.
 - `ticket-close --verified` enforces the project rules in force at the ticket's gate and refuses unless the ticket's checks and review evidence pass for its head commit. A ticket with no code branch needs `--no-evidence "<reason>"`, and the reason goes into the closing comment.
 - Only checks evidence written by `gate-ticket` on a clean worktree counts; a checks file from a direct `run-checks` does not.
 - `land-ticket` rechecks Touches and merges exactly the reviewed commit; when the ticket branch has moved since the review, it refuses with `head_moved`.
@@ -56,12 +60,12 @@ All notable changes to bong-skills are listed here. The format follows [Keep a C
 - Check commands run without a shell: each command is split into arguments and run directly, so shell syntax such as pipes, `&&` and redirects needs `sh -c '...'`.
 - The Advisor is off unless `roles.advisor.enabled` is `true`; a config with no such key has it off.
 - `start-ticket` refuses a Touches entry that matches no path, such as `/` or `./`.
-- `gate-ticket` records the Touches, Verification and applying `must` rule ids it ran under; `land-ticket` refuses checks that ran under other values, so after `start-ticket --refresh` the ticket passes `gate-ticket` and review again.
-- A rule binds the tickets gated after it was added: `land-ticket` needs evidence for every applying `must` rule; closing a landed ticket needs it only for the rules in force at its gate.
-- `ticket-close --verified` refuses a ticket whose branch is not merged into its spec branch; `land-ticket` comes first. `--no-evidence` is unaffected.
+- `gate-ticket` records the issue brief and the applying `must` rule definitions. Edits to either invalidate evidence before landing even when the ticket commit is unchanged. After `start-ticket --refresh`, run the gate and a fresh review.
+- Closing a landed ticket validates ticket evidence against the original gate snapshot. `close-wave` separately runs current main-checkout check commands for applicable rule IDs bound at the gate. Legacy evidence is still accepted for tickets already landed before upgrading.
+- `ticket-close --verified` refuses a ticket whose branch is not merged into its spec branch; `land-ticket` comes first. `--no-evidence` skips code evidence checks.
 - `start-ticket`, `gate-ticket`, `land-ticket` and `close-wave` refuse a ticket whose issue names another parent spec; `ticket-close --verified` checks the merge into the ticket's own spec branch.
 - `gate-ticket` on a ticket that is already merged reports stage `landed` and records no failure; `resume` gives such a ticket `close`, or `human` with a `note` when its evidence files are missing.
-- `bong-triage` closes a ready issue with no parent spec after a direct change, when the user confirms it, with `--no-evidence`.
+- `bong-triage` limits triage to the requested issues and reports next actions. It implements a direct fix only when explicitly requested and then closes the issue with `--no-evidence` after confirmation.
 - The config template ships no model ids and has the Advisor off; setup asks for each role's model and whether to use an Advisor, and naming one turns it on.
 - The README has an "Installing the dependencies" section in place of "Prerequisites".
 - `bong_common.validate_config` now also validates `remote.branch`, `checks`, `context7`, and `roles.*.effort`/`extra_args`; `bong_herdr.py` validates `extra_args`, `effort`, and Advisor thresholds.
@@ -70,10 +74,16 @@ All notable changes to bong-skills are listed here. The format follows [Keep a C
 - `bong_tracker.py ticket-close` fails closed if `ticket_view` fails, even with `--no-evidence`.
 - `bong_worktree.py merge-ticket` raises structured `WorktreeError` (`ticket_dirty`, `ticket_branch_missing`) so `land-ticket` reports them cleanly.
 - `bong-orchestrate` pauses at Step 7 in `single` mode for a fresh-session or manual review, routes `resume` `human` rows explicitly, updates and commits `docs/context.md` in `.bong/worktrees/spec-<N>`, and guards spec-branch fixes against protected files and rules; `bong-prototype` asks to commit `docs/design.md` and `docs/context.md`; `bong-review` keeps ticket worktrees clean; `setup-bong-skills` upgrade ensures all `.gitignore` entries are present.
-- Skill byte budgets in `tests/check_skill.py` raised ~10% (`bong-orchestrate` 6600, `setup-bong-skills` 4800, `bong-plan` 4600, `bong-review` 3300, `bong-prototype` 3100, `bong-triage` 3100).
+- The `bong-prototype` budget is 3300 bytes to explain how to verify the committed design at the actual base, including existing spec and ticket branches and UI worktrees.
+- The principles template clarifies atomic writes and partial retries (P8), requested task boundaries (P11), escalation (P12), and verification of the final revision against the applicable criteria and rules (P27). Principle IDs are stable.
 - `README.md` documents POSIX/Windows portability assumptions, minimum `gh` version expectations, `ticket-edit`, spec-branch rule checks, and `single` mode review; CI runs `tests/check_skill.py --all` explicitly.
 
 ### Fixed
+
+- Spec creation uses the local configured base or its `origin` tracking ref. It refuses creation if a configured base is missing at both refs.
+- `ticket-close` keeps prototype gates open until the active approved design matches the spec branch or base and the existing branches and worktrees of open dependents, even with `--no-evidence`. Use `--approved-design` when the approved file is outside the main checkout.
+- Before closing a user-confirmed obsolete prototype gate, `bong-triage` retargets and verifies dependent blockers, then removes the `prototype` label.
+- `bong-orchestrate` runs final verification after committing the last context update. When every configured check is `none`, it passes the spec End-to-End Verification command with `--cmd`.
 
 - State file updates are serialized with a lock on POSIX systems, so parallel updates no longer lose writes.
 - A failed Herdr agent start closes the pane it created and reports whether the close worked.
@@ -107,7 +117,7 @@ All notable changes to bong-skills are listed here. The format follows [Keep a C
 
 ### Upgrade notes
 
-- `BONG_VERSION` is 2. All six skills run `bong_flow.py preflight --need 2` first; with older scripts they stop and say to run setup-bong-skills to upgrade.
+- All six skills now require script version 3 through `bong_flow.py preflight --need 3`. Run `setup-bong-skills` to upgrade existing projects.
 - Projects set up earlier: run `setup-bong-skills`. Its upgrade path copies the scripts and reference files, runs `ensure-labels`, adds new config keys and never overwrites `docs/rules.md` or `docs/principles.md`.
 - Check commands in `.bong/config.json` under `checks` that use shell syntax must be wrapped in `sh -c '...'`.
 - The Advisor needs `roles.advisor.enabled` set to `true`; configs without the key now have it off.

@@ -67,6 +67,13 @@ class TestCommonAndConflicts(unittest.TestCase):
             expected,
         )
 
+    def test_normalize_remote_url_distinguishes_nondefault_ports_and_local_paths(self) -> None:
+        url = bong_common.normalize_remote_url
+        self.assertEqual(url("https://git.example:8443/group/project.git"), "git.example:8443/group/project")
+        self.assertEqual(url("https://git.example:443/group/project.git"), "git.example/group/project")
+        self.assertNotEqual(url("git.example/group/project"), url("https://git.example/group/project"))
+        self.assertNotEqual(url("/tmp/project"), url("/tmp/project.git"))
+
     def test_paths_conflict_matrix(self) -> None:
         self.assertFalse(bong_common.paths_conflict(["src/auth/**"], ["src/billing/**"]))
         self.assertFalse(bong_common.paths_conflict(["src/a.py"], ["src/b.py"]))
@@ -477,7 +484,7 @@ class TestCommonArgs(unittest.TestCase):
         return parser
 
     def test_version_constant(self) -> None:
-        self.assertEqual(bong_common.BONG_VERSION, 2)
+        self.assertEqual(bong_common.BONG_VERSION, 3)
 
     def test_pretty_flag(self) -> None:
         self.assertTrue(self.make_parser().parse_args(["--pretty"]).pretty)
@@ -592,7 +599,15 @@ class TestParseReviewEvidence(unittest.TestCase):
     def test_blank_lines_before_the_three_lines_are_skipped(self) -> None:
         parsed = bong_common.parse_review_evidence(f"\n\nVerdict: PASS\n\nHead: {HEAD}\n\nRules: none\n")
         self.assertEqual(parsed["verdict"], "PASS")
+        self.assertIsNone(parsed["context"])
         self.assertEqual(parsed["problems"], [])
+
+    def test_context_is_read_from_the_fourth_non_empty_line(self) -> None:
+        context = "ae" * 32
+        parsed = bong_common.parse_review_evidence(f"{REVIEW_PASS}\nContext: {context}\n\nEvidence: tests pass")
+        self.assertEqual(parsed["context"], context)
+        self.assertEqual(parsed["problems"], [])
+        self.assertIsNone(bong_common.parse_review_evidence(f"{REVIEW_PASS}Context: too-short")["context"])
 
     def test_rule_listed_twice_is_a_problem_and_fail_wins(self) -> None:
         parsed = bong_common.parse_review_evidence(f"Verdict: PASS\nHead: {HEAD}\nRules: R1 fail, R1 ok\n")

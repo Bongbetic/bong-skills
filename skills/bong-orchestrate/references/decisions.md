@@ -1,0 +1,15 @@
+# Resuming decisions and publication
+
+Open and answer through `.bong/refs/human-decisions.md`.
+
+For an external `needs-human` step, use `human-<T>` and a hash of the exact instructions and check as the revision. Ask the user to perform the steps and confirm completion. Require their confirmation and run the check before closing. Keep credentials out of decision records.
+
+## Publish
+
+1. When every child is closed, prune finished detail from `docs/context.md` (keep architecture, ADRs and gotchas). Commit changes in `.bong/worktrees/spec-<N>`. Run `python3 .bong/scripts/bong_worktree.py run-checks <N> --spec` (including e2e). Pass the spec's End-to-End Verification with `--cmd` if it differs from configured checks or all checks are `none`. Fix failures on the spec branch or make tickets. On resume, reuse clean passing evidence only when the head and required commands still match.
+2. Run `python3 .bong/scripts/bong_tracker.py finish-spec <N> --dry-run` with the desired publication options. Inspect its planned PR and use the returned `approval.key`, `approval.revision` and `approval.question` unchanged. Verify that `approval.head_sha` is the reviewed, checked commit. Open the decision and record an answer as above.
+3. On a matching approval, run `python3 .bong/scripts/bong_tracker.py finish-spec <N> --approval <revision>` with the same publication options. It pushes the approved commit, opens the PR and labels the parent `awaiting-merge`. If it refuses or the inputs changed, preview again and handle the resulting decision before any publish.
+
+## Recover native workers
+
+In subagent mode, record the stable host run ID, ticket and worktree as soon as the host returns an ID, in `.bong/handoffs/ticket-<T>-host.json` in the main checkout. On timeout or resume, recover that attempt and wait or inspect its result through the host when supported. In single mode inspect the worktree and prior handoff before continuing. If a handle is missing, reconcile host state and the worktree. A clean tree alone cannot establish that its writer stopped. When ownership is uncertain, pause for user intervention before retrying or gating. Herdr mode follows `references/herdr.md`.

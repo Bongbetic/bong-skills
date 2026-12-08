@@ -75,10 +75,16 @@ def _default_base_branch(repo_root: Path, config_path: str) -> str:
     try:
         cfg = load_config(config_path, repo_root=repo_root)
         branch = str((cfg.get("remote") or {}).get("branch", "")).strip()
-        if branch and _branch_exists(repo_root, branch):
-            return branch
     except FileNotFoundError:
-        pass
+        branch = ""
+    if branch:
+        if _branch_exists(repo_root, branch):
+            return f"refs/heads/{branch}"
+        tracking_ref = f"refs/remotes/origin/{branch}"
+        proc = run_cmd(["git", "show-ref", "--verify", "--quiet", tracking_ref], cwd=repo_root, check=False)
+        if proc.returncode == 0:
+            return tracking_ref
+        raise RuntimeError(f"Configured base {branch!r} is missing locally and at origin/{branch}; fetch origin or pass --base.")
     proc = run_cmd(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=repo_root, check=False)
     cur = proc.stdout.strip() if proc.returncode == 0 else "HEAD"
     return cur or "HEAD"
@@ -637,7 +643,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_prep = sub.add_parser("prepare-spec", help="Create or ensure bong/spec-<parent_id> branch")
     p_prep.add_argument("parent_id", help="Parent spec issue number")
-    p_prep.add_argument("--base", default=None, help="Base branch (defaults to config.remote.branch or HEAD)")
+    p_prep.add_argument(
+        "--base", default=None,
+        help="Base ref (defaults to the local or origin-tracking remote.branch, or HEAD if unconfigured)",
+    )
 
     p_crt = sub.add_parser("create-ticket", help="Create isolated worktree for a child ticket")
     p_crt.add_argument("parent_id", help="Parent spec issue number")

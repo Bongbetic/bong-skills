@@ -267,15 +267,10 @@ class FlowRepoTestCase(unittest.TestCase):
         return wt
 
     def _gate_fields(self, ticket: int) -> dict[str, Any]:
-        """The brief and rule ids gate-ticket adds to the checks record, read from the issue as the gate reads it."""
         issue = self.tracker.issues[ticket]
-        touches = bong_tracker._extract_touches_from_issue(issue)
-        applied = bong_flow._applying_must(bong_flow.load_rules(self.repo), touches)
-        verification = bong_flow.parse_verification(issue["body"])
-        return {
-            "brief": {"touches": touches, "verification": verification},
-            "rules": [rule["id"] for rule in applied],
-        }
+        live = bong_flow._issue_brief(issue)
+        applied = bong_flow._applying_must(bong_flow.load_rules(self.repo), live["touches"])
+        return bong_flow._gate_fields(ticket, live, applied)
 
     def _ready(self, ticket: int, rel: str = "src/a.py", text: str = "a = 1\n") -> Path:
         """A committed ticket with a passing checks evidence file at its head, written as gate-ticket writes it."""
@@ -288,7 +283,12 @@ class FlowRepoTestCase(unittest.TestCase):
     def _write_review(self, ticket: int, verdict: str, head: str, rules: str = "Rules: none") -> None:
         path = self.repo / ".bong" / "handoffs" / f"ticket-{ticket}-review.md"
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(f"Verdict: {verdict}\nHead: {head}\n{rules}\n", encoding="utf-8")
+        checks = bong_flow._checks_record_or_none(self.repo, ticket) or {}
+        context = checks.get("review_context")
+        header = f"Verdict: {verdict}\nHead: {head}\n{rules}\n"
+        if context is not None:
+            header += f"Context: {context}\n"
+        path.write_text(header, encoding="utf-8")
 
     def _land_ready(self, ticket: int, rel: str = "src/a.py", text: str = "a = 1\n") -> Path:
         wt = self._ready(ticket, rel, text)
@@ -329,11 +329,11 @@ class TestPreflight(FlowRepoTestCase):
         _put_on_path(self, "gh")  # the tools row needs git and the tracker CLI; the tracker itself is faked
 
     def test_need_above_version_fails_and_names_the_upgrade(self) -> None:
-        result = self._cli(["preflight", "--need", "3"])
+        result = self._cli(["preflight", "--need", str(bong_common.BONG_VERSION + 1)])
         self.assertEqual(result.exit_code, 1)
         out = self._json(result)
         self.assertEqual(out["status"], "fail")
-        self.assertEqual(out["need"], 3)
+        self.assertEqual(out["need"], bong_common.BONG_VERSION + 1)
         version = out["checks"][0]
         self.assertEqual((version["name"], version["status"]), ("version", "fail"))
         self.assertIn("run setup-bong-skills to upgrade", result.stdout)
@@ -598,6 +598,152 @@ class TestActionRule(unittest.TestCase):
         self.assertEqual(bong_flow.next_action(_facts("in-progress", {"worktree_exists": False})), "release")
 
 
+class TestHumanDecisions(FlowRepoTestCase):
+    KEY = "publish"
+    REVISION = "revision-one"
+    QUESTION = "Publish spec #42 to origin?\n\nThis exact question includes details.\n"
+
+    def _open(
+        self, revision: str = REVISION, question: str = QUESTION, replaces: str | None = None, parent: str = "42",
+    ) -> CliResult:
+        argv = ["decision-open", parent, self.KEY, revision, "--question", question]
+        if replaces is not None:
+            argv.extend(("--replaces", replaces))
+        return self._cli(argv)
+
+    def _answer(
+        self, decision: dict[str, Any], answer: str, parent: str = "42",
+    ) -> CliResult:
+        return self._cli(self._answer_argv(decision, answer, parent))
+
+    def _answer_argv(self, decision: dict[str, Any], answer: str, parent: str = "42") -> list[str]:
+        return ["decision-answer", parent, self.KEY, decision["revision"], "--id", decision["id"], "--answer", answer]
+
+    def _decision(self, result: CliResult) -> dict[str, Any]:
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        return self._json(result)["decision"]
+
+    def _refuses(self, result: CliResult, fragment: str) -> None:
+        self.assertEqual(result.exit_code, 1, result.stdout)
+        self.assertIn(fragment, result.stderr)
+
+    def test_new_session_recovers_exact_question_and_explicit_answer(self) -> None:
+        self.assertEqual(self._json(self._cli(["resume", "--parent", "42"]))["decisions"], [])
+        result = subprocess.run(
+            [sys.executable, str(Path(bong_flow.__file__).resolve()), "decision-open", "42", self.KEY,
+             self.REVISION, "--question", self.QUESTION],
+            cwd=self.repo, text=True, capture_output=True, check=True,
+        )
+        pending = json.loads(result.stdout)["decision"]
+        self.assertEqual(pending["question"], self.QUESTION)
+        self.assertIsNone(pending["answer"])
+        self.assertEqual(self._json(self._cli(["resume", "--parent", "42"]))["decisions"], [pending])
+        self.assertEqual(self._decision(self._open()), pending)
+
+        answered = self._decision(self._answer(pending, "approve"))
+        self.assertEqual(answered, {**pending, "answer": "approve"})
+        self.assertEqual(self._decision(self._answer(pending, "approve")), answered)
+        self.assertEqual(self._decision(self._open()), answered)
+        self.assertEqual(self._json(self._cli(["resume", "--parent", "42"]))["decisions"], [answered])
+        self._refuses(self._answer(pending, "reject"), "already has answer approve")
+
+    def test_reopening_rejection_under_same_revision_requires_fresh_id(self) -> None:
+        first = self._decision(self._open())
+        veto = self._decision(self._answer(first, "reject"))
+        self.assertEqual(self._decision(self._open()), veto)
+        second = self._decision(self._open(replaces=first["id"]))
+        self.assertEqual(second["revision"], first["revision"])
+        self.assertNotEqual(second["id"], first["id"])
+        self.assertIsNone(second["answer"])
+        self.assertEqual(self._decision(self._open(replaces=first["id"])), second)
+        self._refuses(self._answer(first, "approve"), "answer its current question")
+        self.assertEqual(self._decision(self._answer(second, "approve"))["answer"], "approve")
+
+    def test_changed_inputs_need_compare_and_swap_and_stale_open_does_not_override(self) -> None:
+        first = self._decision(self._open())
+        self._refuses(self._open(question="Different question"), "different question")
+        self._refuses(self._open(revision="two"), "--replaces")
+        second = self._decision(self._open(revision="two", question="Different question", replaces=first["id"]))
+        self._refuses(self._open(revision="three", replaces=first["id"]), second["id"])
+        self._refuses(self._open(), second["id"])
+        self._refuses(self._open(question="New question", replaces=second["id"]), "different question")
+        self._refuses(self._answer(first, "approve"), "answer its current question")
+        self._refuses(self._answer({**second, "revision": first["revision"]}, "approve"), "answer its current question")
+        self.assertEqual(self._json(self._cli(["resume", "--parent", "42"]))["decisions"], [second])
+
+    def test_spec_scope_and_custom_state_preserve_existing_runtime_data(self) -> None:
+        default = self._decision(self._open())
+        custom = self.repo / "other state.json"
+        old = {"tickets": {"1": {"consecutive_failures": 2}}, "panes": {"1": "worker"}, "legacy": [1, 2]}
+        custom.write_text(json.dumps(old), encoding="utf-8")
+        self._refuses(self._answer(default, "approve", parent="43"), "not open for spec #43")
+        opened = self._decision(self._cli([
+            "--state", str(custom), "decision-open", "43", self.KEY, self.REVISION, "--question", self.QUESTION,
+        ]))
+        self.assertNotEqual(opened["id"], default["id"])
+        pairs = (("42", []), ("43", [opened]))
+        for parent, expected in pairs:
+            result = self._cli(["--state", str(custom), "resume", "--parent", parent])
+            self.assertEqual(self._json(result)["decisions"], expected)
+        saved = json.loads(custom.read_text(encoding="utf-8"))
+        self.assertEqual({key: saved[key] for key in old}, old)
+
+    def test_conflicting_answers_in_separate_processes_cannot_both_pass(self) -> None:
+        if bong_common.fcntl is None:
+            self.skipTest("the state lock requires fcntl")
+        pending = self._decision(self._open())
+        script = str(Path(bong_flow.__file__).resolve())
+        procs = [
+            subprocess.Popen(
+                [sys.executable, script, *self._answer_argv(pending, answer)],
+                cwd=self.repo, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            for answer in ("approve", "reject")
+        ]
+        results = [proc.communicate(timeout=10) for proc in procs]
+        self.assertEqual(sorted(proc.returncode for proc in procs), [0, 1])
+        winner = next(json.loads(out)["decision"] for (out, _), proc in zip(results, procs) if proc.returncode == 0)
+        self.assertEqual(self._json(self._cli(["resume", "--parent", "42"]))["decisions"], [winner])
+        self.assertIn("already has answer", next(err for (_, err), proc in zip(results, procs) if proc.returncode == 1))
+
+    def test_decision_validation_does_not_create_state(self) -> None:
+        self._refuses(self._open(question=" \n"), "decision question must not be empty")
+        self._refuses(self._open(revision="with spaces"), "decision revision")
+        self._refuses(self._open(parent="0"), "positive spec issue number")
+        self._refuses(self._open(replaces="not a generated id"), "decision ID")
+        self.assertEqual(self._state_file(), {})
+
+    def test_malformed_existing_decision_never_looks_unmanaged(self) -> None:
+        valid = self._decision(self._open())
+        self.assertIsNone(bong_flow.current_decision({}, 42, self.KEY))
+        self.assertIsNone(bong_flow.current_decision({"decisions": {"42": {}}}, 42, self.KEY))
+        for state in ([], {"decisions": None}, {"decisions": {"42": None}}):
+            with self.subTest(state=state), self.assertRaisesRegex(ValueError, "must be an object|a JSON object"):
+                bong_flow.current_decision(state, 42, self.KEY)
+        for record in (None, [], {}, {"current": None}, {"current": []}):
+            with self.subTest(record=record), self.assertRaisesRegex(ValueError, "expected a current decision object"):
+                bong_flow.current_decision({"decisions": {"42": {self.KEY: record}}}, 42, self.KEY)
+        for field, bad_value, error in (
+            ("key", "other", "key"),
+            ("id", "not-generated", "ID"),
+            ("revision", [], "revision"),
+            ("question", "", "question"),
+            ("answer", True, "answer"),
+        ):
+            with self.subTest(field=field, bad_value=bad_value):
+                record = {"current": {**valid, field: bad_value}}
+                with self.assertRaisesRegex(ValueError, f"invalid current {error}"):
+                    bong_flow.current_decision({"decisions": {"42": {self.KEY: record}}}, 42, self.KEY)
+        del valid["answer"]
+        record = {"current": valid, "history": []}
+        state = {"decisions": {"42": {self.KEY: record}}}
+        bong_common.save_state(state, repo_root=self.repo)
+        self._refuses(self._open(), "invalid current answer")
+        self._refuses(self._answer(valid, "approve"), "invalid current answer")
+        self._refuses(self._cli(["resume", "--parent", "42"]), "invalid current answer")
+        self.assertEqual(self._state_file(), state)
+
+
 class TestResume(FlowRepoTestCase):
     def _seed_children(self) -> None:
         self.tracker.add(
@@ -663,7 +809,7 @@ class TestResume(FlowRepoTestCase):
 
     def test_blocked_review_at_head_sends_an_in_progress_ticket_to_dispatch(self) -> None:
         self.tracker.add(make_issue(115, ["ticket", "in-progress"], issue_body()))
-        wt = self._ticket(115, "src/c.py", "c = 3\n")
+        wt = self._ready(115, "src/c.py", "c = 3\n")
         self._write_review(115, "BLOCKED", self._head(wt))
         row = {r["number"]: r for r in self._json(self._cli(["resume", "--parent", "42"]))["tickets"]}[115]
         self.assertEqual((row["state"], row["worktree"]["ahead"], row["action"]), ("in-progress", 1, "dispatch"))
@@ -974,7 +1120,15 @@ class TestBriefRecord(FlowRepoTestCase):
 
     def test_start_records_the_touches_and_verification_in_briefs(self) -> None:
         self._start(601)
-        self.assertEqual(self._state_file()["briefs"], {"601": {"touches": ["src/**"], "verification": PASS_CMD}})
+        self.assertEqual(
+            self._state_file()["briefs"],
+            {"601": {
+                "title": self.tracker.issues[601]["title"],
+                "body": self.tracker.issues[601]["body"],
+                "touches": ["src/**"],
+                "verification": PASS_CMD,
+            }},
+        )
 
     def test_widened_touches_fail_the_gate_as_ticket_changed_and_record_no_failure(self) -> None:
         self._start(602)
@@ -1021,7 +1175,7 @@ class TestBriefRecord(FlowRepoTestCase):
         self.assertEqual(out["status"], "refused")
         self.assertTrue(
             any(
-                "Touches or Verification changed since start-ticket" in p
+                "ticket brief changed since start-ticket" in p
                 and "start-ticket 42 605 --refresh" in p
                 for p in out["problems"]
             ),
@@ -1278,7 +1432,7 @@ class TestLandTicket(FlowRepoTestCase):
         self._write_review(461, "PASS", self._head(wt))
         out = self._json(self._cli(["land-ticket", "42", "461"]))
         self.assertEqual(out["status"], "refused")
-        self.assertEqual(out["problems"], [_not_gate_problem(461)])
+        self.assertIn(_not_gate_problem(461), out["problems"])
         self.assertNotIn("src/a.py", self._spec_files())
 
     def test_land_refuses_only_lint_written_directly(self) -> None:
@@ -1288,7 +1442,7 @@ class TestLandTicket(FlowRepoTestCase):
         self._write_review(462, "PASS", self._head(wt))
         out = self._json(self._cli(["land-ticket", "42", "462"]))
         self.assertEqual(out["status"], "refused")
-        self.assertEqual(out["problems"], [_not_gate_problem(462)])
+        self.assertIn(_not_gate_problem(462), out["problems"])
         self.assertNotIn("src/a.py", self._spec_files())
 
     def test_land_refuses_checks_that_ran_on_uncommitted_changes(self) -> None:
@@ -2012,6 +2166,32 @@ class TestRuleEvidence(FlowRepoTestCase):
         )
         self.assertNotIn("src/a.py", self._spec_files())
 
+    def test_same_id_rule_edits_require_a_new_gate_and_review(self) -> None:
+        wt = self._gated_ticket(418)
+        head = self._head(wt)
+        captured = self._checks_record(418)["review_context"]
+        self._write_review(418, "PASS", head, "Rules: R3 ok")
+        for rule in (
+            RULE_FORBIDDEN.replace("No forbidden file", "New requirement"),
+            RULE_FORBIDDEN.replace(" | check:", " | applies: src/** | check:"),
+            RULE_FORBIDDEN.replace("forbidden.txt", "newly-forbidden.txt"),
+        ):
+            with self.subTest(rule=rule):
+                self._write_rules(rules_doc(rule))
+                out = self._json(self._cli(["land-ticket", "42", "418"]))
+                self.assertEqual(out["status"], "refused")
+                self.assertIn("mandatory rule definitions changed", " ".join(out["problems"]))
+                self.assertEqual(self._json(self._cli(["resume", "--parent", "42"]))["tickets"][0]["action"], "gate")
+
+        gated = self._json(self._cli(["gate-ticket", "42", "418"]))
+        self.assertEqual((gated["status"], gated["head_sha"]), ("pass", head))
+        self.assertNotEqual(gated["review_context"], captured)
+        out = self._json(self._cli(["land-ticket", "42", "418"]))
+        self.assertEqual(out["status"], "refused")
+        self.assertIn("needs a fresh review", " ".join(out["problems"]))
+        self._write_review(418, "PASS", head, "Rules: R3 ok")
+        self.assertEqual(self._json(self._cli(["land-ticket", "42", "418"]))["status"], "merged")
+
     def _write_rule_results(self, ticket: int, results: list[dict[str, Any]]) -> None:
         path = bong_common.checks_evidence_path(self.repo, ticket)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -2124,6 +2304,10 @@ class TestRuleEvidence(FlowRepoTestCase):
         self._write_review(431, "PASS", self._head(wt), "Rules: none")
         rows = {row["number"]: row for row in self._json(self._cli(["resume", "--parent", "42"]))["tickets"]}
         self.assertEqual(rows[431]["action"], "review")
+        self.assertEqual(rows[431]["head_sha"], self._head(wt))
+        self.assertEqual(rows[431]["review_path"], str(bong_common.review_evidence_path(self.repo, 431)))
+        self.assertEqual(rows[431]["review_rules"], ["R3"])
+        self.assertEqual(rows[431]["review_context"], self._checks_record(431)["review_context"])
         self._write_review(431, "PASS", self._head(wt), "Rules: R3 ok")
         rows = {row["number"]: row for row in self._json(self._cli(["resume", "--parent", "42"]))["tickets"]}
         self.assertEqual(rows[431]["action"], "land")
@@ -2161,9 +2345,18 @@ class TestCheckedBrief(FlowRepoTestCase):
         self._ticket(630)
         self.assertEqual(self._cli(["gate-ticket", "42", "630"]).exit_code, 0)
         record = self._checks_record(630)
-        self.assertEqual(sorted(record), ["brief", "dirty", "gate", "head_sha", "results", "rules", "status", "ticket"])
-        self.assertEqual(record["brief"], {"touches": ["src/**"], "verification": PASS_CMD})
+        self.assertEqual(record["brief"], {
+            "title": self.tracker.issues[630]["title"],
+            "body": self.tracker.issues[630]["body"],
+            "touches": ["src/**"],
+            "verification": PASS_CMD,
+        })
         self.assertEqual(record["rules"], ["R3"])
+        self.assertEqual(record["rule_definitions"], [{
+            "id": "R3", "level": "must", "text": "No forbidden file",
+            "applies": [], "check": "test ! -e forbidden.txt",
+        }])
+        self.assertRegex(record["review_context"], r"^[0-9a-f]{64}$")
 
     def test_verification_changed_and_accepted_after_the_gate_is_not_landed_on_the_old_checks(self) -> None:
         new_cmd, marker = self._marker_command()
@@ -2179,14 +2372,42 @@ class TestCheckedBrief(FlowRepoTestCase):
 
         out = self._json(self._cli(["land-ticket", "42", "601"]))
         self.assertEqual(out["status"], "refused")
-        self.assertIn("checks ran under another Touches or Verification; rerun gate-ticket", out["problems"])
+        self.assertIn("checks ran under another ticket brief; rerun gate-ticket", out["problems"])
         self.assertFalse(marker.exists())
         self.assertNotIn("src/a.py", self._spec_files())
 
         self.assertEqual(self._cli(["gate-ticket", "42", "601"]).exit_code, 0)
         self.assertTrue(marker.exists())
+        out = self._json(self._cli(["land-ticket", "42", "601"]))
+        self.assertEqual(out["status"], "refused")
+        self.assertIn("needs a fresh review", " ".join(out["problems"]))
+        self.assertEqual(self._row(601)["action"], "review")
         self._write_review(601, "PASS", self._head(wt))
         self.assertEqual(self._json(self._cli(["land-ticket", "42", "601"]))["status"], "merged")
+
+    def test_changed_acceptance_and_scope_require_refresh_gate_and_review_at_same_head(self) -> None:
+        self.tracker.add(
+            make_issue(606, ["ticket", "ready-for-agent"], issue_body(touches="src/**", verification=PASS_CMD))
+        )
+        self.assertEqual(self._cli(["start-ticket", "42", "606"]).exit_code, 0)
+        wt = self._ticket(606)
+        first = self._json(self._cli(["gate-ticket", "42", "606"]))
+        self._write_review(606, "PASS", self._head(wt))
+        self.tracker.issues[606]["body"] += "- [ ] Login logs failures\n\n**Out of Scope**\nPasswords\n"
+
+        changed = self._json(self._cli(["gate-ticket", "42", "606"]))
+        self.assertEqual(changed["stage"], "ticket-changed")
+        self.assertEqual(changed["changed_fields"], ["body"])
+        self.assertEqual(self._json(self._cli(["land-ticket", "42", "606"]))["status"], "refused")
+        self.assertEqual(self._cli(["start-ticket", "42", "606", "--refresh"]).exit_code, 0)
+        second = self._json(self._cli(["gate-ticket", "42", "606"]))
+        self.assertEqual((second["status"], second["head_sha"]), ("pass", first["head_sha"]))
+        self.assertNotEqual(first["review_context"], second["review_context"])
+        self.assertEqual(self._row(606)["action"], "review")
+        refused = self._json(self._cli(["land-ticket", "42", "606"]))
+        self.assertIn("needs a fresh review", " ".join(refused["problems"]))
+        self._write_review(606, "PASS", self._head(wt))
+        self.assertEqual(self._json(self._cli(["land-ticket", "42", "606"]))["status"], "merged")
 
     def test_resume_sends_a_changed_verification_to_gate_before_any_refresh(self) -> None:
         new_cmd, _ = self._marker_command()
@@ -2198,6 +2419,25 @@ class TestCheckedBrief(FlowRepoTestCase):
         self._set_issue(602, "src/**", new_cmd)
         self.assertEqual(self._row(602)["action"], "gate")
 
+    def test_legacy_unlanded_evidence_requests_a_new_gate_and_review(self) -> None:
+        self.tracker.add(make_issue(607, ["ticket", "in-review"], issue_body(verification=PASS_CMD)))
+        wt = self._ready(607)
+        path = bong_common.checks_evidence_path(self.repo, 607)
+        record = self._checks_record(607)
+        for key in ("rule_definitions", "review_context"):
+            del record[key]
+        for key in ("title", "body"):
+            del record["brief"][key]
+        path.write_text(json.dumps(record), encoding="utf-8")
+        self._write_review(607, "PASS", self._head(wt))
+
+        self.assertEqual(self._row(607)["action"], "gate")
+        self.assertEqual(self._json(self._cli(["land-ticket", "42", "607"]))["status"], "refused")
+        self.assertEqual(self._cli(["gate-ticket", "42", "607"]).exit_code, 0)
+        self.assertEqual(self._row(607)["action"], "review")
+        self._write_review(607, "PASS", self._head(wt))
+        self.assertEqual(self._json(self._cli(["land-ticket", "42", "607"]))["status"], "merged")
+
     def test_touches_widened_and_accepted_after_the_gate_is_refused_at_land(self) -> None:
         self.tracker.add(make_issue(603, ["ticket", "ready-for-agent"], issue_body(touches="src/**")))
         self.assertEqual(self._cli(["start-ticket", "42", "603"]).exit_code, 0)
@@ -2208,7 +2448,7 @@ class TestCheckedBrief(FlowRepoTestCase):
         self.assertEqual(self._cli(["start-ticket", "42", "603", "--refresh"]).exit_code, 0)
         out = self._json(self._cli(["land-ticket", "42", "603"]))
         self.assertEqual(out["status"], "refused")
-        self.assertIn("checks ran under another Touches or Verification; rerun gate-ticket", out["problems"])
+        self.assertIn("checks ran under another ticket brief; rerun gate-ticket", out["problems"])
         self.assertNotIn("src/a.py", self._spec_files())
 
     def test_gate_written_checks_without_a_brief_are_refused_at_land(self) -> None:
@@ -2220,7 +2460,7 @@ class TestCheckedBrief(FlowRepoTestCase):
         self._write_review(604, "PASS", self._head(wt))
         out = self._json(self._cli(["land-ticket", "42", "604"]))
         self.assertEqual(out["status"], "refused")
-        self.assertIn("checks ran under another Touches or Verification; rerun gate-ticket", out["problems"])
+        self.assertIn("checks ran under another ticket brief; rerun gate-ticket", out["problems"])
 
 
 class TestRuleBindingAtClose(FlowRepoTestCase):
@@ -2245,6 +2485,21 @@ class TestRuleBindingAtClose(FlowRepoTestCase):
         self.assertEqual(result.exit_code, 0, result.stdout)
         self.assertEqual(self._json(result)["closed"], [622])
 
+    def test_a_landed_ticket_closes_against_its_historical_rule_and_brief(self) -> None:
+        self._write_rules(rules_doc(RULE_FORBIDDEN))
+        self.tracker.add(make_issue(626, ["ticket", "in-progress"], issue_body(touches="src/**")))
+        wt = self._ticket(626, "src/a.py")
+        self.assertEqual(self._cli(["gate-ticket", "42", "626"]).exit_code, 0)
+        self._write_review(626, "PASS", self._head(wt), "Rules: R3 ok")
+        self.assertEqual(self._cli(["land-ticket", "42", "626"]).exit_code, 0)
+
+        self.tracker.issues[626]["body"] += "- [ ] New requirement\n"
+        self._write_rules(rules_doc("- R3 [must] New rule | check: test -e src/a.py"))
+        self.assertEqual(self._json(self._cli(["resume", "--parent", "42"]))["tickets"][0]["action"], "close")
+        result = self._cli(["close-wave", "42", "626"])
+        self.assertEqual(result.exit_code, 0, result.stdout)
+        self.assertEqual(self._json(result)["closed"], [626])
+
     def test_rule_added_between_gate_and_land_still_refuses_the_land(self) -> None:
         wt = self._ready(623)
         self._write_rules(rules_doc("- R7 [must] Added later"))
@@ -2258,8 +2513,10 @@ class TestRuleBindingAtClose(FlowRepoTestCase):
         self._landed(624)
         path = bong_common.checks_evidence_path(self.repo, 624)
         record = json.loads(path.read_text(encoding="utf-8"))
-        del record["rules"]
+        for key in ("rules", "rule_definitions", "review_context"):
+            del record[key]
         path.write_text(json.dumps(record), encoding="utf-8")
+        self._write_review(624, "PASS", record["head_sha"])
         self._write_rules(rules_doc("- R7 [must] Added later"))
         out = self._json(self._cli(["close-wave", "42", "624"]))
         self.assertEqual(out["closed"], [])
@@ -2272,6 +2529,7 @@ class TestRuleBindingAtClose(FlowRepoTestCase):
         self.assertEqual(self._cli(["gate-ticket", "42", "625"]).exit_code, 0)
         self._write_review(625, "PASS", self._head(wt), "Rules: R3 ok")
         self.assertEqual(self._cli(["land-ticket", "42", "625"]).exit_code, 0)
+        self._write_rules(rules_doc("- R4 [must] Replaced the old rule"))
         self._write_review(625, "PASS", self._head(wt), "Rules: R3 fail")
         result = self._cli(["close-wave", "42", "625"])
         out = self._json(result)

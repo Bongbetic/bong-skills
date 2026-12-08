@@ -17,7 +17,7 @@ The scripts use only the Python standard library, so there is nothing to `pip in
   - Context7 (on by default in the config template): Node.js 22.13 or newer (https://nodejs.org, or `brew install node`), because `context7.cmd` defaults to `npx ctx7@latest`. Check: `npx --version`. Without Node.js, answer no to Context7 at setup; if it stays on, `preflight` warns and agents read the installed sources instead.
   - Herdr, only for `runtime.mode` `herdr` (https://herdr.dev). Install: `curl -fsSL https://herdr.dev/install.sh | sh` (Linux, macOS), or `brew install herdr`, or on Windows `powershell -ExecutionPolicy Bypass -c "irm https://herdr.dev/install.ps1 | iex"`. Start it with `herdr` and run your agent inside a pane; panes have `HERDR_ENV=1`. Without Herdr the pack runs in `subagents` or `single` mode.
 
-In a project that is set up, `python3 .bong/scripts/bong_flow.py preflight --need 2` checks the tools: its `tools` row names a missing Python 3.10 or later, git, tracker CLI or (in `herdr` mode) Herdr, with its home page; the `auth` row checks the sign-in; a missing Context7 command is a warning. It does not check tool versions other than Python's.
+In an initialized project, `python3 .bong/scripts/bong_flow.py preflight --need 3` requires bundled scripts at version 3 or later. The `tools` row reports missing Python 3.10 or later, git, the tracker CLI and, in `herdr` mode, Herdr. The `auth` row checks tracker sign-in, and a missing Context7 command produces a warning.
 
 > **Platform note:** `setup-bong-skills` (`ln -sfn`, `chmod +x`), shell-wrapped checks (`sh -c '...'`), and `fcntl` locking on `.bong/state.lock` target POSIX shells (Linux, macOS, WSL). On native Windows without `fcntl`, state updates run unlocked and symlink/permission steps require manual equivalents.
 
@@ -107,16 +107,16 @@ Rules are the `## Rules` section of `docs/rules.md`, one per line:
 `applies` and `check` are optional; without `applies` a rule covers every ticket. Limits: 30 rules, 160 characters each. `bong_flow.py rules --lint` reports errors.
 
 - **Deliver:** `start-ticket` returns each applying `must` rule; the Orchestrator pastes it into every worker brief.
-- **Verify:** `gate-ticket` runs each applying `must` rule's `check`, recorded as `rule:R7`; a `check` on a `should` rule is only a warning. `close-wave` also runs applying bound `must` rule checks on the merged spec branch. The reviewer marks each applying `must` rule `ok` or `fail` on the `Rules:` line. `land-ticket` and `ticket-close --verified` refuse a `fail` or a missing rule.
+- **Verify:** `gate-ticket` runs each applying `must` rule's `check` and records it as `rule:R7`. A `check` on a `should` rule produces a warning. The reviewer marks each applying `must` rule `ok` or `fail` on the `Rules:` line. `land-ticket` and `ticket-close --verified` refuse a `fail` or a missing rule. For spec integration, `close-wave` runs the current check commands from the main checkout against the merged spec for rule IDs bound at the gate that still apply. An edited check for a bound ID can fail integration. A new ID applies to tickets gated after it is added.
 - **Change:** only the user changes rules. A ticket may not edit the protected files (rules, principles, `AGENTS.md`, `CLAUDE.md`, `.bong/config.json`, `.bong/scripts/`, `.bong/refs/`) unless its Touches names the exact file. A ticket that cannot be done without breaking a rule goes to `needs-grilling`.
 
 ## Scripts
 
 Setup copies five scripts into `.bong/scripts/`. Commands print compact JSON; put `--pretty` before the subcommand to indent it. `--help` on each script lists its subcommands.
 
-- `bong_flow.py`: composite commands: `preflight`, `resume`, `start-ticket`, `gate-ticket`, `land-ticket`, `close-wave`, `release-ticket`, `rules`.
-- `bong_tracker.py`: issue tracker commands (`ready-wave`, `ticket-state`, `ticket-edit`, `finish-spec`).
-- `bong_herdr.py`: Herdr panes, failures and the Advisor.
+- `bong_flow.py`: workflow, rules and decisions (`preflight`, `resume`, `start-ticket`, `gate-ticket`, `land-ticket`, `close-wave`, `release-ticket`, `rules`, `decision-open`, `decision-answer`).
+- `bong_tracker.py`: issue tracker commands (`ready-wave`, `list-triage`, `ticket-state`, `ticket-edit`, `finish-spec`).
+- `bong_herdr.py`: Herdr panes, read-only worker observation, failures and the Advisor.
 - `bong_worktree.py`: git worktrees and checks (`run-checks`, `cleanup-spec`).
 - `bong_common.py`: a library the other four import. It is not a command.
 
@@ -124,24 +124,26 @@ Setup copies five scripts into `.bong/scripts/`. Commands print compact JSON; pu
 
 `bong-orchestrate` runs one parent spec, `#N`:
 
-1. `bong_flow.py preflight --need 2`, then `bong_flow.py resume --parent N` for one suggested action per child.
+1. `bong_flow.py preflight --need 3`, then `bong_flow.py resume --parent N` for one suggested action per child.
 2. `bong_tracker.py ready-wave --parent N`: the next wave of unblocked tickets with disjoint Touches.
-3. `bong_flow.py start-ticket N T`: creates the spec branch and the ticket worktree, sets `in-progress`, returns the worker brief and the handoff path.
+3. `bong_flow.py start-ticket N T` creates the spec branch and ticket worktree, sets `in-progress` and returns the worker brief and handoff path. A new spec branch starts from the configured local base branch, with its `origin` tracking ref as a fallback. A configured base missing at both refs is an error. Legacy configs without `remote.branch` use the current checkout.
 4. A worker implements the ticket in its worktree and commits.
 5. `bong_flow.py gate-ticket N T`: checks Touches, a clean commit, the checks and the rules; sets `in-review`.
 6. `bong-review` runs in a fresh context (in `single` mode, the Orchestrator pauses for a fresh-session or manual review) and writes the review file.
 7. `bong_flow.py land-ticket N T`: merges the reviewed commit into `bong/spec-N`.
 8. `bong_flow.py close-wave N T ...`: runs the spec checks and closes the merged tickets. The Orchestrator then syncs `docs/context.md` and returns to step 2.
-9. When all children close, `bong_worktree.py run-checks N --spec` runs every check, `e2e` included. After the user agrees, `bong_tracker.py finish-spec N` pushes the spec branch and opens the pull request.
+9. When all children close, commit the final `docs/context.md` update on the spec branch. Run `bong_worktree.py run-checks N --spec`. Pass the spec's End-to-End Verification with `--cmd` when the configured checks do not already cover that command. Preview publication with `bong_tracker.py finish-spec N --dry-run`, record the user's answer and publish with `bong_tracker.py finish-spec N --approval REVISION` after approval.
+
+Use `bong_tracker.py list-triage --parent N` for a parent spec or `bong_tracker.py list-triage --ticket T` for an individual issue. Use unfiltered `bong_tracker.py list-triage` for repository-wide triage. Triage reports next actions. Implementation requires a separate request or explicit authorization in the same request.
 
 ## Evidence
 
-A ticket closes only when both files pass for the current head of `bong/ticket-T`:
+A ticket with code changes requires two evidence files for the head of `bong/ticket-T`.
 
-- `.bong/handoffs/ticket-T-checks.json`, written by `gate-ticket` on a clean worktree. A direct `run-checks` file does not count.
-- `.bong/handoffs/ticket-T-review.md`, whose first line is `Verdict: PASS`.
+- `.bong/handoffs/ticket-T-checks.json`, written by `gate-ticket` on a clean worktree. It records the issue brief, `rule_definitions` and `review_context`.
+- `.bong/handoffs/ticket-T-review.md`, with `Verdict: PASS` on line 1 and `Context: <review_context>` on line 4 for reviews of newly gated tickets.
 
-A new commit makes both stale. Prototype and needs-human tickets close with `--no-evidence "<reason>"` instead. `ticket-close --verified` refuses a ticket whose branch `land-ticket` has not merged into its spec branch. A rule binds the tickets gated after it was added: `land-ticket` needs evidence for every applying `must` rule, and closing a landed ticket needs it only for the rules in force at its gate.
+Before landing, a new commit or a change to the applicable `must` rule definitions requires a new gate and review. Changes to the issue title, body, Touches or Verification require an approved `start-ticket --refresh` followed by a new gate and review. `ticket-close --verified` requires the branch to be merged into its spec branch. Already landed tickets close using the evidence and rules recorded at their gate, including legacy evidence for tickets landed before version 3. Prototype and needs-human tickets use `--no-evidence "<reason>"`.
 
 ## Labels
 
@@ -164,7 +166,17 @@ Standard labels: `spec`, `ticket`, `prototype`, `needs-triage`, `needs-grilling`
 
 The pack stops for the user at setup (before anything is written; the git remote never changes without asking), before a plan creates issues, before production UI runs (prototype approval), at `needs-human` steps (a person performs them), at the Advisor cap (Retry, Release or Abandon), and before `finish-spec`. A person merges the pull request.
 
+Spec decisions are stored in the main checkout's `.bong/state.json`. `bong_flow.py decision-open N KEY REVISION --question "Question"` records a pending question before the Orchestrator asks. Record the explicit answer with `bong_flow.py decision-answer N KEY REVISION --id ID --answer approve` or `reject`. `resume` returns current decisions. Replacing an older decision requires its ID, and a delayed answer for an older ID is refused. Decisions also cover an exact, fingerprinted prototype under a parent spec or confirmation of an external human step. If using an alternate `--state` path, use it for both workflow and tracker commands.
+
+For publication, use the preview's `approval` fields exactly. The revision covers the spec commit, destination, base and publication options. Once a spec has a publication decision, even an unflagged `finish-spec` checks it. Approval pushes the previewed commit even if the local branch moves during the operation. Direct tracker callers with no recorded decision can still use the standalone command.
+
+Before closing a `prototype` ticket, `bong_tracker.py ticket-close` verifies the active, approved `docs/design.md` against the spec branch or configured base and existing branches and worktrees for open direct and indirect dependents. This applies with `--no-evidence` too. The default approval reference is the main checkout's design file. If the approved file is elsewhere, pass it with `bong_tracker.py ticket-close T --verified --no-evidence "prototype approved" --approved-design <file>`. If using an explicit base, prepare the spec branch first. The user approves the design and any commits or integration required to make it available there.
+
+When the user confirms that a prototype gate is obsolete, retarget and verify its dependent blockers before removing its `prototype` label and closing it with the reason.
+
 ## Failures, the Advisor and blocked tickets
+
+In Herdr mode, `bong_herdr.py observe worker-T` reads the tracked worker and its current handoff without sending input. After timeout or restart, observe the existing attempt before retrying. Repeating `ask` observes an existing tracked attempt, and `--retry` sends a new brief only after the worker settles. In native subagent mode the Orchestrator records the host run ID when available. When the host and worktree cannot establish that the prior writer stopped, the Orchestrator pauses before dispatching another worker.
 
 Each failure is recorded with `bong_herdr.py record-failure`. The Advisor is consulted only when `roles.advisor.enabled` is `true`: once per ticket, after more than `trigger_after_failures` failures (default 3). The worker then gets `max_post_advisor_retries` more attempts (default 2). In `herdr` mode, two unanswered consultations escalate to a human. With the Advisor off, every failure past `trigger_after_failures` escalates to a human in every runtime mode.
 
