@@ -43,7 +43,9 @@ STANDARD_LABEL_NAMES = frozenset(name for name, _, _ in bong_tracker.STANDARD_LA
 BUDGETS = {
     # Step 7: in herdr mode a set roles.reviewer reviews in its own pane (+20 bytes). Learn step: lessons
     # (`learnings`) go into every worker brief in step 4 and step 9 points to references/learn.md (+77 bytes).
-    "bong-orchestrate": 6697,
+    # Gate stage human-decision (a gate past the failure cap without the user's answer) routed in step 6 and
+    # step 10 to Human escalation (+27 bytes).
+    "bong-orchestrate": 6724,
     "setup-bong-skills": 4800,
     "bong-plan": 4600,
     # Review depth: review_lenses among the inputs (also read from brief.review.lenses when invoked directly), one

@@ -39,6 +39,7 @@ from bong_common import (
     load_state,
     resolve_repo_path,
     resolve_runtime,
+    reviewer_pane_required,
     role_settings,
     run_cmd,
     runtime_mode,
@@ -1350,12 +1351,17 @@ def record_host_run(
     cwd: Path | None = None,
     reported_model: str | None = None,
     repo_root: Path | None = None,
+    state_path: str = DEFAULT_STATE_PATH,
 ) -> dict[str, Any]:
     """Write the durable dispatch record of a host subagent run (any mode; no Herdr pane).
 
     A host subagent runs on the host agent's model, so the role settings are listed as requested and not
     applied. effective.model stays "unverified"; a model the subagent reported about itself is kept apart in
     effective.reported_model and is not verified.
+
+    Refused, with nothing written: a reviewer in runtime.mode herdr with roles.reviewer set (that review runs
+    only in a spawn reviewer pane), and a worker on a ticket at the human-escalation point without a recorded
+    approval (HumanDecisionRequiredError, as spawn worker).
     """
     root = repo_root or find_repo_root()
     key = validate_id(ticket_id)
@@ -1364,6 +1370,15 @@ def record_host_run(
     run_handle = (host_run_id or "").strip()
     if not run_handle:
         raise ValueError("--host-run-id must not be empty")
+    if role == "reviewer" and reviewer_pane_required(config):
+        raise RuntimeError(
+            f"In runtime.mode 'herdr' with roles.reviewer set, the review of ticket #{key} runs only in a reviewer "
+            f"pane: bong_herdr.py spawn reviewer --name reviewer-{key} --cwd <main checkout>. A host reviewer "
+            "subagent does not run the configured reviewer, so its run is not recorded, and land-ticket refuses "
+            "a review without a reviewer pane on record. Stop the subagent; if the pane cannot start, ask the user."
+        )
+    if role == "worker":
+        require_human_decision(config, load_state(state_path, root), key, "a worker starts")
     settings, source = role_settings(config, role)
     settings = settings or {}
     run_id = uuid4().hex
@@ -1617,6 +1632,7 @@ def main(argv: list[str] | None = None) -> int:
                     cwd=args.cwd,
                     reported_model=args.reported_model,
                     repo_root=repo_root,
+                    state_path=args.state,
                 )
             elif args.command == "observe":
                 out = observe_worker(args.name, config, args.cwd, args.state, repo_root)

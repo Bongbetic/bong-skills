@@ -49,6 +49,7 @@ python3 .bong/scripts/bong_herdr.py spawn reviewer --name reviewer-<T> --cwd <ma
 - A Claude Code session is running in the new pane. Its record has `role` `reviewer`, `settings_from` `roles.reviewer`, `argv` ending in `-- --effort high`, `harness.version` equal to the first line of `claude --version`, and `effective.model` `unverified`.
 - `python3 .bong/scripts/bong_herdr.py observe reviewer-<T> --cwd <main checkout>` exits 0 with status `ready`.
 - With `roles.reviewer` set, the Orchestrator's review step (`bong-orchestrate` step 7) uses this pane even on a host with subagents; a host reviewer subagent here is a failure.
+- `python3 .bong/scripts/bong_herdr.py record-host-run <T> --role reviewer --host-run-id smoke` exits 1 and names `spawn reviewer --name reviewer-<T>`; no new `ticket-<T>-dispatch-*.json` is written.
 
 ## 5. Missing-harness refusal
 
@@ -69,6 +70,8 @@ python3 .bong/scripts/bong_herdr.py record-failure <T> --reason "smoke"
 
 - Run it four times. The fourth result has `"human_escalation_required": true` and a `decision` object with key `escalation-<T>`.
 - With the worker idle, `python3 .bong/scripts/bong_herdr.py ask worker-<T> --cwd <worktree_path> --prompt "smoke" --handoff <handoff_path> --retry` exits 1 with `"status": "human_decision_required"`; nothing is typed into the worker pane.
+- `python3 .bong/scripts/bong_herdr.py record-host-run <T> --role worker --host-run-id smoke` and `python3 .bong/scripts/bong_flow.py gate-ticket <N> <T>` both exit 1: the first with `"status": "human_decision_required"`, the gate with `"stage": "human-decision"`, no `failure` object and no checks run.
+- If the ticket already has a `PASS` review at its head, `python3 .bong/scripts/bong_flow.py land-ticket <N> <T>` exits 1 with `"status": "refused"` and `"stage": "human-decision"`; `bong/spec-<N>` does not move.
 - Open and approve the decision with `decision-open` and `decision-answer` (`.bong/refs/human-decisions.md`), using that key, revision and question. Now `reset-failures <T>` succeeds.
 
 ## 7. Clean up

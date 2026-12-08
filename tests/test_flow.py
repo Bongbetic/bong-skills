@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import datetime
 import json
 import os
 import shlex
@@ -11,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import uuid
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -40,6 +42,7 @@ WRITE_FILE_CMD = shlex.join([sys.executable, "-c", "open('made.txt', 'w').write(
 TRACKER_CALLS = (
     "ticket_view",
     "list_issues",
+    "ticket_label",
     "ticket_state",
     "ticket_comment",
     "ticket_close",
@@ -116,6 +119,7 @@ class FakeTracker:
         self.close_config_paths: list[str] = []
         self.state_error: Exception | None = None
         self.label_errors: dict[int, str] = {}
+        self.label_calls: list[tuple[int, list[str], list[str]]] = []
 
     def add(self, *issues: dict[str, Any]) -> None:
         for issue in issues:
@@ -143,6 +147,16 @@ class FakeTracker:
         kept = [lbl for lbl in issue["labels"] if lbl["name"] not in bong_tracker.TICKET_STATE_LABELS]
         issue["labels"] = kept + [{"name": state}]
         return {"status": "ok", "issue": number, "state": state}
+
+    def ticket_label(
+        self, config: dict[str, Any], repo_root: Path, ticket_id: str, add_labels: list[str], remove_labels: list[str]
+    ) -> dict[str, Any]:
+        number = self._id(ticket_id)
+        self.label_calls.append((number, list(add_labels), list(remove_labels)))
+        issue = self.issues[number]
+        kept = [lbl for lbl in issue["labels"] if lbl["name"] not in remove_labels]
+        issue["labels"] = kept + [{"name": name} for name in add_labels]
+        return {"ticket": number, "added": add_labels, "removed": remove_labels}
 
     def ticket_comment(self, config: dict[str, Any], repo_root: Path, ticket_id: str, body_text: str) -> dict:
         self.comments.append((self._id(ticket_id), body_text))
@@ -919,7 +933,7 @@ class TestResume(FlowRepoTestCase):
         self._write_review(116, "BLOCKED", self._head(wt))
         self.assertEqual(self._row(116)["action"], "dispatch")
 
-        self._commit(wt, "src/a.py", "a = 2\n", "fix the blocker")
+        self._commit(wt, "src/t805.py", "a = 2\n", "fix the blocker")
         head2 = self._head(wt)
         self._write_review(116, "PASS", head2)
         row = self._row(116)
@@ -3573,6 +3587,428 @@ class TestReviewDepth(FlowRepoTestCase):
         self.assertEqual(self._row(721)["action"], "land")
         self.assertEqual(self._land(721)["status"], "merged")
         self.assertIn("src/a.py", self._spec_files())
+
+
+class TestReviewerPaneAtLand(FlowRepoTestCase):
+    """In herdr mode with roles.reviewer set, land-ticket needs a reviewer pane on record for the ticket's review."""
+
+    def _mode(self, mode: str, reviewer: bool = True) -> None:
+        config = json.loads(config_text(PASS_CMD))
+        config["runtime"]["mode"] = mode
+        if not reviewer:
+            config["roles"].pop("reviewer")
+        (self.repo / ".bong" / "config.json").write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
+
+    def _dispatch(self, ticket: int | None, ago: float = 0.0, **fields: Any) -> Path:
+        """A dispatch record as spawn reviewer --name reviewer-<T> writes it, timestamped ago seconds back."""
+        stamp = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(seconds=ago)
+        record = {
+            "run_id": uuid.uuid4().hex,
+            "source": "herdr_spawn",
+            "timestamp": stamp.isoformat(),
+            "ticket": None if ticket is None else str(ticket),
+            "agent": f"reviewer-{ticket}",
+            "role": "reviewer",
+            "settings_from": "roles.reviewer",
+            "start": "confirmed",
+            **fields,
+        }
+        return bong_common.write_dispatch_record(self.repo, record)
+
+    def _land(self, ticket: int) -> dict[str, Any]:
+        return self._json(self._cli(["land-ticket", "42", str(ticket)]))
+
+    def _in_review(self, ticket: int) -> Path:
+        self.tracker.add(make_issue(ticket, ["ticket", "in-review"], issue_body(touches="src/**")))
+        return self._ready(ticket, f"src/t{ticket}.py")
+
+    def _row(self, ticket: int) -> dict[str, Any]:
+        return {r["number"]: r for r in self._json(self._cli(["resume", "--parent", "42"]))["tickets"]}[ticket]
+
+    def _assert_needs_pane(self, ticket: int) -> None:
+        out = self._land(ticket)
+        self.assertEqual(out["status"], "refused", out)
+        self.assertTrue(any(f"spawn reviewer-{ticket}" in p for p in out["problems"]), out["problems"])
+        self.assertNotIn(f"src/t{ticket}.py", self._spec_files())
+
+    def test_a_review_after_a_reviewer_pane_started_lands(self) -> None:
+        self._mode("herdr")
+        wt = self._in_review(801)
+        self._dispatch(801)
+        self._write_review(801, "PASS", self._head(wt))
+        self.assertEqual(self._row(801)["action"], "land")
+        self.assertEqual(self._land(801)["status"], "merged")
+
+    def test_a_host_review_without_a_reviewer_pane_is_refused_and_resume_sends_it_back_to_review(self) -> None:
+        self._mode("herdr")
+        wt = self._in_review(802)
+        self._write_review(802, "PASS", self._head(wt))
+        self._assert_needs_pane(802)
+        self.assertEqual(self._row(802)["action"], "review")
+        self._dispatch(802)
+        self._write_review(802, "PASS", self._head(wt))
+        self.assertEqual(self._land(802)["status"], "merged")
+
+    def test_records_that_do_not_show_a_configured_reviewer_pane_before_the_review(self) -> None:
+        self._mode("herdr")
+        wt = self._in_review(803)
+        handoffs = self.repo / ".bong" / "handoffs"
+        for label, ticket, ago, fields in (
+            ("host subagent", 803, 60, {"source": "host"}),
+            ("worker pane", 803, 60, {"role": "worker"}),
+            ("fallback pane with roles.worker", 803, 60, {"settings_from": "roles.worker"}),
+            ("pane without a ticket (no reviewer-<T> name)", None, 60, {}),
+            ("pane of another ticket", 804, 60, {}),
+            ("pane started after the review file", 803, -3600, {}),
+            ("unreadable timestamp", 803, 60, {"timestamp": "yesterday"}),
+        ):
+            with self.subTest(label):
+                for path in handoffs.glob("*dispatch-*.json"):
+                    path.unlink()
+                self._write_review(803, "PASS", self._head(wt))
+                self._dispatch(ticket, ago, **fields)
+                self._assert_needs_pane(803)
+
+    def test_a_reused_pane_started_before_the_last_fix_counts(self) -> None:
+        self._mode("herdr")
+        wt = self._in_review(805)
+        self._dispatch(805, ago=3600)
+        self._write_review(805, "BLOCKED", self._head(wt))
+        self._commit(wt, "src/t805.py", "a = 2\n", "fix the blocker")
+        bong_worktree.run_checks(
+            42, 805, self.repo, config_path=".bong/config.json", gate=True, record_fields=self._gate_fields(805)
+        )
+        self._write_review(805, "PASS", self._head(wt))  # The same pane reviews again: spawn wrote no new record.
+        self.assertEqual(self._land(805)["status"], "merged")
+
+    def test_an_unconfirmed_start_counts(self) -> None:
+        self._mode("herdr")
+        wt = self._in_review(806)
+        self._dispatch(806, start="unconfirmed")
+        self._write_review(806, "PASS", self._head(wt))
+        self.assertEqual(self._land(806)["status"], "merged")
+
+    def test_no_record_is_needed_outside_herdr_mode_or_without_roles_reviewer(self) -> None:
+        for ticket, mode, reviewer in ((807, "subagents", True), (808, "single", True), (809, "herdr", False)):
+            with self.subTest(mode=mode, reviewer=reviewer):
+                self._mode(mode, reviewer)
+                wt = self._in_review(ticket)
+                self._write_review(ticket, "PASS", self._head(wt))
+                self.assertEqual(self._row(ticket)["action"], "land")
+                self.assertEqual(self._land(ticket)["status"], "merged")
+
+    def test_a_ticket_landed_before_the_requirement_still_closes(self) -> None:
+        wt = self._in_review(810)
+        head = self._head(wt)
+        self._write_review(810, "PASS", head)
+        self.assertEqual(self._land(810)["status"], "merged")  # subagents mode: no record.
+        self._mode("herdr")
+        config = json.loads((self.repo / ".bong" / "config.json").read_text(encoding="utf-8"))
+        self.assertEqual(bong_tracker._rule_evidence_problems(config, self.repo, "810", head), [])
+        self.assertEqual(self._json(self._cli(["close-wave", "42", "810"]))["closed"], [810])
+
+
+class TestGateAtTheCap(FlowRepoTestCase):
+    """Past the human-escalation point gate-ticket refuses until the user's answer is recorded, so a worker
+    attempt made without the decision (a host subagent re-brief no script saw) cannot reach review."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.config = bong_common.load_config(".bong/config.json", repo_root=self.repo)
+        self.wt = self._ticket(901)
+
+    def fail(self, count: int, config: dict[str, Any] | None = None) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for i in range(count):
+            out = bong_herdr.record_failure(config or self.config, "901", f"checks: fail {i}", repo_root=self.repo)
+        return out
+
+    def decide(self, decision: dict[str, Any], answer: str) -> None:
+        opened = self._json(self._cli(
+            ["decision-open", "42", decision["key"], decision["revision"], "--question", decision["question"]]
+        ))
+        self._cli(["decision-answer", "42", decision["key"], decision["revision"],
+                   "--id", opened["decision"]["id"], "--answer", answer])
+
+    def gate(self) -> tuple[int, dict[str, Any]]:
+        result = self._cli(["gate-ticket", "42", "901"])
+        return result.exit_code, self._json(result)
+
+    def assert_refused(self, decision: dict[str, Any] | None = None) -> dict[str, Any]:
+        before = self._state_file()["tickets"]["901"]
+        code, out = self.gate()
+        self.assertEqual((code, out["status"], out["stage"]), (1, "fail", "human-decision"), out)
+        self.assertNotIn("failure", out)
+        if decision is not None:
+            self.assertEqual(out["decision"], bong_herdr.decision_fields(decision))
+        self.assertEqual(self._state_file()["tickets"]["901"], before)  # No failure recorded: same revision.
+        return out
+
+    def test_refused_without_a_decision_before_any_check_runs(self) -> None:
+        decision = self.fail(4)["decision"]
+        out = self.assert_refused(decision)
+        self.assertIn("decision-open", out["reason"])
+        self.assertFalse(bong_common.checks_evidence_path(self.repo, 901).exists())
+        self.assertEqual(self.tracker.state_calls, [])
+
+    def test_retry_after_approval_and_reset_gates(self) -> None:
+        decision = self.fail(4)["decision"]
+        self.decide(decision, "approve")
+        self.assertEqual(run_cli(bong_herdr, ["reset-failures", "901"]).exit_code, 0)
+        self.assertEqual(self.gate()[1]["status"], "pass")
+
+    def test_release_approval_gates_until_the_next_failure(self) -> None:
+        decision = self.fail(4)["decision"]
+        self.decide(decision, "approve")
+        self.assertEqual(self.gate()[1]["status"], "pass")
+        later = self.fail(1)["decision"]
+        self.assert_refused(later)
+
+    def test_abandon_keeps_refusing(self) -> None:
+        decision = self.fail(4)["decision"]
+        self.decide(decision, "reject")
+        self.assert_refused(decision)
+
+    def test_advisor_paths_gate_until_the_human_point(self) -> None:
+        advisor = json.loads(json.dumps(self.config))
+        advisor["roles"]["advisor"]["enabled"] = True
+        (self.repo / ".bong" / "config.json").write_text(json.dumps(advisor), encoding="utf-8")
+        self.assertTrue(self.fail(4, advisor)["advisor_required"])
+        self.assertEqual(self.gate()[1]["status"], "pass")  # The Advisor is consulted; the worker goes on.
+
+        def consulted(state: dict[str, Any]) -> None:
+            state["tickets"]["901"]["advisor_consultations"] = 1
+
+        bong_common.update_state(consulted, repo_root=self.repo)
+        self.assertFalse(self.fail(1, advisor)["human_escalation_required"])
+        self.assertEqual(self.gate()[1]["status"], "pass")  # One post-Advisor retry is left.
+        self.assert_refused(self.fail(1, advisor)["decision"])
+
+        def unanswered(state: dict[str, Any]) -> None:
+            state["tickets"]["901"] = {"consecutive_failures": 4, "advisor_consultations": 0,
+                                       "post_advisor_failures": 0, "advisor_attempts_unanswered": 2, "history": []}
+
+        bong_common.update_state(unanswered, repo_root=self.repo)
+        self.assert_refused()
+
+    def test_below_the_cap_gates(self) -> None:
+        self.fail(3)
+        self.assertEqual(self.gate()[1]["status"], "pass")
+
+
+class TestLandAtTheCap(FlowRepoTestCase):
+    """Past the human-escalation point land-ticket refuses until the user's answer is recorded, so a PASS review
+    of the same commit cannot land the ticket without the user deciding, in any runtime mode."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.config = bong_common.load_config(".bong/config.json", repo_root=self.repo)
+        self.tracker.add(make_issue(951, ["ticket", "in-review"], issue_body(touches="src/**")))
+        self.wt = self._land_ready(951, "src/t951.py")
+
+    def fail(self, count: int, config: dict[str, Any] | None = None) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for i in range(count):
+            out = bong_herdr.record_failure(config or self.config, "951", f"checks: fail {i}", repo_root=self.repo)
+        return out
+
+    def decide(self, decision: dict[str, Any], answer: str) -> None:
+        opened = self._json(self._cli(
+            ["decision-open", "42", decision["key"], decision["revision"], "--question", decision["question"]]
+        ))
+        answered = self._cli(["decision-answer", "42", decision["key"], decision["revision"],
+                              "--id", opened["decision"]["id"], "--answer", answer])
+        self.assertEqual(answered.exit_code, 0, answered.stderr)
+
+    def land(self) -> tuple[int, dict[str, Any]]:
+        result = self._cli(["land-ticket", "42", "951"])
+        return result.exit_code, self._json(result)
+
+    def row(self) -> dict[str, Any]:
+        return {r["number"]: r for r in self._json(self._cli(["resume", "--parent", "42"]))["tickets"]}[951]
+
+    def assert_landed(self) -> None:
+        code, out = self.land()
+        self.assertEqual((code, out["status"]), (0, "merged"), out)
+        self.assertIn("src/t951.py", self._spec_files())
+
+    def assert_refused(self, decision: dict[str, Any] | None = None) -> dict[str, Any]:
+        before = self._state_file()["tickets"]["951"]
+        spec_head = self._git(self.repo, "rev-parse", "bong/spec-42").strip()
+        code, out = self.land()
+        self.assertEqual((code, out["status"], out["stage"]), (1, "refused", "human-decision"), out)
+        self.assertEqual(len(out["problems"]), 1)
+        self.assertIn("decision-open", out["problems"][0])
+        if decision is not None:
+            self.assertEqual(out["decision"], bong_herdr.decision_fields(decision))
+        self.assertNotIn("src/t951.py", self._spec_files())
+        self.assertEqual(self._git(self.repo, "rev-parse", "bong/spec-42").strip(), spec_head)
+        self.assertEqual(self.tracker.state_calls, [])
+        self.assertEqual(self._state_file()["tickets"]["951"], before)  # Same revision: the decision still fits.
+        return out
+
+    def test_refused_without_a_decision_and_nothing_merged(self) -> None:
+        self.assertEqual(self.row()["action"], "land")
+        decision = self.fail(4)["decision"]
+        self.assert_refused(decision)
+        row = self.row()
+        self.assertEqual(row["action"], "human")
+        self.assertIn("decision-open", row["note"])
+        self.assertEqual(row["decision"], {**bong_herdr.decision_fields(decision), "approved": False})
+
+    def test_refused_in_every_runtime_mode(self) -> None:
+        decision = self.fail(4)["decision"]
+        for mode in ("subagents", "single", "herdr"):
+            with self.subTest(mode=mode):
+                config = json.loads(config_text(PASS_CMD))
+                config["runtime"]["mode"] = mode
+                (self.repo / ".bong" / "config.json").write_text(json.dumps(config), encoding="utf-8")
+                self.assert_refused(decision)
+
+    def test_retry_after_approval_and_reset_lands(self) -> None:
+        decision = self.fail(4)["decision"]
+        self.assertEqual(run_cli(bong_herdr, ["reset-failures", "951"]).exit_code, 1)
+        self.decide(decision, "approve")
+        self.assertEqual(run_cli(bong_herdr, ["reset-failures", "951"]).exit_code, 0)
+        self.assertEqual(self.row()["action"], "land")
+        self.assert_landed()
+
+    def test_release_approval_lands(self) -> None:
+        decision = self.fail(4)["decision"]
+        # escalation.md: release to blocked, ask, approve, Release to ready-for-agent, start, gate, review, land.
+        released = self._cli(["release-ticket", "951", "--to", "blocked", "--reason", "checks: fail 3"])
+        self.assertEqual(released.exit_code, 0, released.stdout)
+        self.assertEqual(self.row()["action"], "human")
+        self.decide(decision, "approve")
+        released = self._cli(["release-ticket", "951", "--to", "ready-for-agent"])
+        self.assertEqual(released.exit_code, 0, released.stdout)
+        started = self._cli(["start-ticket", "42", "951"])
+        self.assertEqual(started.exit_code, 0, started.stdout)
+        gated = self._cli(["gate-ticket", "42", "951"])
+        self.assertEqual(gated.exit_code, 0, gated.stdout)
+        self._write_review(951, "PASS", self._head(self.wt))
+        row = self.row()
+        self.assertEqual((row["action"], row["decision"]["approved"]), ("land", True))
+        self.assertNotIn("note", row)
+        self.assert_landed()
+
+    def test_abandon_keeps_refusing(self) -> None:
+        decision = self.fail(4)["decision"]
+        self.decide(decision, "reject")
+        self.assert_refused(decision)
+        self.assertEqual(self.row()["action"], "human")
+
+    def test_below_the_cap_lands(self) -> None:
+        self.fail(3)
+        self.assertEqual(self.row()["action"], "land")
+        self.assert_landed()
+
+    def test_advisor_required_before_the_human_point_lands(self) -> None:
+        advisor = json.loads(json.dumps(self.config))
+        advisor["roles"]["advisor"]["enabled"] = True
+        (self.repo / ".bong" / "config.json").write_text(json.dumps(advisor), encoding="utf-8")
+        out = self.fail(4, advisor)
+        self.assertTrue(out["advisor_required"])
+        self.assertFalse(out["human_escalation_required"])
+        self.assertNotIn("decision", self.row())
+        self.assert_landed()
+
+
+class TestPublishedReviewDepth(FlowRepoTestCase):
+    """The first start-ticket compares the issue's depth with the review-<lens> labels publish-plan set."""
+
+    def _issue(self, ticket: int, depth: str | None, lenses: tuple[str, ...] = (), touches: str = "src/**") -> None:
+        body = issue_body(touches=touches, verification=PASS_CMD)
+        if depth is not None:
+            body += f"- Review depth: {depth}\n"
+        labels = ["ticket", "ready-for-agent", *(f"review-{lens}" for lens in lenses)]
+        self.tracker.add(make_issue(ticket, labels, body))
+
+    def _set_depth(self, ticket: int, depth: str | None) -> None:
+        body = issue_body(verification=PASS_CMD)
+        self.tracker.issues[ticket]["body"] = body if depth is None else body + f"- Review depth: {depth}\n"
+
+    def _start(self, ticket: int, *extra: str) -> dict[str, Any]:
+        return self._json(self._cli(["start-ticket", "42", str(ticket), *extra]))
+
+    def _labels(self, ticket: int) -> list[str]:
+        return [label["name"] for label in self.tracker.issues[ticket]["labels"]]
+
+    def _decide(self, decision: dict[str, Any], answer: str) -> None:
+        opened = self._json(self._cli(
+            ["decision-open", "42", decision["key"], decision["revision"], "--question", decision["question"]]
+        ))
+        self._cli(["decision-answer", "42", decision["key"], decision["revision"],
+                   "--id", opened["decision"]["id"], "--answer", answer])
+
+    def test_first_start_refuses_a_dropped_lens_until_the_user_approves(self) -> None:
+        self._issue(1001, "deep (security)", ("security", "data"))
+        refused = self._start(1001)
+        self.assertEqual((refused["status"], refused["stage"]), ("fail", "review-depth"), refused)
+        self.assertIn("starting the ticket would lower", refused["reason"])
+        self.assertIn("review-data", refused["reason"])
+        decision = refused["decision"]
+        self.assertEqual(
+            (decision["key"], decision["revision"]), ("review-depth-1001", "lenses-security+data-to-security")
+        )
+        self.assertIn("approved with the plan", decision["question"])
+        self.assertFalse((self.repo / ".bong" / "worktrees" / "ticket-1001").exists())
+        self.assertEqual((self.tracker.state_calls, self.tracker.label_calls), ([], []))
+
+        self._decide(decision, "reject")
+        self.assertEqual(self._start(1001)["stage"], "review-depth")
+        self._set_depth(1001, "deep (security, data)")  # Restoring the line is the other way out.
+        self.assertEqual(self._start(1001)["review_lenses"], ["security", "data"])
+
+    def test_an_approved_lowering_starts_and_drops_the_label(self) -> None:
+        self._issue(1002, None, ("api",))
+        decision = self._start(1002)["decision"]
+        self.assertEqual(decision["revision"], "lenses-api-to-none")
+        self._decide(decision, "approve")
+        out = self._start(1002)
+        self.assertEqual((out["status"], out["review_depth"]), ("ok", "standard"), out)
+        self.assertEqual(self.tracker.label_calls, [(1002, [], ["review-api"])])
+        self.assertNotIn("review-api", self._labels(1002))
+        # The tracker now records the approved depth, so a fresh clone (no state.json) starts it too.
+        (self.repo / ".bong" / "state.json").unlink()
+        self.assertEqual(self._start(1002)["status"], "ok")
+
+    def test_raising_or_keeping_the_depth_is_never_refused(self) -> None:
+        self._issue(1003, "deep (api, money)", ("api",))
+        out = self._start(1003)
+        self.assertEqual((out["status"], out["review_lenses"]), ("ok", ["api", "money"]))
+        self.assertEqual(self.tracker.label_calls, [])
+        self.assertIn("review-api", self._labels(1003))
+
+    def test_a_ticket_without_lens_labels_starts_as_before(self) -> None:
+        # Published before this change, or written by bong-triage: no approval on record to compare with.
+        self._issue(1004, None)
+        self.assertEqual(self._start(1004)["status"], "ok")
+        self._issue(1005, "standard")
+        self.assertEqual(self._start(1005)["status"], "ok")
+        self.assertEqual(self.tracker.label_calls, [])
+
+    def test_a_lens_the_config_floor_still_adds_is_not_dropped(self) -> None:
+        path = self.repo / ".bong" / "config.json"
+        config = json.loads(path.read_text(encoding="utf-8"))
+        config["review"] = {"deep_paths": [{"paths": ["src/db/**"], "lenses": ["data"]}]}
+        path.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
+        self._issue(1006, "standard", ("data",), touches="src/db/**")
+        out = self._start(1006)
+        self.assertEqual((out["status"], out["review_lenses"]), ("ok", ["data"]), out)
+
+    def test_refresh_asks_once_for_the_published_and_recorded_lenses_together(self) -> None:
+        self._issue(1007, "deep (security, data)", ("security",))
+        self.assertEqual(self._start(1007)["status"], "ok")
+        self._set_depth(1007, None)
+        refused = self._start(1007, "--refresh")
+        decision = refused["decision"]
+        self.assertEqual(decision["revision"], "lenses-security+data-to-none")
+        self.assertIn("the refresh would lower", refused["reason"])
+        self._decide(decision, "approve")
+        out = self._start(1007, "--refresh")
+        self.assertEqual((out["status"], out["review_depth"]), ("ok", "standard"), out)
+        self.assertEqual(self.tracker.label_calls, [(1007, [], ["review-security"])])
 
 
 if __name__ == "__main__":

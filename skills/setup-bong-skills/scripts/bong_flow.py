@@ -40,6 +40,8 @@ from bong_common import (
     evidence_problems,
     find_repo_root,
     has_unwrapped_shell_syntax,
+    label_lenses,
+    lens_label,
     load_config,
     load_state,
     masked_lines,
@@ -52,6 +54,7 @@ from bong_common import (
     review_evidence_path,
     review_floor_lenses,
     review_head_matches,
+    reviewer_pane_required,
     run_cmd,
     worker_handoff_path,
     save_json_atomic,
@@ -80,6 +83,12 @@ LANDED_NOTE = (
     "landed, but its evidence files are missing or invalid; ask the user, "
     "then close with ticket-close --verified --no-evidence"
 )
+ESCALATION_NOTE = (
+    "at the human-escalation point with no recorded approval, so land-ticket refuses it; open this row's decision "
+    "with decision-open, ask the user (Retry, Release or Abandon) and record the answer with decision-answer"
+)
+# How far a reviewer dispatch record's timestamp may lie after the review file's mtime (coarse file system clocks).
+REVIEW_RECORD_SLACK_S = 2.0
 GATE_NO_RUN_REASON = "no verification ran: every configured check is none and the ticket has no Verification command"
 CLOSE_NO_RUN_REASON = "no verification ran: every configured check is none; pass a command with --cmd"
 _VERIFICATION_RE = re.compile(r"^[ \t]*(?:-[ \t]*)?Verification:[ \t]*(.*?)[ \t]*$", re.IGNORECASE | re.MULTILINE)
@@ -427,6 +436,55 @@ def _checks_record_or_none(repo_root: Path, ticket: int) -> dict[str, Any] | Non
     except (OSError, ValueError):
         return None
     return record if isinstance(record, dict) else None
+
+
+def _record_time(stamp: Any) -> float | None:
+    """POSIX time of a dispatch record's ISO timestamp; None when it is missing or cannot be read."""
+    try:
+        parsed = datetime.datetime.fromisoformat(stamp) if isinstance(stamp, str) else None
+    except ValueError:
+        return None
+    if parsed is None:
+        return None
+    return (parsed if parsed.tzinfo else parsed.replace(tzinfo=datetime.timezone.utc)).timestamp()
+
+
+def _reviewer_dispatch_problems(config: dict[str, Any], repo_root: Path, ticket: int) -> list[str]:
+    """Why land-ticket finds no configured reviewer pane behind the review file; [] when it does or needs none.
+
+    Only in runtime.mode herdr with roles.reviewer set. It looks for a dispatch record ticket-<T>-dispatch-*.json
+    that spawn wrote for a reviewer pane of this ticket with the roles.reviewer settings (start confirmed or
+    unconfirmed), timestamped no later than the review file's last write. The record is not bound to a head or a
+    gate, so a reused pane started before the last fix counts. It proves that a configured reviewer pane was started
+    for the ticket (or its start was issued and left unconfirmed) before the review file was last written, not that
+    this pane wrote the file. A missing review file is left to evidence_problems.
+    """
+    if not reviewer_pane_required(config):
+        return []
+    review = review_evidence_path(repo_root, ticket)
+    try:
+        written = review.stat().st_mtime
+    except OSError:
+        return []
+    for path in sorted((repo_root / HANDOFFS_DIR).glob(f"ticket-{ticket}-dispatch-*.json")):
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(record, dict):
+            continue
+        identity = (record.get("source"), record.get("role"), record.get("ticket"), record.get("settings_from"))
+        if identity != ("herdr_spawn", "reviewer", str(ticket), "roles.reviewer"):
+            continue
+        started = _record_time(record.get("timestamp"))
+        if started is not None and started <= written + REVIEW_RECORD_SLACK_S:
+            return []
+    return [
+        f"runtime.mode is herdr with roles.reviewer set, so the review must come from a reviewer pane, but no "
+        f"reviewer dispatch record for ticket #{ticket} (ticket-{ticket}-dispatch-*.json from spawn reviewer "
+        f"--name reviewer-{ticket}, with the roles.reviewer settings) was written before "
+        f"{HANDOFFS_DIR}/{review.name}; spawn reviewer-{ticket}, have it review, then land again"
+    ]
 
 
 def _review_context(ticket: int, brief: dict[str, Any], definitions: list[dict[str, Any]]) -> str:
@@ -1032,6 +1090,7 @@ def _ticket_facts(
                 _review_depth_error(live)
                 or _ticket_evidence_problems(repo_root, number, head, parsed, applied, context, _review_lenses(live))
                 or _checks_input_problems(repo_root, number, live, applied)
+                or _reviewer_dispatch_problems(config, repo_root, number)
             )
             facts["checks_stale"] = _checks_need_gate(repo_root, number, head, applied, live)
             facts["review_inputs"] = {
@@ -1205,6 +1264,10 @@ def resume(config: dict[str, Any], repo_root: Path, parent: int, state_path: str
             row.update(facts["review_inputs"])
         if decision := bong_herdr.human_decision(config, state_data, number):
             row["decision"] = {**bong_herdr.decision_fields(decision), "approved": decision["approved"]}
+            if row["action"] == "land" and not decision["approved"]:
+                # land-ticket refuses this ticket until the user decides, so the row routes to the decision.
+                row["action"] = "human"
+                row["note"] = ESCALATION_NOTE
         if facts["landed"] and not facts["landed_evidence_ok"]:
             row["note"] = LANDED_NOTE
         rows.append(row)
@@ -1216,40 +1279,72 @@ def resume(config: dict[str, Any], repo_root: Path, parent: int, state_path: str
 
 
 def _depth_lowering(
-    state_path: str, repo_root: Path, parent: int, ticket: int, live: dict[str, Any]
+    state_path: str,
+    repo_root: Path,
+    parent: int,
+    ticket: int,
+    live: dict[str, Any],
+    approved: list[str],
+    refresh: bool,
 ) -> dict[str, Any] | None:
-    """The refusal of a --refresh that would drop a lens the recorded brief requires; None when nothing drops.
+    """The refusal of a start that would drop an approved lens; None when nothing drops.
 
-    Review depth is approved with the plan, so lowering it needs the user's approval, recorded as decision
-    review-depth-<T> for exactly this change (from the recorded lenses to the current ones).
+    The baseline is the lenses approved with the plan (approved: the issue's review-<lens> labels, which
+    publish-plan sets) and, for --refresh, the lenses of the recorded brief. Review depth is approved with the plan,
+    so lowering it needs the user's approval, recorded as decision review-depth-<T> for exactly this change (from
+    the baseline lenses to the current ones). One baseline gives one decision for one lowering.
     """
-    record = _brief_record(state_path, repo_root, ticket)
-    before, after = _review_lenses(record), _review_lenses(live)
+    recorded = _review_lenses(_brief_record(state_path, repo_root, ticket)) if refresh else []
+    before, after = ordered_lenses([*approved, *recorded]), _review_lenses(live)
     dropped = [lens for lens in before if lens not in after]
     if not dropped:
         return None
     key = f"review-depth-{ticket}"
     revision = f"lenses-{'+'.join(before)}-to-{'+'.join(after) or 'none'}"
     now = f"deep ({', '.join(after)})" if after else "standard"
+    origin = "has a deep review approved with the plan" if approved else "was started with a deep review"
     question = (
-        f"Ticket #{ticket} was started with a deep review ({', '.join(before)}); its brief now asks for {now}, "
+        f"Ticket #{ticket} {origin} ({', '.join(before)}); its brief now asks for {now}, "
         f"dropping {', '.join(dropped)}. Approve to lower the review depth; reject to keep it."
     )
     if bong_herdr._approved(load_state(state_path, repo_root), key, revision):
         return None
+    action = "the refresh" if refresh else "starting the ticket"
+    labels = [lens_label(lens) for lens in dropped if lens in approved]
+    record = f" (recorded at publish as label(s) {', '.join(labels)})" if labels else ""
     return {
         "status": "fail",
         "ticket": ticket,
         "parent": parent,
         "stage": "review-depth",
         "reason": (
-            f"the refresh would lower the review depth of ticket #{ticket} (dropping {', '.join(dropped)}); "
+            f"{action} would lower the review depth of ticket #{ticket} (dropping {', '.join(dropped)}){record}; "
             "review depth is approved with the plan, so only the user may lower it. Restore the issue's "
             "Review depth line or the config review.deep_paths entry, or open decision "
             f"{key} revision {revision} with decision-open, ask the user and record the answer; "
-            "approve lets start-ticket --refresh continue"
+            f"approve lets start-ticket{' --refresh' if refresh else ''} continue"
         ),
         "decision": {"key": key, "revision": revision, "question": question},
+    }
+
+
+def _human_decision_refusal(
+    config: dict[str, Any], state_path: str, repo_root: Path, ticket: int, before: str, command: str
+) -> dict[str, Any] | None:
+    """The stage human-decision refusal for a ticket at the human-escalation point without a recorded approval."""
+    decision = bong_herdr.human_decision(config, load_state(state_path, repo_root), ticket)
+    if decision is None or decision["approved"]:
+        return None
+    return {
+        "status": "fail",
+        "ticket": ticket,
+        "stage": "human-decision",
+        "reason": (
+            f"ticket #{ticket} {decision['reason']}; a human must decide (Retry, Release or Abandon) before "
+            f"{before}. Open decision {decision['key']} revision {decision['revision']} with "
+            f"decision-open, ask the user and record the answer; approve lets {command} continue"
+        ),
+        "decision": bong_herdr.decision_fields(decision),
     }
 
 
@@ -1300,23 +1395,13 @@ def start_ticket(
     depth_error = _review_depth_error(live)
     if depth_error:
         return {"status": "fail", "ticket": ticket, "parent": parent, "stage": "review-depth", "reason": depth_error}
-    lowering = _depth_lowering(state_path, repo_root, parent, ticket, live) if refresh else None
+    approved = label_lenses(bong_tracker._extract_labels(issue))
+    lowering = _depth_lowering(state_path, repo_root, parent, ticket, live, approved, refresh)
     if lowering is not None:
         return lowering
-    decision = bong_herdr.human_decision(config, load_state(state_path, repo_root), ticket)
-    if decision is not None and not decision["approved"]:
-        return {
-            "status": "fail",
-            "ticket": ticket,
-            "parent": parent,
-            "stage": "human-decision",
-            "reason": (
-                f"ticket #{ticket} {decision['reason']}; a human must decide (Retry, Release or Abandon) before "
-                f"a worker starts. Open decision {decision['key']} revision {decision['revision']} with "
-                "decision-open, ask the user and record the answer; approve lets start-ticket continue"
-            ),
-            "decision": bong_herdr.decision_fields(decision),
-        }
+    escalation = _human_decision_refusal(config, state_path, repo_root, ticket, "a worker starts", "start-ticket")
+    if escalation is not None:
+        return {**escalation, "parent": parent}
 
     bong_worktree.prepare_spec(str(parent), None, config_path, repo_root)
     try:
@@ -1332,7 +1417,12 @@ def start_ticket(
     }
     body, verification = live["body"], live["verification"]
     _record_brief(state_path, repo_root, ticket, live, refresh)
+    # A lowering the user approved: drop the labels of the lenses it removed, so the tracker records the depth now
+    # approved and a fresh clone, which has no recorded decision, does not refuse it again.
+    lowered = [lens_label(lens) for lens in approved if lens not in _review_lenses(live)]
     try:
+        if lowered:
+            bong_tracker.ticket_label(config, repo_root, str(ticket), [], lowered)
         bong_tracker.ticket_state(config, repo_root, str(ticket), "in-progress")
     except (RuntimeError, ValueError, OSError) as exc:
         return {"status": "fail", "stage": "label", "error": _one_line(exc), **base}
@@ -1434,6 +1524,14 @@ def gate_ticket(
     wrong = _wrong_parent_reason(issue, parent)
     if wrong:
         return {"status": "fail", "ticket": ticket, "stage": "wrong-parent", "reason": wrong}
+    # Past the human-escalation point no further attempt is made until the user decides, so a gate run here means
+    # a worker went on without the decision. Refused before any check runs, and no failure is recorded: that would
+    # change the escalation revision the user is asked about.
+    escalation = _human_decision_refusal(
+        config, state_path, repo_root, ticket, "another attempt is gated", "gate-ticket"
+    )
+    if escalation is not None:
+        return escalation
     live = _issue_brief(issue, config)
     touches, verification = live["touches"], live["verification"]
     wt = bong_worktree._ticket_worktree(repo_root, ticket)
@@ -1586,6 +1684,18 @@ def land_ticket(
     wrong = _wrong_parent_reason(issue, parent)
     if wrong:
         return {"status": "refused", "ticket": ticket, "problems": [wrong]}
+    # Past the human-escalation point nothing moves the ticket forward until the user decides, so a PASS review
+    # of the same commit does not land it either. Refused before the merge, so nothing is merged, labelled or
+    # recorded; the shape stays land-ticket's own (refused, problems) with the decision to open.
+    escalation = _human_decision_refusal(config, state_path, repo_root, ticket, "it lands", "land-ticket")
+    if escalation is not None:
+        return {
+            "status": "refused",
+            "ticket": ticket,
+            "stage": escalation["stage"],
+            "problems": [escalation["reason"]],
+            "decision": escalation["decision"],
+        }
     live = _issue_brief(issue, config)
     touches = live["touches"]
     record = _brief_record(state_path, repo_root, ticket)
@@ -1605,7 +1715,7 @@ def land_ticket(
     problems = _checks_input_problems(repo_root, ticket, live, applied) + _ticket_evidence_problems(
         repo_root, ticket, head, parsed, applied, _gate_fields(ticket, live, applied)["review_context"],
         _review_lenses(live),
-    )
+    ) + _reviewer_dispatch_problems(config, repo_root, ticket)
     if problems:
         return {"status": "refused", "ticket": ticket, "problems": problems}
     try:

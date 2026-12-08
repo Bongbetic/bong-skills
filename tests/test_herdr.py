@@ -1875,6 +1875,26 @@ class TestReviewerRole(_TicketWorktreeRepo):
         self.assertEqual(observed.exit_code, 0, observed.stderr)
         self.assertEqual(json.loads(observed.stdout)["status"], "ready")
 
+    def test_land_check_accepts_the_record_spawn_reviewer_really_writes(self) -> None:
+        """bong_flow's landing check reads the dispatch record spawn writes, not a hand-made one."""
+        configured = self.config()
+        configured["roles"]["reviewer"] = {"agent": "claude", "model": "", "effort": "high", "extra_args": []}
+        review = self.root / ".bong" / "handoffs" / "ticket-7-review.md"
+
+        def land_problems(cfg: dict, *spawn_args: str) -> list[str]:
+            for path in (self.root / ".bong" / "handoffs").glob("*dispatch-*.json"):
+                path.unlink()
+            self.run_main(cfg, "stop", "--all", "--forget")
+            result = self.run_main(cfg, "spawn", "reviewer", *spawn_args, "--cwd", str(self.root))
+            self.assertEqual(result.exit_code, 0, result.stderr)
+            review.write_text("Verdict: PASS\n", encoding="utf-8")
+            return bong_flow._reviewer_dispatch_problems(configured, self.root, 7)
+
+        self.assertEqual(land_problems(configured, "--name", "reviewer-7"), [])
+        # An inherited reviewer's pane (roles.worker settings) and a pane without a reviewer-<T> name do not count.
+        self.assertTrue(land_problems(self.config(), "--name", "reviewer-7"))
+        self.assertTrue(land_problems(configured, "--name", "reviewer"))
+
     def test_ask_with_cwd_briefs_a_tracked_reviewer(self) -> None:
         self.seed("reviewer-7", role="reviewer", cwd=self.root)
         handoff = self.root / ".bong" / "handoffs" / "ticket-7-review.md"
@@ -2025,6 +2045,30 @@ class TestDispatchRecord(_TicketWorktreeRepo):
         self.run_main(self.config("subagents"), "record-host-run", "7", "--role", "reviewer", "--host-run-id", "r1")
         [record] = self.records()
         self.assertEqual((record["settings_from"], record["effective"]["reported_model"]), ("roles.worker", None))
+
+
+    def test_record_host_run_refuses_a_reviewer_only_where_a_configured_reviewer_pane_reviews(self) -> None:
+        with_reviewer = self.config()
+        with_reviewer["roles"]["reviewer"] = {"agent": "claude", "model": "", "effort": "high", "extra_args": []}
+        refused = self.run_main(with_reviewer, "record-host-run", "7", "--role", "reviewer", "--host-run-id", "r1")
+        self.assertEqual(refused.exit_code, 1)
+        error = json.loads(refused.stderr)["error"]
+        self.assertIn("spawn reviewer --name reviewer-7", error)
+        self.assertEqual((refused.stdout, self.records()), ("", []))
+        # Other roles in the same config, and the reviewer in every other case, are recorded as before.
+        self.assertEqual(
+            self.run_main(with_reviewer, "record-host-run", "7", "--role", "researcher", "--host-run-id", "s1").exit_code,
+            0,
+        )
+        for label, cfg in (
+            ("herdr without roles.reviewer", self.config()),
+            ("subagents with roles.reviewer", {**with_reviewer, "runtime": {"mode": "subagents"}}),
+            ("single with roles.reviewer", {**with_reviewer, "runtime": {"mode": "single"}}),
+        ):
+            with self.subTest(label):
+                result = self.run_main(cfg, "record-host-run", "7", "--role", "reviewer", "--host-run-id", "r2")
+                self.assertEqual(result.exit_code, 0, result.stderr)
+        self.assertEqual(sorted(r["role"] for r in self.records()), ["researcher", "reviewer", "reviewer", "reviewer"])
 
 
 class TestHarnessVersion(unittest.TestCase):
@@ -2216,3 +2260,37 @@ class TestFailureCap(_TicketWorktreeRepo):
     def test_below_the_cap_nothing_is_refused(self) -> None:
         self.fail(3)
         self.assertEqual(self.spawn().exit_code, 0)
+
+    def host_run(self, mode: str, role: str = "worker") -> CliResult:
+        return self.run_main(
+            self.config(mode), "record-host-run", "7", "--role", role, "--host-run-id", "agent_1", "--cwd", str(self.wt)
+        )
+
+    def test_record_host_run_refuses_a_worker_at_the_cap_in_every_mode(self) -> None:
+        self.without_herdr_env()
+        decision = self.fail(4)["decision"]
+        for mode in ("subagents", "single", "herdr"):
+            with self.subTest(mode=mode):
+                out = self.assert_needs_decision(self.host_run(mode))
+                self.assertEqual(out["decision"], bong_herdr.decision_fields(decision))
+        self.assertEqual(self.records(), [])
+        # The Advisor and a reviewer are not worker attempts: they are still recorded at the cap.
+        self.assertEqual(self.host_run("subagents", "advisor").exit_code, 0)
+        self.assertEqual(self.host_run("subagents", "reviewer").exit_code, 0)
+        self.assertEqual(sorted(r["role"] for r in self.records()), ["advisor", "reviewer"])
+
+    def test_record_host_run_records_a_worker_after_the_users_approval(self) -> None:
+        self.without_herdr_env()
+        self.assertEqual(self.host_run("subagents").exit_code, 0)  # Below the cap.
+        decision = self.fail(4)["decision"]
+        self.decide(decision, "reject")
+        self.assert_needs_decision(self.host_run("subagents"))  # Abandon keeps refusing.
+        self.write_state({"panes": {}, "tickets": {}})
+        decision = self.fail(4)["decision"]
+        self.decide(decision, "approve")  # Release: the failures stay, the approval covers this revision.
+        self.assertEqual(self.host_run("subagents").exit_code, 0)
+        self.assertEqual(self.run_main(self.config("subagents"), "reset-failures", "7").exit_code, 0)  # Retry.
+        self.assertEqual(self.host_run("subagents").exit_code, 0)
+        self.assertEqual(len(self.records()), 3)
+        self.fail(4)  # A new escalation needs a new answer.
+        self.assert_needs_decision(self.host_run("subagents"))

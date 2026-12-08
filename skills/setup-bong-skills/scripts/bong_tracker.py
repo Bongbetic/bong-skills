@@ -30,14 +30,19 @@ from bong_common import (
     fenced_lines,
     find_repo_root,
     has_unwrapped_shell_syntax,
+    lens_label,
     load_config,
     load_json,
     masked_lines,
     matches_no_path,
     normalize_remote_url,
+    REVIEW_LENS_LABEL_PREFIX,
+    REVIEW_LENSES,
+    ordered_lenses,
     parse_review_depth,
     paths_conflict,
     resolve_repo_path,
+    review_floor_lenses,
     run_cmd,
     ticket_head_sha,
     validate_config,
@@ -57,6 +62,12 @@ STANDARD_LABELS: list[tuple[str, str, str]] = [
     ("blocked", "b60205", "Blocked on dependency or failure cap"),
     ("advisor-consulted", "c2e0c6", "Advisor consulted after >3 failures"),
     ("awaiting-merge", "c5def5", "Spec branch pushed; pull request waits for a person to merge"),
+    # One per review lens. publish-plan sets them from the approved plan; start-ticket refuses a ticket whose issue
+    # drops a labelled lens until the user approves the lowering.
+    *(
+        (lens_label(lens), "e99695", f"Review lens {lens} approved with the plan; lowering needs the user")
+        for lens in REVIEW_LENSES
+    ),
 ]
 STANDARD_LABEL_NAMES = frozenset(name for name, _, _ in STANDARD_LABELS)
 # The label publish_plan puts on every parent spec issue. The pack never puts it on a child ticket.
@@ -614,7 +625,17 @@ def _ticket_errors(ticket: dict[str, Any], ids: set[str]) -> list[dict[str, Any]
     field_lines = ticket["field_lines"]
     out: list[dict[str, Any]] = []
     for label in ticket["labels"]:
-        if label not in STANDARD_LABEL_NAMES:
+        if label.startswith(REVIEW_LENS_LABEL_PREFIX) and label in STANDARD_LABEL_NAMES:
+            out.append(
+                _finding(
+                    tid,
+                    field_lines.get("labels", header),
+                    "review-label",
+                    f"label '{label}' records an approved review lens and is set by publish-plan from the "
+                    "'Review depth:' line; remove it from Labels and declare the lens there",
+                )
+            )
+        elif label not in STANDARD_LABEL_NAMES:
             out.append(
                 _finding(tid, field_lines.get("labels", header), "unknown-label", f"unknown label '{label}'; not a standard label")
             )
@@ -788,6 +809,14 @@ class PlanLintError(ValueError):
         self.result = result
 
 
+def approved_lens_labels(ticket: dict[str, Any], config: dict[str, Any]) -> list[str]:
+    """review-<lens> labels for the lenses a plan ticket is approved with: those its 'Review depth:' line declares and
+    those config review.deep_paths adds for its Touches. A standard ticket gets none."""
+    declared, error = parse_review_depth(ticket["raw_body"])
+    lenses = ordered_lenses([*([] if error else declared), *review_floor_lenses(config, ticket["touches"])])
+    return [lens_label(lens) for lens in lenses]
+
+
 def publish_plan(
     plan_path: Path,
     config: dict[str, Any],
@@ -859,12 +888,13 @@ def publish_plan(
                 blocker_nums.append(int(dep_clean))
 
         body_text = format_ticket_issue_body(ticket, parent_num, blocker_nums)
+        review_labels = approved_lens_labels(ticket, config)
         cmd, stdin_text = build_create_issue_cmd(
             platform=platform,
             cli=cli,
             repo=repo,
             title=f"[{tid}] {ticket['title']}",
-            labels=ticket["labels"],
+            labels=[*ticket["labels"], *(label for label in review_labels if label not in ticket["labels"])],
             parent_num=parent_num,
             blocked_by_nums=blocker_nums,
             body_text=body_text,
@@ -881,15 +911,16 @@ def publish_plan(
             link_status = "linked" if blocker_nums else "none"
         id_to_num[tid] = issue_num
         _insert_marker_after_heading(plan_path, TICKET_HEADING_RE, tid, f"<!-- bong-issue: #{issue_num} -->")
-        results.append(
-            {
-                "id": tid,
-                "issue_number": issue_num,
-                "blocked_by": blocker_nums,
-                "blocker_links": link_status,
-                "status": "created",
-            }
-        )
+        created = {
+            "id": tid,
+            "issue_number": issue_num,
+            "blocked_by": blocker_nums,
+            "blocker_links": link_status,
+            "status": "created",
+        }
+        if review_labels:
+            created["review_labels"] = review_labels
+        results.append(created)
         if link_status not in ("linked", "none"):
             warnings.append(f"ticket {tid} (#{issue_num}): blocker link {link_status}")
 
@@ -2158,6 +2189,13 @@ def main(argv: list[str] | None = None) -> int:
             out = raw if args.full else ticket_brief(raw)
         elif args.command == "ticket-label":
             tid = validate_id(args.ticket_id)
+            lens_labels = [label for label in args.remove if label in {lens_label(lens) for lens in REVIEW_LENSES}]
+            if lens_labels:
+                raise ValueError(
+                    f"ticket-label does not remove {', '.join(lens_labels)}: a review-<lens> label records review "
+                    "depth approved with the plan. Only the user lowers it: start-ticket refuses the lowered ticket "
+                    f"with decision review-depth-{tid}, and removes the label itself once the user approves."
+                )
             out = ticket_label(config, repo_root, tid, args.add, args.remove)
         elif args.command == "ticket-state":
             tid = validate_id(args.ticket_id)

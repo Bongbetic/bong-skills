@@ -2838,9 +2838,12 @@ class TestTrackerCliPerPlatform(CliTestCase):
                 result = self.cli(self.repo_for(platform), fake, ["ensure-labels"])
                 self.assertEqual(result.exit_code, 0, result.stderr)
                 creates = _tracker_calls(fake, ["label", "create"])
-                self.assertEqual(len(creates), 12)
+                self.assertEqual(len(creates), 16)
                 self.assertEqual(creates[0], ENSURE_FIRST[platform])
-                self.assertIn("awaiting-merge", creates[-1])
+                self.assertIn("awaiting-merge", creates[-5])
+                self.assertEqual([c[c.index("create") + 1] if "-n" not in c else c[c.index("-n") + 1]
+                                  for c in creates[-4:]],
+                                 ["review-security", "review-data", "review-api", "review-money"])
                 self.assertEqual(
                     json.loads(result.stdout),
                     {"ensured_labels": [name for name, _, _ in bong_tracker.STANDARD_LABELS]},
@@ -2851,7 +2854,7 @@ class TestTrackerCliPerPlatform(CliTestCase):
         fake = CliFake(label_error='label "spec" already exists')
         result = self.cli(repo, fake, ["ensure-labels"])
         self.assertEqual(result.exit_code, 0, result.stderr)
-        self.assertEqual(len(_tracker_calls(fake, ["label", "create"])), 12)
+        self.assertEqual(len(_tracker_calls(fake, ["label", "create"])), 16)
 
         fake = CliFake(label_error="HTTP 500: server error")
         result = self.cli(repo, fake, ["ensure-labels"])
@@ -3575,6 +3578,76 @@ class TestHardenedLintAndExtractors(unittest.TestCase):
         body = bong_tracker.format_ticket_issue_body(ticket, 9, [])
         self.assertIn("- Review depth: deep (api)", body)
         self.assertEqual(bong_common.parse_review_depth(body), (["api"], ""))
+
+
+DEPTH_PLAN = (
+    "# Depth Plan\n<!-- bong-parent: #1 -->\n\n## Tickets\n\n"
+    + ticket_block("T1") + "- Review depth: standard\n\n"
+    + ticket_block("T2") + "- Review depth: deep (data, security)\n\n"
+)
+
+
+class TestReviewLensLabels(CliTestCase):
+    """publish-plan records the lenses approved with the plan as review-<lens> labels on the tracker."""
+
+    def test_publish_labels_only_the_deep_ticket_with_its_approved_lenses(self) -> None:
+        repo = self.repo_for("github")
+        with tempfile.TemporaryDirectory() as tmp:
+            plan = Path(tmp) / "plan.md"
+            plan.write_text(DEPTH_PLAN, encoding="utf-8")
+            fake = CliFake()
+            result = self.cli(repo, fake, ["publish-plan", str(plan)])
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        standard, deep = _tracker_calls(fake, ["issue", "create"])
+        # A standard ticket's command is the one it was before lens labels existed.
+        self.assertEqual(standard, CREATE_COMMANDS["github"][0])
+        labels = [deep[i + 1] for i, word in enumerate(deep) if word == "--label"]
+        self.assertEqual(labels, ["ticket", "ready-for-agent", "review-security", "review-data"])
+        tickets = json.loads(result.stdout)["tickets"]
+        self.assertNotIn("review_labels", tickets[0])
+        self.assertEqual(tickets[1]["review_labels"], ["review-security", "review-data"])
+
+    def test_dry_run_shows_the_lens_labels(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            plan = Path(tmp) / "plan.md"
+            plan.write_text(DEPTH_PLAN, encoding="utf-8")
+            result = self.cli(self.repo_for("gitlab"), CliFake(), ["publish-plan", str(plan), "--dry-run"])
+        cmd = json.loads(result.stdout)["tickets"][1]["cmd"]
+        self.assertEqual(cmd[cmd.index("--label") + 1], "ticket,ready-for-agent,review-security,review-data")
+
+    def test_config_floor_lenses_are_recorded_too(self) -> None:
+        ticket = bong_tracker.parse_plan_markdown(plan_with(ticket_block("T1", touches="src/db/m.sql")))["tickets"][0]
+        config = {"review": {"deep_paths": [{"paths": ["src/db/**"], "lenses": ["data"]}]}}
+        self.assertEqual(bong_tracker.approved_lens_labels(ticket, config), ["review-data"])
+        self.assertEqual(bong_tracker.approved_lens_labels(ticket, {}), [])
+
+    def test_lens_labels_are_standard_and_reserved_in_a_plan(self) -> None:
+        names = [name for name, _, _ in bong_tracker.STANDARD_LABELS]
+        self.assertEqual(names[-4:], ["review-security", "review-data", "review-api", "review-money"])
+        errors = bong_tracker.lint_plan(plan_with(ticket_block("T1", labels="ticket, ready-for-agent, review-api")))[
+            "errors"
+        ]
+        self.assertEqual(_codes(errors), ["review-label"])
+        self.assertIn("Review depth:", errors[0]["message"])
+
+    def test_ticket_label_never_removes_a_lens_label(self) -> None:
+        repo = self.repo_for("github")
+        fake = CliFake()
+        result = self.cli(repo, fake, ["ticket-label", "5", "--remove", "in-progress", "review-data"])
+        self.assertEqual(result.exit_code, 1)
+        error = json.loads(result.stderr)["error"]
+        self.assertIn("does not remove review-data", error)
+        self.assertIn("review-depth-5", error)
+        self.assertEqual(_writes(fake.calls), [])
+        # Adding a lens raises the depth; removing any other label is unchanged.
+        fake = CliFake()
+        result = self.cli(repo, fake, ["ticket-label", "5", "--add", "review-api", "--remove", "review-needed"])
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        self.assertEqual(
+            _writes(fake.calls),
+            [["gh", "issue", "edit", "5", "--add-label", "review-api", "--remove-label", "review-needed",
+              "-R", "Bongbetic/demo"]],
+        )
 
 
 class TestTicketEditAndFinishDrift(CliTestCase):

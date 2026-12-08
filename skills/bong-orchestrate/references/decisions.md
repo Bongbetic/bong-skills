@@ -4,7 +4,7 @@ Open and answer through `.bong/refs/human-decisions.md`.
 
 For an external `needs-human` step, use `human-<T>` and a hash of the exact instructions and check as the revision. Ask the user to perform the steps and confirm completion. Require their confirmation and run the check before closing. Keep credentials out of decision records.
 
-Review depth is approved with the plan. When `start-ticket` or `gate-ticket` fails with stage `review-depth`, never send it to a worker. An unreadable `Review depth:` line: show the user the `reason` and fix the line with their answer (`ticket-edit`, then `start-ticket <N> <T> --refresh`). A refresh that would drop a lens comes with a `decision` object, key `review-depth-<T>`: restore the issue's line or the config entry, or open that decision with its `key`, `revision` and `question` unchanged, ask the user, record the answer, and rerun `start-ticket <N> <T> --refresh` only on `approve`. A lowered depth then needs a new gate and review.
+Review depth is approved with the plan, and `publish-plan` records it as one `review-<lens>` label per lens. When `start-ticket` or `gate-ticket` fails with stage `review-depth`, never send it to a worker. An unreadable `Review depth:` line: show the user the `reason` and fix the line with their answer (`ticket-edit`, then `start-ticket <N> <T> --refresh`). A start (the first one included) or a refresh that would drop a labelled or recorded lens comes with a `decision` object, key `review-depth-<T>`: restore the issue's line or the config entry, or open that decision with its `key`, `revision` and `question` unchanged, ask the user, record the answer, and rerun the same `start-ticket` command only on `approve`. It then removes the dropped lenses' labels itself; never remove a `review-<lens>` label yourself (`ticket-label` refuses). A lowered depth then needs a new gate and review.
 
 ## Publish
 
@@ -14,7 +14,7 @@ Review depth is approved with the plan. When `start-ticket` or `gate-ticket` fai
 
 ## Recover native workers
 
-Every dispatch has one durable record, `.bong/handoffs/ticket-<T>-dispatch-<run_id>.json` in the main checkout. In Herdr mode `spawn` writes it (`references/herdr.md`). For a host subagent (subagent mode, or a reviewer subagent in any mode; in `herdr` mode only without `roles.reviewer`), write it as soon as the host returns an ID (`--role reviewer` for a review subagent):
+Every dispatch has one durable record, `.bong/handoffs/ticket-<T>-dispatch-<run_id>.json` in the main checkout. In Herdr mode `spawn` writes it (`references/herdr.md`). For a host subagent (subagent mode, or a reviewer subagent in any mode; in `herdr` mode only without `roles.reviewer`), write it as soon as the host returns an ID (`--role reviewer` for a review subagent). It refuses, and writes nothing, in two cases; stop that subagent when it does: `--role reviewer` in `herdr` mode with `roles.reviewer` set (that review runs only in a `spawn reviewer` pane, and `land-ticket` refuses a review without one), and `--role worker` for a ticket at the human-escalation point without the user's recorded answer (`references/escalation.md`, Human escalation).
 
 ```bash
 python3 .bong/scripts/bong_herdr.py record-host-run <T> --role worker --host-run-id <id> --cwd <worktree_path>

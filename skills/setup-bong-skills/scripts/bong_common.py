@@ -732,6 +732,12 @@ def role_settings(config: dict[str, Any], role: str) -> tuple[dict[str, Any] | N
     return None, role
 
 
+def reviewer_pane_required(config: dict[str, Any]) -> bool:
+    """True in runtime.mode herdr with roles.reviewer set: the review then runs only in a spawn reviewer pane."""
+    roles = config.get("roles") if isinstance(config.get("roles"), dict) else {}
+    return runtime_mode(config) == "herdr" and isinstance(roles.get("reviewer"), dict)
+
+
 def _advisor_off(name: str, role: dict[str, Any]) -> bool:
     return name == "advisor" and role.get("enabled") is not True
 
@@ -867,6 +873,25 @@ def ordered_lenses(lenses: Any) -> list[str]:
     """The known lenses among lenses, once each, in REVIEW_LENSES order."""
     chosen = set(lenses)
     return [lens for lens in REVIEW_LENSES if lens in chosen]
+
+
+# publish-plan puts one review-<lens> label on a ticket per lens approved with the plan. The label is the durable
+# record of the approved depth: it lives in the tracker, so it survives a fresh clone, and ticket-edit cannot drop it.
+REVIEW_LENS_LABEL_PREFIX = "review-"
+
+
+def lens_label(lens: str) -> str:
+    """The tracker label that records an approved lens."""
+    return f"{REVIEW_LENS_LABEL_PREFIX}{lens}"
+
+
+def label_lenses(labels: Any) -> list[str]:
+    """The approved lenses that review-<lens> labels record, in REVIEW_LENSES order."""
+    return ordered_lenses(
+        label[len(REVIEW_LENS_LABEL_PREFIX):]
+        for label in labels
+        if isinstance(label, str) and label.startswith(REVIEW_LENS_LABEL_PREFIX)
+    )
 
 
 def parse_review_depth_value(value: str) -> tuple[list[str], str]:

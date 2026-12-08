@@ -17,7 +17,9 @@
 
 ## Human escalation (`human_escalation_required: true`)
 
-The scripts enforce this point. Until the user's answer is recorded, `start-ticket` fails with `"stage": "human-decision"`, and `spawn worker`, `ask` (a new brief to the ticket's worker) and `reset-failures` exit 1 with `"status": "human_decision_required"`. `observe` still works.
+The scripts enforce this point. Until the user's answer is recorded, `start-ticket` and `gate-ticket` fail with `"stage": "human-decision"` (no `failure` object; nothing is recorded), `land-ticket` returns `"status": "refused"` with `"stage": "human-decision"` (nothing is merged), and `spawn worker`, `ask` (a new brief to the ticket's worker), `record-host-run --role worker` and `reset-failures` exit 1 with `"status": "human_decision_required"`. A `resume` row that would say `land` says `human` with a `note`. `observe`, and `record-host-run` for the Advisor or a reviewer, still work. Each refusal carries the `decision` object for step 2.
+
+What no script can stop: in `subagents` mode the worker is a host subagent, and sending it another brief calls no script; in `single` mode you are the worker, and another attempt calls no script either. So never re-brief a worker, or work on the ticket yourself, at this point. If you did, `record-host-run` will not record a new worker subagent (only after the host has started it), and `gate-ticket` refuses the result before any check runs, so that work cannot reach review or landing through the gate until the user answers. A failure you never record with `record-failure` never counts toward the cap.
 
 1. `python3 .bong/scripts/bong_flow.py release-ticket <T> --to blocked --reason "<last failure>"`. Keep the worktree.
 2. Take `key` (`escalation-<T>`), `revision` and `question` from the `decision` object of the last `record-failure`, `gate-ticket` `failure`, `escalate` result or refusal, or of the ticket's `resume` row (in a new session; `"approved": true` there means the answer is already recorded). Open it before asking: `python3 .bong/scripts/bong_flow.py decision-open <N> <key> <revision> --question "<question>"` (`.bong/refs/human-decisions.md`).
@@ -26,4 +28,4 @@ The scripts enforce this point. Until the user's answer is recorded, `start-tick
    - Release: `python3 .bong/scripts/bong_flow.py release-ticket <T> --to ready-for-agent`, for a later session. The failures stay; the approval lets `start-ticket` and the worker run until the next failure, which needs a new decision.
    - Abandon: the ticket stays `blocked` for the user to decide; the scripts keep refusing it.
 
-The revision covers one escalation only: a new failure, or a reset followed by new failures, gives a new revision and needs a new answer.
+The revision covers one escalation only: a new failure, or a reset followed by new failures, gives a new revision and needs a new answer. A gate that fails, or a landing refused, with stage `human-decision` is this section: follow it from step 1, and gate or land again only after Retry or Release.

@@ -2,7 +2,7 @@
 
 Read this when the gate gives `review_depth` `deep`. `review_lenses` names the specialist lenses the ticket needs. When you were invoked without the gate's outputs, read `brief.review.lenses` in `.bong/handoffs/ticket-<T>-checks.json`; a brief without `review` is a standard review and this file does not apply.
 
-Depth is set when the plan is approved: the ticket's `Review depth: deep (<lens>, ...)` line, raised by the project's `review.deep_paths` config for the paths it touches. It is part of `review_context`, so you never choose or lower it. A deep review adds lenses. It does not replace the standard lenses (Spec, Rules, Craft, Design), the Touches and scope checks, or the commit-bound header, and the review is still yours alone: one file, one verdict.
+Depth is set when the plan is approved: the ticket's `Review depth: deep (<lens>, ...)` line, raised by the project's `review.deep_paths` config for the paths it touches. `publish-plan` records it on the tracker as one `review-<lens>` label per lens, and `start-ticket` refuses a ticket whose issue drops a labelled lens until the user approves. It is part of `review_context`, so you never choose or lower it. A deep review adds lenses. It does not replace the standard lenses (Spec, Rules, Craft, Design), the Touches and scope checks, or the commit-bound header, and the review is still yours alone: one file, one verdict.
 
 ## How a deep review runs
 
