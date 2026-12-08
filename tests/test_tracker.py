@@ -2176,6 +2176,7 @@ class CliFake(CloseFake):
     installed, so every command for it raises what subprocess raises. raw_stdout replaces the output of every issue
     list and issue view. auth_fails makes `<cli> auth status` exit 1. label_error makes every label create exit 1.
     api_fails makes every `<cli> api` call exit 1 with 403 Forbidden, as a refused blocker link does.
+    comment_list is the JSON list that `<cli> issue comment list` prints (Gitea's ticket-view --full reads it).
     """
 
     def __init__(
@@ -2188,6 +2189,7 @@ class CliFake(CloseFake):
         auth_fails: bool = False,
         label_error: str | None = None,
         api_fails: bool = False,
+        comment_list: list[dict] | None = None,
     ) -> None:
         super().__init__()
         self.issues = list(issues or [])
@@ -2197,6 +2199,7 @@ class CliFake(CloseFake):
         self.auth_fails = auth_fails
         self.label_error = label_error
         self.api_fails = api_fails
+        self.comment_list = list(comment_list or [])
 
     def __call__(self, cmd, cwd=None, input_text=None, check=True):
         if cmd[0] == self.missing_cli:
@@ -2221,6 +2224,9 @@ class CliFake(CloseFake):
         if self.raw_stdout is not None and cmd[1:3] in (["issue", "list"], ["issue", "view"]):
             self.calls.append(list(cmd))
             return _done(cmd, self.raw_stdout)
+        if cmd[1:4] == ["issue", "comment", "list"]:
+            self.calls.append(list(cmd))
+            return _done(cmd, json.dumps(self.comment_list))
         return super().__call__(cmd, cwd=cwd, input_text=input_text, check=check)
 
 
@@ -2337,6 +2343,39 @@ class TestTrackerCliPerPlatform(CliTestCase):
                     {"number": 5, "title": "Auth", "labels": ["ticket"], "touches": ["src/a/**"], "blockers": [3], "state": "OPEN"},
                 )
                 self.assertEqual(_tracker_calls(fake, ["issue", "view"]), [VIEW_COMMAND[platform]])
+
+    def test_ticket_view_full_on_gitea_reads_comments_with_comment_list(self) -> None:
+        comments = [
+            {"author": "ann", "body": "Looks good", "created_at": "2026-12-01T00:00:00Z", "url": "https://example.test/c/1"}
+        ]
+        fake = CliFake(views={5: {**VIEW_5[5], "comments": 1}}, comment_list=comments)
+        result = self.cli(self.repo_for("gitea"), fake, ["ticket-view", "5", "--full"])
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        calls = [cmd for cmd in fake.calls if cmd[0] != "git"]
+        self.assertEqual(len(calls), 2, calls)
+        self.assertEqual(calls[0], VIEW_COMMAND["gitea"])
+        self.assertEqual(
+            calls[1],
+            [
+                "gt", "issue", "comment", "list", "5", "--no-input", "--limit", "1000",
+                "--json", "author,body,created_at,url", "-R", "Bongbetic/demo",
+            ],
+        )
+        self.assertEqual(json.loads(result.stdout)["comments"], comments)
+
+    def test_ticket_view_without_full_on_gitea_makes_one_call(self) -> None:
+        fake = CliFake(views={5: {**VIEW_5[5], "comments": 1}}, comment_list=[{"author": "ann", "body": "Looks good"}])
+        result = self.cli(self.repo_for("gitea"), fake, ["ticket-view", "5"])
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        self.assertEqual([cmd for cmd in fake.calls if cmd[0] != "git"], [VIEW_COMMAND["gitea"]])
+
+    def test_ticket_view_full_on_github_makes_one_call_and_keeps_view_comments(self) -> None:
+        view_comments = [{"author": {"login": "ann"}, "body": "Looks good"}]
+        fake = CliFake(views={5: {**VIEW_5[5], "comments": view_comments}})
+        result = self.cli(self.repo_for("github"), fake, ["ticket-view", "5", "--full"])
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        self.assertEqual([cmd for cmd in fake.calls if cmd[0] != "git"], [VIEW_COMMAND["github"]])
+        self.assertEqual(json.loads(result.stdout)["comments"], view_comments)
 
     def test_ticket_view_never_combines_comments_flag_with_json(self) -> None:
         for platform in ("github", "gitea"):

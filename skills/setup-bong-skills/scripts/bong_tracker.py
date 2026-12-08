@@ -89,6 +89,7 @@ TRIAGE_SKIP_LABELS = WORKFLOW_STATE_LABELS | frozenset(TICKET_STATE_LABELS)
 
 GITHUB_ISSUE_LIMIT = 5000
 GITEA_PAGE_SIZE = 200
+GITEA_COMMENT_LIMIT = 1000
 GITLAB_PAGE_SIZE = 100
 
 
@@ -1160,6 +1161,21 @@ def ticket_view(config: dict[str, Any], repo_root: Path, ticket_id: str) -> dict
     return json.loads(proc.stdout or "{}")
 
 
+def ticket_comments(config: dict[str, Any], repo_root: Path, ticket_id: str) -> list[dict[str, Any]]:
+    """Comments of one issue on Gitea, where `issue view --json comments` gives only a count."""
+    _, cli, repo, _ = get_remote_spec(config)
+    tid = ticket_id.lstrip("#")
+    cmd = [
+        cli, "issue", "comment", "list", tid, "--no-input",
+        "--limit", str(GITEA_COMMENT_LIMIT), "--json", "author,body,created_at,url",
+    ]
+    if repo:
+        cmd.extend(["-R", repo])
+    proc = run_cmd(cmd, cwd=repo_root)
+    comments = json.loads(proc.stdout or "[]")
+    return comments if isinstance(comments, list) else []
+
+
 def ticket_brief(issue: dict[str, Any]) -> dict[str, Any]:
     """Return the default ticket-view row: no body or comments."""
     brief: dict[str, Any] = {
@@ -1769,6 +1785,8 @@ def main(argv: list[str] | None = None) -> int:
             tid = validate_id(args.ticket_id)
             verify_remote_lock(config, repo_root)
             raw = ticket_view(config, repo_root, tid)
+            if args.full and get_remote_spec(config)[0] == "gitea":
+                raw["comments"] = ticket_comments(config, repo_root, tid)
             out = raw if args.full else ticket_brief(raw)
         elif args.command == "ticket-label":
             tid = validate_id(args.ticket_id)

@@ -422,8 +422,8 @@ def _check_exit_codes(repo_root: Path, ticket: int) -> dict[str, list[Any]] | No
         return None
     codes: dict[str, list[Any]] = {}
     for item in results:
-        if isinstance(item, dict):
-            codes.setdefault(item.get("name"), []).append(item.get("exit"))
+        if isinstance(item, dict) and isinstance(item.get("name"), str):
+            codes.setdefault(item["name"], []).append(item.get("exit"))
     return codes
 
 

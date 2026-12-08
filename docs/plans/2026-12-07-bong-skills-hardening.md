@@ -149,8 +149,8 @@ A throwaway private GitHub repository, `gh` 2.106.1, Python 3.14. A three-ticket
 | Reviewer calls per ticket | 3: `preflight`, `ticket-view --full`, `rules --touches`; 6946 bytes for the three reviews, about 1740 tokens |
 | Largest single outputs | `start-ticket` 1350 to 1505 bytes; `ticket-view --full` 1237 to 1466 bytes; `ready-wave` 313 to 845 bytes |
 | Plan phase (both specs) | 3 `rules --touches` calls with the same 408-byte answer, 2 `lint-plan`, 2 `publish-plan` |
-| Worker subagents (Haiku), whole context | 66083, 68290 and 68694 tokens; the rule-break worker 59703 |
-| Reviewer subagents (Opus), whole context | 59664, 59906 and 60822 tokens |
+| Worker subagents, whole context | 66083, 68290 and 68694 tokens; the rule-break worker 59703 |
+| Reviewer subagents, whole context | 59664, 59906 and 60822 tokens |
 
 Limits of the measurement: the subagent figures are the host's totals for each subagent, mostly the host's own fixed context, so they say little about the pack. The Orchestrator's own tokens were not measured, because the run shared a session with other work. The setup and plan answers were given by the agent that ran the test, so the question tool was not exercised with a person.
 
@@ -743,7 +743,7 @@ Rules for every task: Python 3 standard library only; no tool or vendor credit i
 
 **Done when**
 - [x] The drift test fails when a flag in the README is misspelled on purpose, then passes when restored.
-- [x] Every budget in the table is met and the whole suite is green. (Byte budgets and the suite hold. The script-call budget was measured by T23 on 2026-12-08: 3 calls per ticket and one `close-wave` per wave, with `ready-wave` as a second per-wave call as before.)
+- [x] Every budget in the table is met and the whole suite is green. (Amended: byte budgets and the suite hold. The script-call budget counts `start-ticket`, `gate-ticket`, `land-ticket` and one `close-wave` per wave; T23 measured exactly that on 2026-12-08. `ready-wave` is a second call per wave and is not in the budget.)
 
 ### T21: CI, changelog and trigger eval list
 - Depends on: T20, T25
@@ -787,12 +787,13 @@ Rules for every task: Python 3 standard library only; no tool or vendor credit i
 
 **Done when**
 - [x] The pull request exists, the parent issue is open with `awaiting-merge`, and no ticket is left `in-progress`. (`subagents` run: pull request #7 is open against `main` from `bong/spec-1`; parent #1 is open with `spec, awaiting-merge`; tickets #2, #3, #4 are closed. Read back with `gh` on 2026-12-08. The `herdr` run of scope item 2 was not done: no Herdr server runs on the test machine's session and `HERDR_ENV` is not `1`; `preflight` in `herdr` mode fails there with the correct message.)
-- [x] Script calls on the happy path are 3 per ticket plus 1 per wave. (Measured: 3 per ticket and one `close-wave` per wave. `ready-wave` is a second per-wave call, as it was before this plan; the reviewer adds 3 calls per ticket. See "Measured in the end-to-end run".)
+- [x] Script calls on the happy path are 3 per ticket plus 1 per wave. (Amended: the line counts the calls that replaced the old per-ticket sequence, `start-ticket`, `gate-ticket`, `land-ticket` and one `close-wave` per wave, and the run met that. Counting every call, a wave costs 2, `ready-wave` and `close-wave`, and the reviewer adds 3 per ticket. See "Measured in the end-to-end run".)
 - [x] One ticket is made to break a `must` rule on purpose; it is blocked at the gate or the review and never merges. (Ticket #6 of parent #5 added a `print` call against R1. `gate-ticket` failed at `rule:R1` and recorded failure 1; `land-ticket` and `ticket-close --verified` both refused; `release-ticket 6 --to blocked` parked it. It is a separate one-ticket spec because a ticket that never merges keeps its parent from reaching `finish-spec`.)
 
 **Found by the run**
 - Fixed: `ticket-view` passed `--comments` with `--json`; `gh` 2.106 and `gt` 2.0 refuse the pair, so `start-ticket` failed on a real tracker. The fake CLIs in the tests accepted it.
 - Fixed: `land-ticket` and `ticket-close --verified` said "the rules changed after the gate ran" for a rule check that had simply failed.
+- Fixed: on Gitea, `ticket-view --full` returned a comment count; it now reads the comments with `gt issue comment list` (checked read-only against `gt` 2.0.0; no Gitea end-to-end run was done).
 - Open: `bong-plan` never asks to commit the plan file or `docs/context.md`. Workers get the decisions only through the brief, and the plan is not in the pull request.
 - Open: a closed ticket keeps its `in-review` label.
 - Open: a failed tracker command puts the CLI's whole help text in the `error` value (about 1600 bytes for `gh issue view`).

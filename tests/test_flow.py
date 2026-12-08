@@ -1929,6 +1929,14 @@ class TestRuleEvidence(FlowRepoTestCase):
             ],
         )
 
+    def test_result_with_a_non_text_name_is_skipped_and_does_not_raise(self) -> None:
+        self._write_rule_results(
+            417,
+            [{"name": ["x"], "exit": 1}, {"name": "rule:R1", "exit": 0}],
+        )
+        problems = bong_flow._rule_result_problems(self.repo, 417, [{"id": "R1", "check": "make lint"}])
+        self.assertEqual(problems, [])
+
     def test_failed_rule_results_keep_the_order_of_the_applied_rules(self) -> None:
         self._write_rule_results(
             416,
