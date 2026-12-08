@@ -18,6 +18,7 @@ from unittest import mock
 
 # helpers puts the scripts directory on sys.path; import it before bong_herdr.
 from helpers import SCRIPTS_DIR, CliResult, run_cli
+import bong_common
 import bong_herdr
 
 # Shape assumed from the help text ("A caller timeout that expires first returns timeout"); not verified against a live agent.
@@ -110,7 +111,10 @@ class _HerdrRepo(unittest.TestCase):
         patchers = [
             mock.patch.dict(os.environ, {"HERDR_ENV": "1", "HERDR_PANE_ID": "w1:p1"}),
             mock.patch.object(bong_herdr, "run_cmd", side_effect=_herdr_fake(self.calls, self.herdr)),
+            # Harness binaries count as installed unless a test says otherwise (self.on_path).
+            mock.patch.object(bong_common, "harness_on_path", side_effect=lambda binary: binary in self.on_path),
         ]
+        self.on_path = {"claude", "codex", "opencode", "gemini"}
         for patcher in patchers:
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -356,6 +360,12 @@ class TestHerdrAndAdvisorEscalation(unittest.TestCase):
             ["-m", "sonnet-4", "--verbose"],
         )
 
+    def test_build_agent_args_never_guesses_flags_for_an_unknown_harness(self) -> None:
+        self.assertEqual(bong_herdr.build_agent_args("gemini", "", None, ["--yolo"]), ["--yolo"])
+        with self.assertRaisesRegex(ValueError, "harness 'gemini' has no verified flag mapping for model"):
+            bong_herdr.build_agent_args("gemini", "gemini-3")
+        self.assertEqual(bong_herdr.build_agent_args("opencode", None, "high"), [])
+
     def test_failure_escalation_threshold_and_retry_cap(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -406,7 +416,8 @@ class TestHerdrAndAdvisorEscalation(unittest.TestCase):
                     return subprocess.CompletedProcess(cmd, 0, stdout="Approve tool?", stderr="")
                 raise AssertionError(f"Unexpected cmd: {cmd}")
 
-            with mock.patch.dict(os.environ, {"HERDR_ENV": "1", "HERDR_PANE_ID": "w1:p1"}):
+            with mock.patch.dict(os.environ, {"HERDR_ENV": "1", "HERDR_PANE_ID": "w1:p1"}), \
+                    mock.patch.object(bong_common, "harness_on_path", return_value=True):
                 with mock.patch.object(bong_herdr, "run_cmd", side_effect=fake_run):
                     sp = bong_herdr.spawn_agent_pane(cfg, "worker", name="worker-1", repo_root=root)
                     self.assertEqual(sp["status"], "spawned")
@@ -492,15 +503,27 @@ class TestCheckRuntimeMode(_HerdrRepo):
         self.without_herdr_env()
         result = self.run_main(self.config(mode="subagents"), "check")
         self.assertEqual(result.exit_code, 0, result.stderr)
-        self.assertEqual(json.loads(result.stdout), {"status": "ok", "herdr": "not required", "mode": "subagents"})
+        out = json.loads(result.stdout)
+        runtime = out.pop("runtime")
+        self.assertEqual(out, {"status": "ok", "herdr": "not required", "mode": "subagents"})
+        self.assertEqual((runtime["mode"], runtime["role_settings_applied"]), ("subagents", False))
+        self.assertEqual(runtime["roles"]["worker"]["runs_on"], "host")
         self.assertEqual(self.calls, [])
 
     def test_check_in_single_mode_needs_no_herdr(self) -> None:
         self.without_herdr_env()
         result = self.run_main(self.config(mode="single"), "check")
         self.assertEqual(result.exit_code, 0, result.stderr)
-        self.assertEqual(json.loads(result.stdout), {"status": "ok", "herdr": "not required", "mode": "single"})
+        out = json.loads(result.stdout)
+        self.assertEqual(out.pop("runtime")["mode"], "single")
+        self.assertEqual(out, {"status": "ok", "herdr": "not required", "mode": "single"})
         self.assertEqual(self.calls, [])
+
+    def test_check_in_herdr_mode_shows_the_flags_spawn_would_pass(self) -> None:
+        result = self.run_main(self.config(), "check")
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        worker = json.loads(result.stdout)["runtime"]["roles"]["worker"]
+        self.assertEqual(worker["flags"], ["-m", "gpt-5.4", "-c", "model_reasoning_effort=medium"])
 
     def test_check_in_herdr_mode_still_requires_herdr_env(self) -> None:
         self.without_herdr_env()
@@ -545,16 +568,24 @@ class TestRuntimeModeNames(_HerdrRepo):
 
 
 class TestSpawnAndAskNameTheMode(_HerdrRepo):
-    def test_spawn_without_herdr_env_names_the_mode(self) -> None:
-        self.without_herdr_env()
-        with self.assertRaisesRegex(RuntimeError, "runtime.mode 'subagents'"):
-            bong_herdr.spawn_agent_pane(self.config(mode="subagents"), "worker", name="worker-1", repo_root=self.root)
+    def test_spawn_outside_herdr_mode_is_refused_naming_the_mode(self) -> None:
+        for mode in ("subagents", "single"):
+            with self.subTest(mode=mode), self.assertRaisesRegex(
+                RuntimeError, rf"spawn runs only in runtime.mode 'herdr' \(runtime.mode is '{mode}'\)"
+            ):
+                bong_herdr.spawn_agent_pane(self.config(mode=mode), "worker", name="worker-1", repo_root=self.root)
         self.assertEqual(self.calls, [])
+        self.assertFalse((self.root / ".bong" / "state.json").exists())
 
-    def test_spawn_result_names_the_mode(self) -> None:
-        result = bong_herdr.spawn_agent_pane(self.config(mode="subagents"), "worker", name="worker-1", repo_root=self.root)
-        self.assertEqual(result["status"], "spawned")
-        self.assertEqual(result["mode"], "subagents")
+    def test_spawn_outside_herdr_mode_is_refused_without_herdr_env_too(self) -> None:
+        self.without_herdr_env()
+        for mode in ("subagents", "single"):
+            with self.subTest(mode=mode):
+                result = self.run_main(self.config(mode=mode), "spawn", "worker", "--name", "worker-1")
+                self.assertEqual(result.exit_code, 1)
+                self.assertIn(f"runtime.mode is '{mode}'", json.loads(result.stderr)["error"])
+        self.assertEqual(self.calls, [])
+        self.assertFalse((self.root / ".bong" / "state.json").exists())
 
     def test_ask_result_names_the_mode(self) -> None:
         result = self.run_main(self.config(mode="single"), "ask", "worker-1", "--prompt", "hi")
@@ -624,6 +655,8 @@ class TestHerdrSubcommands(_HerdrCliRepo):
                 "pane_id": "w1:p9",
                 "direction": "right",
                 "cwd": cwd,
+                "flags": ["-m", "gpt-5.4", "-c", "model_reasoning_effort=medium"],
+                "dropped": [],
             },
         )
         self.assertEqual(
@@ -1167,6 +1200,9 @@ class TestEscalateErrorCountsAsUnanswered(_HerdrCliRepo):
         out = json.loads(first.stdout)
         self.assertEqual(out["status"], "error")
         self.assertIn("herdr agent start failed for 'advisor'", out["error"])
+        self.assertEqual(
+            (out["route"], out["reason"], out["next_action"]), ("unavailable", "start_failed", "ask_user")
+        )
         self.assertEqual(self.state()["tickets"]["21"]["advisor_attempts_unanswered"], 1)
 
         self.herdr["start_fails"] = False
@@ -1600,3 +1636,96 @@ class TestTrackedWorkerRecovery(_HerdrCliRepo):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestSpawnRoutes(_HerdrCliRepo):
+    """spawn reports dropped settings and refuses an unavailable route before any pane exists."""
+
+    def pane_calls(self) -> list[list[str]]:
+        return [cmd for cmd in self.calls if cmd[:2] == ["herdr", "pane"] or cmd[:3] == ["herdr", "agent", "start"]]
+
+    def assert_unavailable(
+        self, result: CliResult, reason: str, role: str = "worker", next_action: str = "ask_user"
+    ) -> dict:
+        self.assertEqual(result.exit_code, 1, result.stdout)
+        self.assertEqual(result.stdout, "")
+        out = json.loads(result.stderr)
+        self.assertEqual(
+            (out["route"], out["reason"], out["role"], out["next_action"]), ("unavailable", reason, role, next_action)
+        )
+        if next_action == "ask_user":
+            self.assertIn("decision-open", out["hint"])
+        return out
+
+    def test_dropped_effort_is_reported_in_the_spawn_result(self) -> None:
+        cfg = self.config()
+        cfg["roles"]["worker"].update(agent="opencode", model="sonnet-4", effort="high")
+        result = self.run_main(cfg, "spawn", "worker", "--name", "worker-1")
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        out = json.loads(result.stdout)
+        self.assertEqual((out["flags"], out["dropped"]), (["-m", "sonnet-4"], ["effort"]))
+        self.assertIn(
+            ["herdr", "agent", "start", "worker-1", "--kind", "opencode", "--pane", "w1:p9", "--", "-m", "sonnet-4"],
+            self.calls,
+        )
+
+    def test_unknown_harness_without_model_or_effort_gets_only_extra_args(self) -> None:
+        cfg = self.config()
+        cfg["roles"]["worker"].update(agent="gemini", model="", effort="", extra_args=["--yolo"])
+        result = self.run_main(cfg, "spawn", "worker", "--name", "worker-1")
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        self.assertIn(
+            ["herdr", "agent", "start", "worker-1", "--kind", "gemini", "--pane", "w1:p9", "--", "--yolo"], self.calls
+        )
+
+    def test_unknown_harness_with_model_or_effort_is_refused_before_any_pane(self) -> None:
+        for setting, value in (("model", "gemini-3"), ("effort", "high")):
+            with self.subTest(setting=setting):
+                self.calls.clear()
+                cfg = self.config()
+                cfg["roles"]["worker"].update(agent="gemini", model="", effort="")
+                cfg["roles"]["worker"][setting] = value
+                out = self.assert_unavailable(self.run_main(cfg, "spawn", "worker", "--name", "worker-1"), "unknown_harness_settings")
+                self.assertIn(f"no verified flag mapping for {setting}", out["error"])
+                self.assertEqual(self.pane_calls(), [])
+                self.assertFalse((self.root / ".bong" / "state.json").exists())
+
+    def test_missing_harness_binary_fails_before_any_pane_or_state_record(self) -> None:
+        self.on_path = {"claude"}
+        out = self.assert_unavailable(self.run_main(self.config(), "spawn", "worker", "--name", "worker-1"), "binary_missing")
+        self.assertIn("'codex' is not on PATH", out["error"])
+        self.assertEqual(self.pane_calls(), [])
+        self.assertEqual(self.state()["panes"], {})
+
+    def test_unconfirmed_worker_start_says_to_observe_the_kept_pane(self) -> None:
+        self.herdr["start_fails"] = True
+        out = self.assert_unavailable(
+            self.run_main(self.config(), "spawn", "worker", "--name", "worker-1"), "start_unconfirmed",
+            next_action="observe_pane",
+        )
+        self.assertIn("Could not confirm start", out["error"])
+        self.assertIn("bong_herdr.py observe worker-1", out["hint"])
+        self.assertNotIn("decision-open", out["hint"])
+        self.assertNotIn(["herdr", "pane", "close", "w1:p9"], self.calls)
+        self.assertEqual(self.state()["panes"]["worker-1"]["pane_id"], "w1:p9")
+
+    def test_failed_start_with_a_closed_pane_says_to_ask_the_user(self) -> None:
+        self.herdr["start_fails"] = True
+        cfg = self.config()
+        cfg["roles"]["researcher"] = {"agent": "claude", "model": "", "effort": "", "extra_args": []}
+        out = self.assert_unavailable(
+            self.run_main(cfg, "spawn", "researcher", "--name", "researcher"), "start_failed", role="researcher"
+        )
+        self.assertIn("pane w1:p9 closed: yes", out["error"])
+        self.assertIn(["herdr", "pane", "close", "w1:p9"], self.calls)
+        self.assertNotIn("researcher", self.state()["panes"])
+
+    def test_missing_advisor_binary_during_escalate_counts_nothing(self) -> None:
+        cfg = self.config()
+        self.record_failures(cfg, 4)
+        self.on_path = {"codex"}
+        result = self.run_main(cfg, "escalate", "21", "--log-file", str(self.log_file))
+        self.assertEqual(result.exit_code, 1)
+        self.assertEqual(json.loads(result.stderr)["reason"], "binary_missing")
+        self.assertEqual(self.pane_calls(), [])
+        self.assertEqual(self.state()["tickets"]["21"]["advisor_attempts_unanswered"], 0)

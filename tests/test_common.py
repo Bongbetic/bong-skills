@@ -401,6 +401,38 @@ class TestValidateConfig(unittest.TestCase):
         config["legacy_key"] = {"anything": 1}
         bong_common.validate_config(config)
 
+    def test_unknown_harness_with_model_or_effort_is_rejected_in_herdr_mode(self) -> None:
+        for setting, value in (("model", "gemini-3"), ("effort", "high")):
+            config = self.example()
+            config["runtime"]["mode"] = "HERDR"
+            config["roles"]["worker"].update(agent="gemini", model="", effort="")
+            config["roles"]["worker"][setting] = value
+            with self.subTest(setting=setting), self.assertRaisesRegex(
+                ValueError, rf"roles\.worker: harness 'gemini' has no verified flag mapping for {setting}"
+            ):
+                bong_common.validate_config(config)
+
+    def test_unknown_harness_with_model_or_effort_is_accepted_outside_herdr_mode(self) -> None:
+        for mode in ("subagents", "single", None):
+            config = self.example()
+            if mode is None:
+                del config["runtime"]["mode"]  # a missing mode means subagents
+            else:
+                config["runtime"]["mode"] = mode
+            config["roles"]["worker"].update(agent="gemini", model="gemini-3", effort="high")
+            with self.subTest(mode=mode):
+                bong_common.validate_config(config)
+
+    def test_unknown_harness_without_model_or_effort_is_accepted(self) -> None:
+        config = self.example()
+        config["roles"]["worker"].update(agent="gemini", model="", effort=" ", extra_args=["--yolo"])
+        bong_common.validate_config(config)
+
+    def test_disabled_advisor_with_unknown_harness_settings_is_accepted(self) -> None:
+        config = self.example()
+        config["roles"]["advisor"].update(enabled=False, agent="gemini", model="gemini-3")
+        bong_common.validate_config(config)
+
     def test_non_object_role_is_reported(self) -> None:
         config = self.example()
         config["roles"]["worker"] = "codex"
@@ -441,6 +473,125 @@ class TestValidateConfig(unittest.TestCase):
         self.assertIn("checks must be an object", msg2)
         self.assertIn("context7 must be an object", msg2)
         self.assertIn("roles.worker.extra_args", msg2)
+
+
+class TestResolveRuntime(unittest.TestCase):
+    """The runtime block: requested role settings and what takes effect in the configured mode."""
+
+    def config(self, mode: str) -> dict[str, Any]:
+        config = json.loads(helpers.CONFIG_TEMPLATE.read_text(encoding="utf-8"))
+        config["runtime"]["mode"] = mode
+        return config
+
+    def resolve(self, config: dict[str, Any], on_path: set[str], herdr_env: str = "1") -> dict[str, Any]:
+        with mock.patch.object(bong_common, "harness_on_path", side_effect=lambda binary: binary in on_path), \
+                mock.patch.dict(os.environ, {"HERDR_ENV": herdr_env}):
+            return bong_common.resolve_runtime(config)
+
+    def test_herdr_mode_gives_exact_flags_and_dropped_effort(self) -> None:
+        config = self.config("herdr")
+        config["roles"]["worker"].update(agent="codex", model="gpt-5.4", effort="medium", extra_args=["--search"])
+        config["roles"]["researcher"].update(agent="opencode", model="sonnet-4", effort="high")
+        runtime = self.resolve(config, {"claude", "codex", "opencode"})
+        self.assertEqual((runtime["mode"], runtime["herdr_env"], runtime["role_settings_applied"]), ("herdr", True, True))
+        self.assertEqual(
+            runtime["roles"]["worker"],
+            {
+                "agent": "codex", "model": "gpt-5.4", "effort": "medium", "extra_args": ["--search"],
+                "applied": True, "runs_on": "harness", "binary": "codex", "binary_on_path": True,
+                "flags": ["-m", "gpt-5.4", "-c", "model_reasoning_effort=medium", "--search"],
+                "dropped": [], "route": "available",
+            },
+        )
+        researcher = runtime["roles"]["researcher"]
+        self.assertEqual((researcher["flags"], researcher["dropped"]), (["-m", "sonnet-4"], ["effort"]))
+        self.assertIn(
+            "roles.researcher: harness 'opencode' has no flag for effort; effort 'high' is not applied",
+            runtime["warnings"],
+        )
+
+    def test_herdr_mode_reports_a_missing_binary_as_unavailable(self) -> None:
+        runtime = self.resolve(self.config("herdr"), {"claude"})
+        worker = runtime["roles"]["worker"]
+        self.assertEqual(
+            (worker["applied"], worker["binary_on_path"], worker["route"], worker["reason"]),
+            (False, False, "unavailable", "binary_missing"),
+        )
+        self.assertIn("roles.worker: harness binary 'codex' is not on PATH; Herdr cannot start it", runtime["warnings"])
+        self.assertTrue(runtime["roles"]["orchestrator"]["applied"])
+
+    def test_herdr_mode_orchestrator_entry_notes_the_running_session_keeps_its_model(self) -> None:
+        runtime = self.resolve(self.config("herdr"), {"claude", "codex"})
+        orchestrator = runtime["roles"]["orchestrator"]
+        self.assertEqual(
+            orchestrator["note"],
+            "applies only to an orchestrator started with bong_herdr.py spawn orchestrator; "
+            "the running session keeps its own model",
+        )
+        self.assertEqual((orchestrator["applied"], orchestrator["binary"]), (True, "claude"))
+        self.assertIn("flags", orchestrator)
+        self.assertNotIn("note", runtime["roles"]["worker"])
+
+    def test_herdr_mode_unknown_harness_gets_only_extra_args(self) -> None:
+        config = self.config("herdr")
+        config["roles"]["worker"].update(agent="gemini", model="", effort="", extra_args=["--yolo"])
+        worker = self.resolve(config, {"claude", "gemini"})["roles"]["worker"]
+        self.assertEqual((worker["flags"], worker["route"], worker["binary"]), (["--yolo"], "available", "gemini"))
+
+    def test_herdr_mode_unknown_harness_with_model_is_unavailable(self) -> None:
+        config = self.config("herdr")
+        config["roles"]["worker"].update(agent="gemini", model="gemini-3")
+        worker = self.resolve(config, {"claude", "gemini"})["roles"]["worker"]
+        self.assertEqual((worker["route"], worker["reason"]), ("unavailable", "unknown_harness_settings"))
+
+    def test_non_herdr_modes_mark_every_role_not_applied_and_warn_on_differing_roles(self) -> None:
+        for mode in ("subagents", "single"):
+            with self.subTest(mode=mode):
+                runtime = self.resolve(self.config(mode), set(), herdr_env="")
+                self.assertEqual((runtime["mode"], runtime["herdr_env"], runtime["role_settings_applied"]), (mode, False, False))
+                for name in ("orchestrator", "worker", "researcher"):
+                    role = runtime["roles"][name]
+                    self.assertEqual((role["applied"], role["runs_on"]), (False, "host"), name)
+                    self.assertNotIn("flags", role)
+                self.assertIn(f"not applied in {mode} mode", runtime["roles"]["worker"]["note"])
+                self.assertEqual(
+                    runtime["roles"]["advisor"],
+                    {"agent": "claude", "model": "", "effort": "max", "extra_args": [], "enabled": False,
+                     "applied": False, "note": "the Advisor is off"},
+                )
+                self.assertEqual(
+                    runtime["warnings"],
+                    [
+                        f"runtime.mode is '{mode}': every role runs on the host agent's model, so the roles' "
+                        "different harnesses (claude, codex) are not applied; use herdr mode to run them, "
+                        "or make the roles match"
+                    ],
+                )
+
+    def test_non_herdr_mode_warns_that_herdr_would_refuse_unknown_harness_settings(self) -> None:
+        for mode in ("subagents", "single"):
+            config = self.config(mode)
+            for name in ("orchestrator", "worker", "researcher"):
+                config["roles"][name].update(agent="gemini", model="gemini-3", effort="")
+            with self.subTest(mode=mode):
+                warnings = self.resolve(config, set(), herdr_env="")["warnings"]
+                self.assertEqual(len(warnings), 3, warnings)
+                self.assertTrue(
+                    warnings[1].startswith("roles.worker: harness 'gemini' has no verified flag mapping for model;")
+                )
+                self.assertTrue(
+                    warnings[1].endswith(
+                        f"; no effect in {mode} mode, but herdr mode would refuse it (config validation and spawn)"
+                    )
+                )
+
+    def test_non_herdr_mode_warns_on_differing_models_and_not_on_matching_roles(self) -> None:
+        config = self.config("subagents")
+        for name in ("orchestrator", "worker", "researcher"):
+            config["roles"][name].update(agent="claude", model="")
+        self.assertEqual(self.resolve(config, set())["warnings"], [])
+        config["roles"]["worker"]["model"] = "opus"
+        self.assertIn("different models ((default), opus)", self.resolve(config, set())["warnings"][0])
 
 
 class TestValidateId(unittest.TestCase):

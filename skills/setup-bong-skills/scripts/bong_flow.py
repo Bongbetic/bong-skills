@@ -44,6 +44,7 @@ from bong_common import (
     matches_no_path,
     parse_review_evidence,
     patterns_overlap,
+    resolve_runtime,
     review_evidence_path,
     review_head_matches,
     run_cmd,
@@ -759,7 +760,10 @@ def _context7_warnings(config: dict[str, Any]) -> list[str]:
 
 def preflight(need: int, config_path: str, repo_root: Path) -> dict[str, Any]:
     """Start-up checks for a skill: scripts version, external tools (tools row), config, rules, remote lock,
-    tracker auth and Herdr. A check whose tool is not on PATH is skipped and names that tool."""
+    tracker auth and Herdr. A check whose tool is not on PATH is skipped and names that tool.
+
+    runtime (None without a valid config) shows, per role, what is requested and what takes effect in the mode.
+    """
     config, config_check = _load_config_check(config_path, repo_root)
     valid_config = config if config_check["status"] == "ok" else None
     checks = [_version_check(need), _tools_check(valid_config), config_check, _rules_check(repo_root)]
@@ -775,16 +779,20 @@ def preflight(need: int, config_path: str, repo_root: Path) -> dict[str, Any]:
         checks.append(_needs_tools("herdr", herdr_tools, lambda: _herdr_detail(config, repo_root)))
     failed = any(check["status"] == "fail" for check in checks)
     warnings = _path_warnings(repo_root)
+    runtime = None
     if valid_config is not None:
         warnings += _context7_warnings(valid_config)
         if not str((valid_config.get("remote") or {}).get("branch", "")).strip():
             warnings.append("remote.branch is empty; finish-spec needs the base branch name")
+        runtime = resolve_runtime(valid_config)
+        warnings += runtime["warnings"]
     return {
         "status": "fail" if failed else "ok",
         "version": BONG_VERSION,
         "need": need,
         "checks": checks,
         "warnings": warnings,
+        "runtime": runtime,
     }
 
 

@@ -30,7 +30,7 @@ description: Use when a parent spec issue with child tickets exists and the user
    Unknown library/module: read-only Researcher first, handoff at main-checkout absolute `.bong/handoffs/ticket-<T>-context.md` (`.bong/refs/context7.md`).
    Rule conflict: `python3 .bong/scripts/bong_tracker.py ticket-state <T> needs-grilling` (only the user changes rules). Touches too narrow: ask the user; on yes, run `python3 .bong/scripts/bong_tracker.py ticket-edit <T> --body-file <file>`, then `start-ticket <N> <T> --refresh`.
 
-5. Dispatch: `herdr` follows `references/herdr.md`; `subagents` one worker per ticket, in parallel, with `roles.worker` model/effort; `single` serially yourself. On timeout/resume, recover attempts (`references/herdr.md` or `references/decisions.md`). Retry or gate only after confirming the previous writer stopped. Record a confirmed failure once: `python3 .bong/scripts/bong_herdr.py record-failure <T> --reason "<reason>"`, then step 10. For dialogs, ask the user; never approve blindly.
+5. Dispatch: `herdr` follows `references/herdr.md`; `subagents` one worker per ticket, in parallel, on your model (preflight `runtime`); `single` serially yourself. On timeout/resume, recover attempts (`references/herdr.md` or `references/decisions.md`). Retry or gate only after confirming the previous writer stopped. Record a confirmed failure once: `python3 .bong/scripts/bong_herdr.py record-failure <T> --reason "<reason>"`, then step 10. For dialogs, ask the user; never approve blindly.
 
 6. Gate: `python3 .bong/scripts/bong_flow.py gate-ticket <N> <T>`.
    - `pass`: step 7 with `head_sha`, `review_path`, `review_rules`, `review_context`.

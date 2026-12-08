@@ -6,10 +6,10 @@
 2. `python3 .bong/scripts/bong_herdr.py escalate <T> --log-file .bong/handoffs/ticket-<T>-failures.log`
 3. In every result, check `human_escalation_required`, then `status`:
    - `escalated` (Herdr mode, answered): the Advisor wrote `.bong/handoffs/ticket-<T>-advisor.md`.
-   - `brief_ready` (`subagents` or `single`): start an Advisor subagent (`roles.advisor` model and effort) on `.bong/handoffs/ticket-<T>-advisor-brief.md`. It writes `.bong/handoffs/ticket-<T>-advisor.md`. Wait for it.
+   - `brief_ready` (`subagents` or `single`): start an Advisor subagent on the host model (outside `herdr` mode `roles.advisor` agent, model and effort are not applied) on `.bong/handoffs/ticket-<T>-advisor-brief.md`. It writes `.bong/handoffs/ticket-<T>-advisor.md`. Wait for it.
    - `blocked` or `timeout` (Herdr mode, not answered): `response` holds the pane output (`terminal_output` or `tail`). For `blocked`, read it, ask the user, never approve it blindly. Then run step 2 once more; the second such result sets `human_escalation_required`.
-   - `error` (exit 1, Herdr mode): the Advisor's agent could not be started or prompted; it counts as unanswered. Run step 2 once more, as for `blocked` and `timeout`.
-   - Exit 1 with an `error` message and no `status` (for example Herdr not running, or the pane name in use): nothing was counted. Fix what the message says, or stop and show the user the message.
+   - `error` (exit 1, Herdr mode): the Advisor's agent could not be started or prompted; it counts as unanswered. Run step 2 once more, as for `blocked` and `timeout`. A failed start also carries `"route": "unavailable"` and `"next_action": "ask_user"`: if the retry fails the same way, ask the user; never switch to another harness or model.
+   - Exit 1 with an `error` message and no `status` (for example Herdr not running, or the pane name in use): nothing was counted. Fix what the message says, or stop and show the user the message. With `"route": "unavailable"` (the Advisor's harness cannot run as configured), ask the user as `references/herdr.md` describes; never switch to another harness or model.
    - `already_consulted` (exit 1): one consultation per ticket. Go on with the worker. Use `--force` only when the user asks for a second opinion.
    - `human_escalation_required` true: the Human escalation section.
 4. Once the Advisor has answered (`escalated`, or its file exists): `python3 .bong/scripts/bong_tracker.py ticket-label <T> --add advisor-consulted`, send the worker the Advisor's plan, and go back to the gate (SKILL step 6).

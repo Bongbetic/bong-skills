@@ -35,9 +35,16 @@ All notable changes to bong-skills are listed here. The format follows [Keep a C
 - `tests/evals/triggers.md`, a manual checklist of prompts that should and should not start each skill.
 - `LICENSE`: the pack is licensed under GPL-3.0-or-later.
 - `preflight` has a `tools` row that names each missing tool (Python 3.10 or later, git, the tracker CLI, Herdr in `herdr` mode) with its home page, and warns when Context7 is on but its command is not installed; when a tool is missing, the `remote`, `auth` or `herdr` row that needs it is `skipped` (a missing git skips `remote` and `auth` too).
+- `preflight` prints a `runtime` block: the mode, whether `HERDR_ENV` is `1`, and per role the requested `agent`, `model`, `effort` and `extra_args` and whether they are applied. In `herdr` mode it lists the exact harness flags, any setting the harness has no flag for (`dropped`, such as `effort` on `opencode`) and whether the harness binary is on PATH; in `subagents` and `single` mode every role is marked as running on the host model, and roles naming different harnesses or models give a warning. `bong_herdr.py check` shows the same block.
+- An unavailable harness route (`unknown_harness_settings`, `binary_missing`, `start_failed`) makes `bong_herdr.py` print an error with `"route": "unavailable"` and `"next_action": "ask_user"`, so the Orchestrator asks the user instead of falling back to another harness or model. A worker whose `herdr agent start` could not be confirmed keeps its tracked pane and gets `"reason": "start_unconfirmed"` with `"next_action": "observe_pane"`: the Orchestrator observes the pane first and asks the user only if the agent did not start.
+- In `herdr` mode the `runtime` entry for the orchestrator has a `note`: its settings apply only to an orchestrator started with `bong_herdr.py spawn orchestrator`; the running session keeps its own model.
 
 ### Changed
 
+- `bong_herdr.py spawn` runs only in `runtime.mode` `herdr`; in `subagents` and `single` it is refused with an error naming the mode, because those modes run on the host model and launch no harness.
+- `spawn` fails before splitting a pane, and records nothing, when the role's harness binary is not on PATH. A `spawned` result includes `flags` and `dropped`.
+- No harness flag is guessed: a harness other than `claude`, `codex` or `opencode` with a `model` or `effort` is refused by `spawn`, and by config validation when `runtime.mode` is `herdr`; in `subagents` and `single` mode, where role settings take no effect, `preflight` warns that `herdr` mode would refuse it. With neither it gets only its `extra_args`. Before, its `effort` was dropped silently and its model was passed as `--model`.
+- `bong-orchestrate` no longer says `subagents` mode uses `roles.worker` model and effort; workers run on the host model. `references/herdr.md` lists what gates a launch. The README states that `gate-ticket` records its own failures and the Orchestrator records every other failure with `record-failure`.
 - All six skills are rewritten: shorter text, a `Use when` description, a `bong_flow.py preflight --need 3` first step, and the rules each one must keep.
 - `ticket-close --verified` enforces the project rules in force at the ticket's gate and refuses unless the ticket's checks and review evidence pass for its head commit. A ticket with no code branch needs `--no-evidence "<reason>"`, and the reason goes into the closing comment.
 - Only checks evidence written by `gate-ticket` on a clean worktree counts; a checks file from a direct `run-checks` does not.
@@ -122,6 +129,8 @@ All notable changes to bong-skills are listed here. The format follows [Keep a C
 
 ### Upgrade notes
 
+- In `herdr` mode, a config whose role names a harness other than `claude`, `codex` or `opencode` together with a `model` or `effort` now fails validation (the `config` row of `preflight`). Clear those keys or switch the harness. In `subagents` and `single` mode it is only a `preflight` warning. A disabled Advisor is not checked.
+- Outside `herdr` mode the role `agent`, `model` and `effort` settings were never applied; `preflight` now says so. Use `herdr` mode to run roles on different harnesses or models.
 - All six skills now require script version 3 through `bong_flow.py preflight --need 3`. Run `setup-bong-skills` to upgrade existing projects.
 - Projects set up earlier: run `setup-bong-skills`. Its upgrade path copies the scripts and reference files, runs `ensure-labels`, adds new config keys and never overwrites `docs/rules.md` or `docs/principles.md`.
 - Check commands in `.bong/config.json` under `checks` that use shell syntax must be wrapped in `sh -c '...'`.

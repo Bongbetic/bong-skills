@@ -12,16 +12,17 @@ Q: host question tool, detected value first. C: chat.
 
 ## 2. Runtime (`.bong/config.json`: `runtime`)
 
-- Q: `runtime.mode`: `herdr` (needs `HERDR_ENV=1`), `subagents` or `single`. `herdr` first when `HERDR_ENV` is `1`.
+- Q: `runtime.mode`: `herdr` (needs `HERDR_ENV=1`), `subagents` or `single`. `herdr` first when `HERDR_ENV` is `1`. Write the chosen mode: the template says `herdr`, but a config without `runtime.mode` runs as `subagents`.
+- Tell the user: only `herdr` launches each role's harness with its model and effort. In `subagents` and `single` every role runs on the host agent's own model and the role settings are not applied; `preflight` shows this in its `runtime` block.
 - Q: `runtime.max_parallel_workers`. Default 3.
 
 ## 3. Roles (`.bong/config.json`: `roles`)
 
-Q for each agent and effort (`roles.<role>.agent|effort`), template value first. Model (`roles.<role>.model`): C, free text in chat, no preset; empty writes `""`, the agent's own default.
+Q for each agent and effort (`roles.<role>.agent|effort`), template value first. Model (`roles.<role>.model`): C, free text in chat, no preset; empty writes `""`, the agent's own default. Agents with model and effort flags: `claude`, `codex`, `opencode` (no effort flag; its effort is reported as dropped). Any other Herdr agent kind must leave model and effort empty; in `herdr` mode config validation refuses a model or effort for it, and in other modes `preflight` warns. Outside `herdr` mode still ask and write them (they apply once the mode is `herdr`), and say that until then they take no effect.
 - `orchestrator`: plans, schedules waves, verifies, coordinates review and closes tickets.
 - `worker`: implements one isolated ticket at a time, in its worktree.
 - `researcher`: read-only; gathers code paths and Context7 docs before specs, triage or unfamiliar tickets.
-- `advisor`: opt-in. Q: "No Advisor" (default) or "Use one". No Advisor writes `roles.advisor.enabled` `false` and asks nothing more. Use one writes `true`, then Q for `roles.advisor.agent`: `claude` (template) first, then `codex`, `opencode`; effort (Q); model (C, as above); `trigger_after_failures` (default 3, so it is consulted on failure 4); `max_post_advisor_retries` (default 2). Outside `herdr` a host subagent runs it; `agent` is unused.
+- `advisor`: opt-in. Q: "No Advisor" (default) or "Use one". No Advisor writes `roles.advisor.enabled` `false` and asks nothing more. Use one writes `true`, then Q for `roles.advisor.agent`: `claude` (template) first, then `codex`, `opencode`; effort (Q); model (C, as above); `trigger_after_failures` (default 3, so it is consulted on failure 4); `max_post_advisor_retries` (default 2). Outside `herdr` a host subagent runs it on the host model; `agent`, model and effort are unused.
 ## 4. Seven domains (`docs/rules.md`, one line each)
 
 Mostly C. `none` if a domain does not apply.

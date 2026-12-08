@@ -523,6 +523,77 @@ class TestPreflightTools(FlowRepoTestCase):
         self.assertEqual(rows["tools"], {"name": "tools", "status": "ok", "detail": f"{THIS_PYTHON}, git"})
         self.assertEqual(rows["config"]["status"], "fail")
 
+    def _set_role(self, role: str, **values: Any) -> None:
+        path = self.repo / ".bong" / "config.json"
+        config = json.loads(path.read_text(encoding="utf-8"))
+        config["roles"][role].update(values)
+        path.write_text(json.dumps(config), encoding="utf-8")
+
+    def test_runtime_in_herdr_mode_shows_flags_dropped_effort_and_a_missing_binary(self) -> None:
+        self._set_config("runtime", "mode", "herdr")
+        self._set_role("researcher", agent="opencode", model="sonnet-4", effort="medium")
+        _put_on_path(self, "gh", "herdr", "claude", "opencode")  # codex, the worker's harness, is missing
+        with mock.patch.dict(os.environ, {"HERDR_ENV": "1"}):
+            result = self._cli(["preflight", "--need", "2"])
+        out = self._json(result)
+        self.assertEqual(result.exit_code, 0, "a missing harness binary is reported, not a failed check")
+        runtime = out["runtime"]
+        self.assertEqual((runtime["mode"], runtime["herdr_env"], runtime["role_settings_applied"]), ("herdr", True, True))
+        orchestrator = runtime["roles"]["orchestrator"]
+        self.assertEqual(
+            (orchestrator["flags"], orchestrator["binary_on_path"], orchestrator["route"]), (["--effort", "high"], True, "available")
+        )
+        researcher = runtime["roles"]["researcher"]
+        self.assertEqual((researcher["flags"], researcher["dropped"]), (["-m", "sonnet-4"], ["effort"]))
+        worker = runtime["roles"]["worker"]
+        self.assertEqual(
+            (worker["binary"], worker["binary_on_path"], worker["route"], worker["reason"], worker["applied"]),
+            ("codex", False, "unavailable", "binary_missing", False),
+        )
+        self.assertIn("roles.worker: harness binary 'codex' is not on PATH; Herdr cannot start it", out["warnings"])
+        self.assertIn(
+            "roles.researcher: harness 'opencode' has no flag for effort; effort 'medium' is not applied", out["warnings"]
+        )
+
+    def test_runtime_in_subagents_mode_marks_roles_not_applied_and_warns_on_differing_roles(self) -> None:
+        _put_on_path(self, "gh")
+        out = self._json(self._cli(["preflight", "--need", "2"]))
+        runtime = out["runtime"]
+        self.assertEqual((runtime["mode"], runtime["role_settings_applied"]), ("subagents", False))
+        for name in ("orchestrator", "worker", "researcher"):
+            self.assertEqual((runtime["roles"][name]["applied"], runtime["roles"][name]["runs_on"]), (False, "host"))
+        self.assertFalse(runtime["roles"]["advisor"]["enabled"])
+        warning = (
+            "runtime.mode is 'subagents': every role runs on the host agent's model, so the roles' different "
+            "harnesses (claude, codex) are not applied; use herdr mode to run them, or make the roles match"
+        )
+        self.assertEqual(runtime["warnings"], [warning])
+        self.assertIn(warning, out["warnings"])
+        self.assertEqual(out["status"], "ok")
+
+    def test_unknown_harness_with_a_model_in_herdr_mode_fails_the_config_row_and_has_no_runtime(self) -> None:
+        self._set_config("runtime", "mode", "herdr")
+        self._set_role("worker", agent="gemini", model="gemini-3")
+        _put_on_path(self, "gh", "herdr")
+        with mock.patch.dict(os.environ, {"HERDR_ENV": "1"}):
+            out = self._json(self._cli(["preflight", "--need", "2"]))
+        rows = {c["name"]: c for c in out["checks"]}
+        self.assertEqual(rows["config"]["status"], "fail")
+        self.assertIn("harness 'gemini' has no verified flag mapping for model", rows["config"]["detail"])
+        self.assertIsNone(out["runtime"])
+
+    def test_unknown_harness_with_a_model_in_subagents_mode_is_a_warning(self) -> None:
+        self._set_role("worker", agent="gemini", model="gemini-3")
+        _put_on_path(self, "gh")
+        result = self._cli(["preflight", "--need", "2"])
+        out = self._json(result)
+        self.assertEqual((result.exit_code, out["status"]), (0, "ok"))
+        self.assertEqual({c["name"]: c for c in out["checks"]}["config"]["status"], "ok")
+        warning = next(w for w in out["warnings"] if w.startswith("roles.worker: harness 'gemini'"))
+        self.assertIn("no verified flag mapping for model", warning)
+        self.assertIn("no effect in subagents mode, but herdr mode would refuse it", warning)
+        self.assertIn(warning, out["runtime"]["warnings"])
+
     def test_everything_present_keeps_every_row_as_before(self) -> None:
         self._set_config("runtime", "mode", "herdr")
         _put_on_path(self, "gh", "herdr")

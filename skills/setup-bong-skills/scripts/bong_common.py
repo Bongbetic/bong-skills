@@ -10,6 +10,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 from collections.abc import Callable, Iterator
 from functools import lru_cache
@@ -28,6 +29,19 @@ DEFAULT_STATE_PATH = ".bong/state.json"
 DEFAULT_WORKER_TIMEOUT_MS = 1800000
 CONFIG_PLATFORMS = ("github", "gitea", "gitlab")
 CONFIG_RUNTIME_MODES = ("herdr", "subagents", "single")
+# Verified harness flags per role setting. A harness or setting missing here has no flag: the setting is
+# reported as dropped (known harness) or refused (unknown harness), never guessed.
+HARNESS_ADAPTERS: dict[str, dict[str, Callable[[str], list[str]]]] = {
+    "claude": {"model": lambda v: ["--model", v], "effort": lambda v: ["--effort", v]},
+    "codex": {"model": lambda v: ["-m", v], "effort": lambda v: ["-c", f"model_reasoning_effort={v}"]},
+    "opencode": {"model": lambda v: ["-m", v]},
+}
+# Machine-readable fields of an unavailable route: the orchestrator asks the user, never substitutes.
+ROUTE_NEXT_ACTION = "ask_user"
+ROUTE_ASK_HINT = (
+    "No other harness or model is substituted. Ask the user how to proceed; record the question and "
+    "answer with bong_flow.py decision-open and decision-answer."
+)
 _ID_PATTERN = re.compile(r"#?[0-9]+")
 
 EXCLUSIVE_GROUPS: dict[str, tuple[str, ...]] = {
@@ -530,6 +544,206 @@ def _check_min_int(section: dict[str, Any], dotted: str, minimum: int, problems:
         problems.append(f"{dotted} must be an integer >= {minimum} (got {value!r})")
 
 
+def runtime_mode(config: dict[str, Any]) -> str:
+    """Normalised runtime.mode: herdr, subagents or single. A missing mode means subagents, as in validate_config."""
+    raw = (config.get("runtime") or {}).get("mode", "subagents")
+    mode = raw.lower() if isinstance(raw, str) else None
+    if mode not in CONFIG_RUNTIME_MODES:
+        raise ValueError(f"runtime.mode must be one of {', '.join(CONFIG_RUNTIME_MODES)} (got {raw!r})")
+    return mode
+
+
+class RouteUnavailableError(RuntimeError):
+    """A role's harness cannot run as configured. The orchestrator asks the user; nothing is substituted."""
+
+    def __init__(
+        self,
+        message: str,
+        reason: str,
+        role: str = "",
+        next_action: str = ROUTE_NEXT_ACTION,
+        hint: str = ROUTE_ASK_HINT,
+    ) -> None:
+        super().__init__(message)
+        self.reason = reason
+        self.role = role
+        self.next_action = next_action
+        self.hint = hint
+
+    def payload(self) -> dict[str, Any]:
+        return {
+            "error": str(self),
+            "route": "unavailable",
+            "reason": self.reason,
+            "role": self.role,
+            "next_action": self.next_action,
+            "hint": self.hint,
+        }
+
+
+def _is_set(value: Any) -> bool:
+    """A role setting counts as set when it is not None and not blank; "" means the harness default."""
+    return value is not None and bool(str(value).strip())
+
+
+def _unmapped_settings(role: dict[str, Any]) -> list[str]:
+    """model/effort set on a role whose agent has no verified flag mapping (empty for a mapped agent)."""
+    if str(role.get("agent") or "").strip().lower() in HARNESS_ADAPTERS:
+        return []
+    return [setting for setting in ("model", "effort") if _is_set(role.get(setting))]
+
+
+def _unmapped_message(role: str, kind: str, unmapped: list[str]) -> str:
+    settings = " and ".join(unmapped)
+    return (
+        f"roles.{role}: harness {kind!r} has no verified flag mapping for {settings}; clear "
+        f"{' and '.join(f'roles.{role}.{s}' for s in unmapped)} (extra_args are passed as given) "
+        f"or use one of {', '.join(HARNESS_ADAPTERS)}"
+    )
+
+
+def harness_flags(
+    kind: str,
+    model: Any = None,
+    effort: Any = None,
+    extra_args: Any = None,
+) -> tuple[list[str], list[str], list[str]]:
+    """(flags, dropped, unmapped) for a harness kind.
+
+    dropped: settings a known harness has no flag for. unmapped: settings given to a harness with no verified
+    mapping. Neither is ever turned into a guessed flag. Raises ValueError on a malformed effort or extra_args.
+    """
+    if effort is not None and not isinstance(effort, str):
+        raise ValueError(f"effort must be a string (got {effort!r})")
+    if extra_args is not None:
+        if not isinstance(extra_args, list) or not all(isinstance(item, str) for item in extra_args):
+            raise ValueError(f"extra_args must be a list of strings (got {extra_args!r})")
+    adapter = HARNESS_ADAPTERS.get((kind or "").strip().lower())
+    flags: list[str] = []
+    dropped: list[str] = []
+    unmapped: list[str] = []
+    for setting, value in (("model", model), ("effort", effort)):
+        if not _is_set(value):
+            continue
+        if adapter is None:
+            unmapped.append(setting)
+        elif setting in adapter:
+            flags.extend(adapter[setting](str(value)))
+        else:
+            dropped.append(setting)
+    flags.extend(item for item in extra_args or [] if item.strip())
+    return flags, dropped, unmapped
+
+
+def harness_on_path(binary: str) -> bool:
+    """True when the harness executable is on PATH. herdr agent start --kind names the canonical executable."""
+    return bool(binary) and shutil.which(binary) is not None
+
+
+def harness_route(role: str, role_cfg: dict[str, Any]) -> dict[str, Any]:
+    """What Herdr mode would run for a role: binary, flags, dropped settings, and whether the route is available.
+
+    An unavailable route carries reason (unknown_harness_settings or binary_missing) and error.
+    """
+    kind = str(role_cfg.get("agent") or "").strip()
+    binary = kind.lower()
+    flags, dropped, unmapped = harness_flags(
+        kind, role_cfg.get("model"), role_cfg.get("effort"), role_cfg.get("extra_args")
+    )
+    route: dict[str, Any] = {
+        "binary": binary,
+        "binary_on_path": harness_on_path(binary),
+        "flags": flags,
+        "dropped": dropped,
+        "route": "available",
+    }
+    if unmapped:
+        route.update(route="unavailable", reason="unknown_harness_settings", error=_unmapped_message(role, kind, unmapped))
+    elif not route["binary_on_path"]:
+        route.update(
+            route="unavailable",
+            reason="binary_missing",
+            error=f"roles.{role}: harness binary {binary!r} is not on PATH; Herdr cannot start it",
+        )
+    return route
+
+
+def _advisor_off(name: str, role: dict[str, Any]) -> bool:
+    return name == "advisor" and role.get("enabled") is not True
+
+
+def resolve_runtime(config: dict[str, Any]) -> dict[str, Any]:
+    """What each configured role requests and what takes effect in the configured runtime mode.
+
+    Only herdr mode launches a harness and applies agent/model/effort/extra_args. In subagents and single
+    mode every role runs on the host agent's own model.
+    """
+    mode = runtime_mode(config)
+    applied = mode == "herdr"
+    roles = config.get("roles") if isinstance(config.get("roles"), dict) else {}
+    out: dict[str, Any] = {}
+    warnings: list[str] = []
+    active: list[dict[str, Any]] = []
+    for name, role in roles.items():
+        if not isinstance(role, dict):
+            continue
+        requested = {
+            "agent": role.get("agent", ""),
+            "model": role.get("model", ""),
+            "effort": role.get("effort", ""),
+            "extra_args": role.get("extra_args", []),
+        }
+        if _advisor_off(name, role):
+            out[name] = {**requested, "enabled": False, "applied": False, "note": "the Advisor is off"}
+            continue
+        active.append(role)
+        if not applied:
+            out[name] = {
+                **requested,
+                "applied": False,
+                "runs_on": "host",
+                "note": f"runs on the host agent's model; agent, model, effort and extra_args are not applied in {mode} mode",
+            }
+            if unmapped := _unmapped_settings(role):
+                warnings.append(
+                    f"{_unmapped_message(name, str(role.get('agent')).strip(), unmapped)}; no effect in {mode} mode, "
+                    "but herdr mode would refuse it (config validation and spawn)"
+                )
+            continue
+        route = harness_route(name, role)
+        out[name] = {**requested, "applied": route["route"] == "available", "runs_on": "harness", **route}
+        if name == "orchestrator":
+            out[name]["note"] = (
+                "applies only to an orchestrator started with bong_herdr.py spawn orchestrator; "
+                "the running session keeps its own model"
+            )
+        for setting in route["dropped"]:
+            warnings.append(
+                f"roles.{name}: harness {requested['agent']!r} has no flag for {setting}; "
+                f"{setting} {requested[setting]!r} is not applied"
+            )
+        if route["route"] == "unavailable":
+            warnings.append(route["error"])
+    if not applied:
+        agents = sorted({str(role.get("agent") or "").strip().lower() for role in active})
+        models = sorted({str(role.get("model") or "").strip() or "(default)" for role in active})
+        differ = [
+            f"{label} ({', '.join(values)})" for label, values in (("harnesses", agents), ("models", models)) if len(values) > 1
+        ]
+        if differ:
+            warnings.append(
+                f"runtime.mode is {mode!r}: every role runs on the host agent's model, so the roles' different "
+                f"{' and '.join(differ)} are not applied; use herdr mode to run them, or make the roles match"
+            )
+    return {
+        "mode": mode,
+        "herdr_env": os.environ.get("HERDR_ENV", "") == "1",
+        "role_settings_applied": applied,
+        "roles": out,
+        "warnings": warnings,
+    }
+
+
 def validate_config(config: Any) -> None:
     """Raise one ValueError that lists every problem found in a config dict.
 
@@ -566,6 +780,9 @@ def validate_config(config: Any) -> None:
             problems.append(f"checks.{check_name} must be a command string or null (got {check_cmd!r})")
 
     runtime = _optional_object(config, "runtime", problems)
+    # Unknown-harness model/effort is refused only in herdr mode; elsewhere it has no effect and
+    # resolve_runtime warns instead.
+    herdr_mode = isinstance(runtime.get("mode"), str) and runtime["mode"].lower() == "herdr"
     if "mode" in runtime:
         mode = runtime["mode"]
         normalized_mode = mode.lower() if isinstance(mode, str) else None
@@ -588,11 +805,13 @@ def validate_config(config: Any) -> None:
             extra_args = role["extra_args"]
             if not isinstance(extra_args, list) or not all(isinstance(item, str) for item in extra_args):
                 problems.append(f"roles.{name}.extra_args must be a list of strings (got {extra_args!r})")
-        if name == "advisor" and role.get("enabled") is not True:
+        if _advisor_off(name, role):
             continue  # The advisor needs an agent only when it is enabled.
         agent = role.get("agent")
         if not isinstance(agent, str) or not agent.strip():
             problems.append(f"roles.{name}.agent must be a non-empty string")
+        elif herdr_mode and (unmapped := _unmapped_settings(role)):
+            problems.append(_unmapped_message(name, agent.strip(), unmapped))
 
     advisor = roles.get("advisor")
     if isinstance(advisor, dict):

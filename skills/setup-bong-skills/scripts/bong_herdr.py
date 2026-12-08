@@ -20,19 +20,23 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from bong_common import (
-    CONFIG_RUNTIME_MODES,
     DEFAULT_CONFIG_PATH,
     DEFAULT_STATE_PATH,
     DEFAULT_WORKER_TIMEOUT_MS,
+    RouteUnavailableError,
     _state_lock,
     add_common_args,
     emit,
     error_detail,
     find_repo_root,
+    harness_flags,
+    harness_route,
     load_config,
     load_state,
     resolve_repo_path,
+    resolve_runtime,
     run_cmd,
+    runtime_mode,
     save_state,
     update_state,
     validate_id,
@@ -46,8 +50,29 @@ MAX_UNANSWERED_ADVISOR_ATTEMPTS = 2
 _TIMEOUT_WORD = re.compile(r"\btimeout\b|timed out", re.IGNORECASE)
 
 
-class HerdrStartError(RuntimeError):
-    """herdr agent start failed after the pane was split. The message says whether the pane was closed."""
+class HerdrStartError(RouteUnavailableError):
+    """herdr agent start failed after the pane was split.
+
+    start_failed (next_action ask_user): the pane was closed, or closing it failed; the message says which.
+    start_unconfirmed (next_action observe_pane): a worker's start could not be confirmed and its pane is kept
+    and tracked; observe it before asking the user.
+    """
+
+    def __init__(self, message: str, role: str = "", kept_pane: str = "") -> None:
+        if kept_pane:
+            super().__init__(
+                message,
+                "start_unconfirmed",
+                role,
+                next_action="observe_pane",
+                hint=(
+                    f"The pane is kept and tracked. Run bong_herdr.py observe {kept_pane} to read it without "
+                    "sending input; ask the user only if the agent did not start. No other harness or model is "
+                    "substituted."
+                ),
+            )
+        else:
+            super().__init__(message, "start_failed", role)
 
 
 class HerdrPromptError(RuntimeError):
@@ -64,35 +89,18 @@ def build_agent_args(
     effort: str | None = None,
     extra_args: list[str] | None = None,
 ) -> list[str]:
-    """Translate role (kind, model, effort, extra_args) into CLI flags."""
-    if effort is not None and not isinstance(effort, str):
-        raise ValueError(f"effort must be a string (got {effort!r})")
-    if extra_args is not None:
-        if not isinstance(extra_args, list) or not all(isinstance(item, str) for item in extra_args):
-            raise ValueError(f"extra_args must be a list of strings (got {extra_args!r})")
-    k = (kind or "").strip().lower()
-    args: list[str] = []
-    if k == "claude":
-        if model:
-            args.extend(["--model", str(model)])
-        if effort:
-            args.extend(["--effort", str(effort)])
-    elif k == "codex":
-        if model:
-            args.extend(["-m", str(model)])
-        if effort:
-            args.extend(["-c", f"model_reasoning_effort={effort}"])
-    elif k == "opencode":
-        if model:
-            args.extend(["-m", str(model)])
-    else:
-        if model:
-            args.extend(["--model", str(model)])
+    """Translate role (kind, model, effort, extra_args) into CLI flags.
 
-    for item in extra_args or []:
-        if str(item).strip():
-            args.append(str(item))
-    return args
+    A setting the harness has no flag for is left out (harness_route reports it as dropped). An unknown kind
+    with a model or effort raises ValueError: there is no verified flag to guess.
+    """
+    flags, _dropped, unmapped = harness_flags(kind, model, effort, extra_args)
+    if unmapped:
+        raise ValueError(
+            f"harness {kind!r} has no verified flag mapping for {' and '.join(unmapped)}; "
+            "only extra_args are passed to it"
+        )
+    return flags
 
 
 def _parse_json_output(stdout: str) -> dict[str, Any]:
@@ -201,15 +209,6 @@ def _advisor_thresholds(config: dict[str, Any]) -> tuple[int, int]:
 def advisor_enabled(config: dict[str, Any]) -> bool:
     """The only reader of roles.advisor.enabled. Only JSON true enables it; a missing key, "true" or 1 do not."""
     return _advisor_cfg(config).get("enabled", False) is True
-
-
-def runtime_mode(config: dict[str, Any]) -> str:
-    """Normalised runtime.mode: herdr, subagents or single. A missing mode means subagents, as in validate_config."""
-    raw = (config.get("runtime") or {}).get("mode", "subagents")
-    mode = raw.lower() if isinstance(raw, str) else None
-    if mode not in CONFIG_RUNTIME_MODES:
-        raise ValueError(f"runtime.mode must be one of {', '.join(CONFIG_RUNTIME_MODES)} (got {raw!r})")
-    return mode
 
 
 def worker_timeout_ms(config: dict[str, Any], timeout_ms: int | None = None) -> int:
@@ -358,9 +357,19 @@ def spawn_agent_pane(
     state_path: str = DEFAULT_STATE_PATH,
     repo_root: Path | None = None,
 ) -> dict[str, Any]:
-    """Spawn (or reuse) a Herdr sibling pane running the configured role agent."""
+    """Spawn (or reuse) a Herdr sibling pane running the configured role agent.
+
+    Only in runtime.mode herdr: other modes run on the host model and never launch a harness. An unavailable
+    route (unknown harness with model/effort, harness binary not on PATH) raises RouteUnavailableError before
+    any pane is split or state is written; no other harness or model is substituted.
+    """
     root = repo_root or find_repo_root()
     mode = runtime_mode(config)
+    if mode != "herdr":
+        raise RuntimeError(
+            f"spawn runs only in runtime.mode 'herdr' (runtime.mode is {mode!r}); in {mode!r} mode the work runs "
+            "on the host agent's model and no harness is launched."
+        )
     check_herdr_env(root, mode)
     role_cfg = _resolve_role_config(config, role)
     if role == "advisor" and not advisor_enabled(config):
@@ -371,12 +380,10 @@ def spawn_agent_pane(
     kind = str(role_cfg.get("agent", "")).strip()
     if not kind:
         raise ValueError(f"Role '{role}' missing 'agent' kind in config.roles.")
-    agent_flags = build_agent_args(
-        kind=kind,
-        model=role_cfg.get("model"),
-        effort=role_cfg.get("effort"),
-        extra_args=role_cfg.get("extra_args"),
-    )
+    route = harness_route(role, role_cfg)
+    if route.get("reason") == "unknown_harness_settings":
+        raise RouteUnavailableError(route["error"], route["reason"], role)
+    agent_flags = route["flags"]
 
     lock_path = resolve_repo_path(state_path, root).with_suffix(".lock")
     with _state_lock(lock_path):
@@ -418,6 +425,9 @@ def spawn_agent_pane(
                         "cwd": existing.get("cwd", str(target_cwd)),
                     }
 
+        if route["route"] == "unavailable":  # binary_missing: checked here so a live tracked pane is still reused.
+            raise RouteUnavailableError(route["error"], route["reason"], role)
+
         caller_pane = os.environ.get("HERDR_PANE_ID", "")
         pane_target = ["--pane", caller_pane] if caller_pane else ["--current"]
         layout_proc = run_cmd(["herdr", "pane", "layout", *pane_target], cwd=root, check=False)
@@ -457,11 +467,15 @@ def spawn_agent_pane(
         except (OSError, RuntimeError) as exc:
             if role == "worker":
                 raise HerdrStartError(
-                    f"Could not confirm start of {agent_name!r} in pane {pane_id}: {exc}. Observe the tracked pane."
+                    f"Could not confirm start of {agent_name!r} in pane {pane_id}: {exc}. Observe the tracked pane.",
+                    role,
+                    kept_pane=agent_name,
                 ) from exc
             close_error = _close_pane(pane_id, root)
             closed = "closed: yes" if not close_error else f"closed: no, {close_error}"
-            raise HerdrStartError(f"herdr agent start failed for {agent_name!r} (pane {pane_id} {closed}): {exc}") from exc
+            raise HerdrStartError(
+                f"herdr agent start failed for {agent_name!r} (pane {pane_id} {closed}): {exc}", role
+            ) from exc
 
         if role == "worker" and not record.get("terminal_id"):
             try:
@@ -484,6 +498,8 @@ def spawn_agent_pane(
         "pane_id": pane_id,
         "direction": direction,
         "cwd": str(target_cwd),
+        "flags": agent_flags,
+        "dropped": route["dropped"],
     }
 
 
@@ -869,7 +885,8 @@ def _consult_herdr_advisor(
     try:
         spawn_info = spawn_agent_pane(config, "advisor", name="advisor", cwd=root, state_path=state_path, repo_root=root)
     except HerdrStartError as exc:
-        return _error_result(key, mode, exc, paths), False
+        route = {k: v for k, v in exc.payload().items() if k in ("route", "reason", "next_action")}
+        return {**_error_result(key, mode, exc, paths), **route}, False
     prompt = _herdr_consult_prompt(key, entry, brief_path, out_handoff)
     try:
         ask_res = ask_agent_pane("advisor", prompt, handoff_path=out_handoff, timeout_ms=wait_ms, repo_root=root)
@@ -1093,9 +1110,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--state", default=DEFAULT_STATE_PATH, help="Path to .bong/state.json")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    sub.add_parser("check", help="Check HERDR_ENV=1 and Herdr session status")
+    sub.add_parser("check", help="Check HERDR_ENV=1 and Herdr session status; with a config, show the resolved runtime")
 
-    p_spawn = sub.add_parser("spawn", help="Spawn or reuse a Herdr sibling pane for a configured role")
+    p_spawn = sub.add_parser("spawn", help="Spawn or reuse a Herdr sibling pane for a configured role (herdr mode only)")
     p_spawn.add_argument("role", choices=["orchestrator", "worker", "researcher", "advisor"])
     p_spawn.add_argument("--name", default=None, help="Unique Herdr agent name (defaults to role)")
     p_spawn.add_argument("--cwd", default=None, help="Working directory for the pane")
@@ -1165,6 +1182,8 @@ def main(argv: list[str] | None = None) -> int:
             config_file = resolve_repo_path(args.config, repo_root)
             config = load_config(args.config, repo_root=repo_root) if config_file.exists() else None
             out = check_runtime(config, repo_root)
+            if config is not None:
+                out["runtime"] = resolve_runtime(config)
         elif args.command == "status":
             out = load_state(args.state, repo_root)
         elif args.command == "reset-failures":
@@ -1242,6 +1261,9 @@ def main(argv: list[str] | None = None) -> int:
             or (args.command in {"spawn", "ask"} and out.get("status") in {"failed", "unknown"})
         )
         return 1 if failed_status else 0
+    except RouteUnavailableError as exc:
+        print(json.dumps(exc.payload()), file=sys.stderr)
+        return 1
     except Exception as exc:
         print(json.dumps({"error": str(exc)}), file=sys.stderr)
         return 1

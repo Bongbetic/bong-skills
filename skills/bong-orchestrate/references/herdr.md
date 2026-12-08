@@ -9,6 +9,16 @@ python3 .bong/scripts/bong_herdr.py ask worker-<T> --cwd <worktree_path> --promp
 
 `<handoff_path>` is the `handoff_path` that `start-ticket` returned; it is absolute, so the worker's own working directory does not matter.
 
+What gates a launch. `spawn` starts a harness only when all of these hold; otherwise it exits `1` before any pane is split or recorded:
+- `runtime.mode` is `herdr`. In `subagents` and `single` mode `spawn` is refused: the work runs on the host model and no harness is launched.
+- `HERDR_ENV` is `1`, and the role is configured (the Advisor only when `roles.advisor.enabled` is `true`).
+- The role's `agent` has a verified flag mapping for any `model` or `effort` it sets: `claude`, `codex`, `opencode`. Any other harness may set only `extra_args` (config validation refuses the rest in `herdr` mode).
+- The `agent` binary is on PATH (`herdr agent start --kind` runs the executable of that name).
+
+`preflight` prints a `runtime` block: per role, the exact `flags` `spawn` passes, any `dropped` setting (for example `effort` on `opencode`, which has no effort flag) and `binary_on_path`. A `spawned` result repeats `flags` and `dropped`. The orchestrator entry is only what `spawn orchestrator` would run; your running session keeps its own model.
+
+Unavailable route: the error JSON has `"route": "unavailable"`, a `reason` (`unknown_harness_settings`, `binary_missing` or `start_failed`) and `"next_action": "ask_user"`. Never substitute another harness or model. `start_unconfirmed` (a worker whose start could not be confirmed; its pane is kept and tracked) has `"next_action": "observe_pane"`: run `observe worker-<T>` first and ask the user only if the agent did not start. Record the question and the answer with `decision-open` and `decision-answer` (`.bong/refs/human-decisions.md`), key `route-<T>`, revision `<reason>-<role>`.
+
 - One pane name per ticket: `worker-<T>`. `spawn` records the pane before starting the agent. A matching live worker is `reused`; mismatched identities and uncertain lookups leave the tracked pane alone.
 - Run a wave's `ask` calls at the same time when the host allows.
 - After a restart, timeout or uncertain start, run `python3 .bong/scripts/bong_herdr.py observe worker-<T> --cwd <worktree_path>`. It reads the tracked worker without sending input. Repeating `ask` observes a recorded attempt.
