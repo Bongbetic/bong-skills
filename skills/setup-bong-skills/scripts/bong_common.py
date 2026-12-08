@@ -204,9 +204,10 @@ def run_cmd(
 
 # Lines that open a help text, matched against a whole stripped line. Usage also takes a tail after its colon.
 _HELP_HEADING_RE = re.compile(
-    r"(?:usage(?::.*)?|flags:?|inherited flags|options:?|commands:?|available commands:|global flags:)",
+    r"(?:usage(?::.*)?|flags:?|inherited flags|options:?|commands:?|available commands:|global flags:|name:?)",
     re.IGNORECASE,
 )
+_ERROR_WORD_RE = re.compile(r"\berror\b", re.IGNORECASE)
 
 
 def error_detail(proc: subprocess.CompletedProcess[str]) -> str:
@@ -214,31 +215,55 @@ def error_detail(proc: subprocess.CompletedProcess[str]) -> str:
 
     Some CLIs print their help after an error, and some print it before the error. Output with no help heading
     is returned whole, so git and check output keep every line. Otherwise the first paragraph before the first
-    heading is returned, or the last paragraph of the output when that first paragraph is empty.
+    heading is returned. When that paragraph does not contain the word error, the first later paragraph before
+    the heading that does is added below it on a new line. When nothing precedes the first heading, the last
+    paragraph that contains the word error is returned; when none does, the last paragraph of the output is
+    returned.
     """
     text = (proc.stderr or proc.stdout or "").strip()
     lines = text.splitlines()
     heading = next((i for i, line in enumerate(lines) if _HELP_HEADING_RE.fullmatch(line.strip())), None)
     if heading is None:
         return text
-    return _first_paragraph(lines[:heading]) or _last_paragraph(lines)
+    before = _paragraphs(lines[:heading])
+    if before:
+        return _first_and_error(before)
+    return _last_error_paragraph(_paragraphs(lines))
 
 
-def _first_paragraph(lines: list[str]) -> str:
-    """The lines before the first blank line, stripped."""
-    paragraph: list[str] = []
-    for line in lines:
-        if not line.strip():
-            break
-        paragraph.append(line)
-    return "\n".join(paragraph).strip()
+def _paragraphs(lines: list[str]) -> list[str]:
+    """The blank-line separated paragraphs of lines, each stripped, with no empty paragraph."""
+    paragraphs: list[str] = []
+    current: list[str] = []
+    for line in lines + [""]:
+        if line.strip():
+            current.append(line)
+        elif current:
+            paragraphs.append("\n".join(current).strip())
+            current = []
+    return paragraphs
 
 
-def _last_paragraph(lines: list[str]) -> str:
-    """The lines after the last blank line, stripped; all the lines when there is no blank line."""
-    blank_lines = [i for i, line in enumerate(lines) if not line.strip()]
-    start = blank_lines[-1] + 1 if blank_lines else 0
-    return "\n".join(lines[start:]).strip()
+def _first_and_error(paragraphs: list[str]) -> str:
+    """The first paragraph, with the first later paragraph that contains the word error added on a new line.
+
+    A first paragraph that contains the word error is returned alone, so no paragraph is repeated.
+    """
+    first = paragraphs[0]
+    if _ERROR_WORD_RE.search(first):
+        return first
+    for later in paragraphs[1:]:
+        if _ERROR_WORD_RE.search(later):
+            return f"{first}\n{later}"
+    return first
+
+
+def _last_error_paragraph(paragraphs: list[str]) -> str:
+    """The last paragraph that contains the word error, or the last paragraph when none does."""
+    for paragraph in reversed(paragraphs):
+        if _ERROR_WORD_RE.search(paragraph):
+            return paragraph
+    return paragraphs[-1]
 
 
 def normalize_remote_url(url: str) -> str:

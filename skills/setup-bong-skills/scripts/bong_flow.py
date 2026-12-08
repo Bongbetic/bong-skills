@@ -1286,8 +1286,9 @@ def close_wave(
         closed.append(ticket)
         if close_result.get("labels") == "failed":
             label_error = _one_line(close_result.get("labels_error", ""))
+            fix = f"remove them with: python3 .bong/scripts/bong_tracker.py ticket-label {ticket} --remove in-review"
             close_errors.append(
-                {"ticket": ticket, "error": f"closed, but its state labels were not removed: {label_error}"}
+                {"ticket": ticket, "error": f"closed, but its state labels were not removed: {label_error}; {fix}"}
             )
         cleanup_error = _cleanup_closed(repo_root, parent, ticket, state_path)
         if cleanup_error:

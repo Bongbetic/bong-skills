@@ -867,6 +867,42 @@ class TestErrorDetail(unittest.TestCase):
         self.assertTrue(message.endswith("\nspecify only one of --comments or --json"), message)
         self.assertNotIn("USAGE", message)
 
+    def test_usage_first_then_an_error_paragraph_returns_the_error(self) -> None:
+        stderr = "Usage: tool [flags]\n\nFlags:\n  -h\n\nError: bad thing\n\nRun 'tool --help' for usage."
+        self.assertEqual(bong_common.error_detail(self.proc(stderr=stderr)), "Error: bad thing")
+
+    def test_name_heading_starts_the_help_and_the_decisive_line_is_kept(self) -> None:
+        stderr = "NAME:\n   tea issues - list\n\nUSAGE:\n   tea issues [flags]\n\nflag provided but not defined: -x"
+        self.assertEqual(bong_common.error_detail(self.proc(stderr=stderr)), "flag provided but not defined: -x")
+
+    def test_error_paragraph_follows_the_first_paragraph_on_a_new_line(self) -> None:
+        stderr = "warning: config is old\n\nError: unknown flag: --x\n\nUsage:\n  tool cmd"
+        self.assertEqual(
+            bong_common.error_detail(self.proc(stderr=stderr)),
+            "warning: config is old\nError: unknown flag: --x",
+        )
+
+    def test_error_description_after_the_first_paragraph_is_added_below_it(self) -> None:
+        stderr = (
+            "specify only one of --a or --b\n\nThis command exits with an error if the issue is missing.\n\n"
+            "USAGE\n  tool view"
+        )
+        self.assertEqual(
+            bong_common.error_detail(self.proc(stderr=stderr)),
+            "specify only one of --a or --b\nThis command exits with an error if the issue is missing.",
+        )
+
+    def test_first_paragraph_with_the_word_error_is_returned_alone(self) -> None:
+        stderr = "Error: unknown flag: --x\n\nThis error is printed twice.\n\nUsage:\n  tool cmd"
+        self.assertEqual(bong_common.error_detail(self.proc(stderr=stderr)), "Error: unknown flag: --x")
+
+    def test_incorrect_usage_line_before_the_help_is_kept(self) -> None:
+        stderr = "Incorrect Usage: flag provided but not defined: -x\n\nNAME:\n   tea issues - list\n\nUSAGE:\n   tea issues"
+        self.assertEqual(
+            bong_common.error_detail(self.proc(stderr=stderr)),
+            "Incorrect Usage: flag provided but not defined: -x",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

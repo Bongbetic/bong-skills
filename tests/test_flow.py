@@ -1406,7 +1406,8 @@ class TestCloseWave(FlowRepoTestCase):
                 {
                     "ticket": 515,
                     "error": "closed, but its state labels were not removed: "
-                    "Command failed (1): gh issue edit 515 label edit refused",
+                    "Command failed (1): gh issue edit 515 label edit refused; "
+                    "remove them with: python3 .bong/scripts/bong_tracker.py ticket-label 515 --remove in-review",
                 }
             ],
         )
