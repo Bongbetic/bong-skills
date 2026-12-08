@@ -854,6 +854,96 @@ def resolve_runtime(config: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+# Review depth. A ticket is reviewed at standard depth unless its issue body declares
+# 'Review depth: deep (<lens>, ...)' or config review.deep_paths matches its Touches; deep adds specialist lenses.
+REVIEW_LENSES = ("security", "data", "api", "money")
+_REVIEW_DEPTH_RE = re.compile(r"^[ \t]*(?:-[ \t]*)?Review depth:[ \t]*(.*?)[ \t]*$", re.IGNORECASE | re.MULTILINE)
+_DEEP_VALUE_RE = re.compile(r"deep[ \t]*\((.*)\)", re.IGNORECASE)
+_LENS_ITEM = re.compile(r"([a-z]+) (ok|fail)")
+_DEPTH_FORMAT = f"'standard' or 'deep (<lens>, ...)' with lenses from {', '.join(REVIEW_LENSES)}"
+
+
+def ordered_lenses(lenses: Any) -> list[str]:
+    """The known lenses among lenses, once each, in REVIEW_LENSES order."""
+    chosen = set(lenses)
+    return [lens for lens in REVIEW_LENSES if lens in chosen]
+
+
+def parse_review_depth_value(value: str) -> tuple[list[str], str]:
+    """The lenses a 'Review depth:' value names and '', or [] and why the value cannot be read.
+
+    'standard' names no lens. 'deep (security, data)' names those lenses; deep needs at least one known lens.
+    """
+    text = value.strip().strip("`").strip()
+    if text.lower() == "standard":
+        return [], ""
+    if text.lower() == "deep":
+        return [], f"Review depth deep names no lens; write {_DEPTH_FORMAT}"
+    match = _DEEP_VALUE_RE.fullmatch(text)
+    if match is None:
+        return [], f"Review depth {text!r} cannot be read; write {_DEPTH_FORMAT}"
+    names = [item.strip().lower() for item in match.group(1).split(",") if item.strip()]
+    if not names:
+        return [], f"Review depth deep names no lens; write {_DEPTH_FORMAT}"
+    unknown = [name for name in names if name not in REVIEW_LENSES]
+    if unknown:
+        return [], f"Review depth names unknown lens(es) {', '.join(unknown)}; use {', '.join(REVIEW_LENSES)}"
+    return ordered_lenses(names), ""
+
+
+def parse_review_depth(body: str) -> tuple[list[str], str]:
+    """The lenses declared on a body's 'Review depth:' line outside fenced blocks, and '' or the reason it is bad.
+
+    No line means standard: no lens and no error. More than one line is an error.
+    """
+    masked = "\n".join(masked_lines(body.splitlines()))
+    found = list(_REVIEW_DEPTH_RE.finditer(masked))
+    if not found:
+        return [], ""
+    if len(found) > 1:
+        return [], "the ticket has more than one 'Review depth:' line; keep one"
+    return parse_review_depth_value(found[0].group(1))
+
+
+def review_floor_lenses(config: dict[str, Any], touches: list[str] | tuple[str, ...]) -> list[str]:
+    """Lenses config review.deep_paths adds to a ticket: those of each entry whose paths overlap its Touches."""
+    review = config.get("review") if isinstance(config, dict) else None
+    entries = review.get("deep_paths") if isinstance(review, dict) else None
+    found: list[str] = []
+    for entry in entries if isinstance(entries, list) else ():
+        paths = entry.get("paths") if isinstance(entry, dict) else None
+        lenses = entry.get("lenses") if isinstance(entry, dict) else None
+        if not isinstance(paths, list) or not isinstance(lenses, list):
+            continue
+        if any(isinstance(glob, str) and patterns_overlap(glob, touch) for glob in paths for touch in touches):
+            found.extend(lenses)
+    return ordered_lenses(found)
+
+
+def _check_deep_paths(entries: Any, problems: list[str]) -> None:
+    """Problems of review.deep_paths: a list of {"paths": [<glob>, ...], "lenses": [<lens>, ...]} objects."""
+    if not isinstance(entries, list):
+        problems.append('review.deep_paths must be a list of {"paths": [...], "lenses": [...]} objects')
+        return
+    for index, entry in enumerate(entries):
+        where = f"review.deep_paths[{index}]"
+        if not isinstance(entry, dict):
+            problems.append(f"{where} must be an object")
+            continue
+        paths = entry.get("paths")
+        if not isinstance(paths, list) or not paths or not all(isinstance(p, str) and p.strip() for p in paths):
+            problems.append(f"{where}.paths must be a non-empty list of globs")
+        else:
+            problems.extend(f"{where}.paths entry {p!r} matches no path" for p in paths if matches_no_path(p))
+        lenses = entry.get("lenses")
+        if not isinstance(lenses, list) or not lenses or not all(isinstance(lens, str) for lens in lenses):
+            problems.append(f"{where}.lenses must be a non-empty list of lenses ({', '.join(REVIEW_LENSES)})")
+        elif unknown := [lens for lens in lenses if lens not in REVIEW_LENSES]:
+            problems.append(
+                f"{where}.lenses names unknown lens(es) {', '.join(unknown)}; use {', '.join(REVIEW_LENSES)}"
+            )
+
+
 def validate_config(config: Any) -> None:
     """Raise one ValueError that lists every problem found in a config dict.
 
@@ -927,6 +1017,10 @@ def validate_config(config: Any) -> None:
     if isinstance(advisor, dict):
         _check_min_int(advisor, "roles.advisor.trigger_after_failures", 1, problems)
         _check_min_int(advisor, "roles.advisor.max_post_advisor_retries", 0, problems)
+
+    review = _optional_object(config, "review", problems)
+    if "deep_paths" in review:
+        _check_deep_paths(review["deep_paths"], problems)
 
     if problems:
         raise ValueError("invalid config: " + "; ".join(problems))
@@ -1032,6 +1126,54 @@ def parse_review_evidence(text: str) -> dict[str, Any]:
     return {"verdict": verdict, "head": head, "rules": rules, "context": context, "problems": problems}
 
 
+def parse_review_lenses(text: str) -> tuple[dict[str, str] | None, list[str]]:
+    """Lens to "ok"/"fail" from the 'Lenses:' line of a deep review, and its problems.
+
+    The line follows the header: it is the fifth non-empty line after a 'Context:' line, else the fourth (legacy
+    evidence without a Context line). None when the line is missing or malformed. parse_review_evidence reads the
+    header unchanged.
+    """
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    index = 4 if len(lines) > 3 and lines[3].startswith("Context:") else 3
+    line = lines[index] if len(lines) > index else ""
+    if not line.startswith("Lenses:"):
+        return None, [
+            "no 'Lenses: <lens> ok|fail, ...' line right after the header; "
+            "a deep review lists every required lens there"
+        ]
+    lenses: dict[str, str] = {}
+    problems: list[str] = []
+    for item in line[len("Lenses:"):].split(","):
+        match = _LENS_ITEM.fullmatch(item.strip())
+        if match is None or match.group(1) not in REVIEW_LENSES:
+            return None, [
+                "the 'Lenses:' line is malformed; expected 'Lenses: security ok, data fail' "
+                f"with lenses from {', '.join(REVIEW_LENSES)}"
+            ]
+        lens, outcome = match.group(1), match.group(2)
+        if lens in lenses:
+            problems.append(f"lens {lens} listed twice on the Lenses line")
+            if lenses[lens] == "fail":
+                outcome = "fail"
+        lenses[lens] = outcome
+    return lenses, problems
+
+
+def _lens_problems(name: str, text: str, required_lenses: tuple[str, ...] | list[str]) -> list[str]:
+    """Why a deep review does not show every required lens applied with an ok result."""
+    lenses, found = parse_review_lenses(text)
+    problems = [f"review file {name}: {problem}" for problem in found]
+    if lenses is None:
+        return problems
+    for lens in ordered_lenses(lenses):
+        if lenses[lens] == "fail":
+            problems.append(f"review file {name} marks lens {lens} as fail")
+    for lens in required_lenses:
+        if lens not in lenses:
+            problems.append(f"review file {name} does not list required lens {lens}")
+    return problems
+
+
 def review_head_matches(review_head: str | None, head_sha: str) -> bool:
     """True when the review's Head equals head_sha, or is a prefix of it of at least 7 characters."""
     if not review_head or not head_sha:
@@ -1076,12 +1218,18 @@ def _checks_problems(path: Path, head_sha: str) -> list[str]:
 
 
 def _review_problems(
-    path: Path, head_sha: str, required_rules: tuple[str, ...] | list[str], review_context: str | None
+    path: Path,
+    head_sha: str,
+    required_rules: tuple[str, ...] | list[str],
+    review_context: str | None,
+    required_lenses: tuple[str, ...] | list[str] = (),
 ) -> list[str]:
     name = _evidence_name(path)
     if not path.is_file():
         return [f"review file {name} is missing"]
-    parsed = parse_review_evidence(path.read_text(encoding="utf-8", errors="replace"))
+    text = path.read_text(encoding="utf-8", errors="replace")
+    lens_problems = _lens_problems(name, text, required_lenses) if required_lenses else []
+    parsed = parse_review_evidence(text)
     problems = [f"review file {name}: {problem}" for problem in parsed["problems"]]
     if parsed["verdict"] is not None and parsed["verdict"] != "PASS":
         problems.append(f"review file {name} verdict is {parsed['verdict']}, not PASS")
@@ -1095,14 +1243,14 @@ def _review_problems(
     rules = parsed["rules"]
     if rules is None:
         problems.append(f"review file {name} has no usable Rules: line")
-        return problems
+        return problems + lens_problems
     for rule_id, outcome in sorted(rules.items()):
         if outcome == "fail":
             problems.append(f"review file {name} marks rule {rule_id} as fail")
     for rule_id in required_rules:
         if rule_id not in rules:
             problems.append(f"review file {name} does not list required rule {rule_id}")
-    return problems
+    return problems + lens_problems
 
 
 def checks_problems(repo_root: Path, ticket_id: str | int, head_sha: str) -> list[str]:
@@ -1120,11 +1268,15 @@ def evidence_problems(
     head_sha: str,
     required_rules: tuple[str, ...] | list[str] = (),
     review_context: str | None = None,
+    required_lenses: tuple[str, ...] | list[str] = (),
 ) -> list[str]:
-    """Reasons the evidence for a ticket is not acceptable at head_sha. An empty list means acceptable."""
+    """Reasons the evidence for a ticket is not acceptable at head_sha. An empty list means acceptable.
+
+    required_lenses is empty for a standard review; a deep review must list each one with ok on its Lenses line.
+    """
     tid = validate_id(ticket_id)
     return _checks_problems(checks_evidence_path(repo_root, tid), head_sha) + _review_problems(
-        review_evidence_path(repo_root, tid), head_sha, required_rules, review_context
+        review_evidence_path(repo_root, tid), head_sha, required_rules, review_context, required_lenses
     )
 
 

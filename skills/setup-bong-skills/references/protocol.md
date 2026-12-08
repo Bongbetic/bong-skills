@@ -39,10 +39,10 @@ Set an open workflow state label: `python3 .bong/scripts/bong_tracker.py ticket-
 
 Files are in `.bong/handoffs/`.
 
-- `ticket-<T>-checks.json` records the ticket head, pass or fail status, gate and dirty flags, and each command's name, command, exit code and tail (at most 20 lines, failed checks only). A rule check has name `rule:R<n>`. The gate adds `brief` (title, body, Touches and Verification), the mandatory rule IDs in `rules`, their definitions in `rule_definitions`, and `review_context` binding the brief and definitions.
+- `ticket-<T>-checks.json` records the ticket head, pass or fail status, gate and dirty flags, and each command's name, command, exit code and tail (at most 20 lines, failed checks only). A rule check has name `rule:R<n>`. The gate adds `brief` (title, body, Touches, Verification, deep lenses), the mandatory rule IDs in `rules`, their definitions in `rule_definitions`, and `review_context` binding the brief and definitions.
 - Only a clean `gate-ticket` result counts as gate evidence. A later commit makes the gate and review stale.
-- `ticket-<T>-review.md` starts with `Verdict: PASS` or `Verdict: BLOCKED`, then `Head: <sha>`, then `Rules: R1 ok, R4 fail` (one outcome per applying `must` rule, or `Rules: none`), then `Context: <review_context>` copied from the passing gate. Duplicate rule IDs and any `fail` block landing and verified close.
-- Changes to the ticket brief require `start-ticket --refresh` when there is a recorded brief. Changes to the brief or applicable mandatory rule definitions require a new gate and review before landing, even at the same commit. Legacy evidence for an unlanded ticket needs a new gate and review too.
+- `ticket-<T>-review.md` starts with `Verdict: PASS` or `Verdict: BLOCKED`, then `Head: <sha>`, then `Rules: R1 ok, R4 fail` (one outcome per applying `must` rule, or `Rules: none`), then `Context: <review_context>` copied from the passing gate; a deep review adds `Lenses: data ok` (each required lens). Duplicate IDs and any `fail` block landing and verified close.
+- Changes to the ticket brief require `start-ticket --refresh` when a brief is recorded; lowering review depth needs the user. Changes to the brief or applicable mandatory rule definitions require a new gate and review before landing, even at the same commit. Legacy evidence for an unlanded ticket needs a new gate and review too.
 - Once merged, a ticket's verified close uses the gate's recorded brief and rule definitions. Wave checks use the current main-checkout commands for bound rule IDs that apply to the merged spec. Legacy evidence for an already landed ticket can still close under the earlier rule-ID checks.
 - `land-ticket` rechecks Touches, then merges exactly the reviewed commit.
 - `--no-evidence "<reason>"` skips evidence, still checks prototype design, and posts the reason.
@@ -57,5 +57,4 @@ Files are in `.bong/handoffs/`.
 - Protected paths: `docs/rules.md`, `docs/principles.md`, `AGENTS.md`, `CLAUDE.md`, `.bong/config.json`, and every file under `.bong/scripts/` and `.bong/refs/`. A ticket may change one only when its Touches names that exact file (a glob does not unlock it).
 - `start-ticket` returns each applying `must` rule's text for the worker brief and records the ticket brief. If it changes, `gate-ticket` and `land-ticket` refuse until `python3 .bong/scripts/bong_flow.py start-ticket <N> <T> --refresh` accepts the change. Workers never edit issues.
 - `gate-ticket` runs the `check` command of each applying `must` rule; `should` rule checks do not run. A `fail` blocks `land-ticket` and `ticket-close`.
-- A ticket that cannot be done without breaking a rule goes to `needs-grilling`.
 - Precedence: user instruction for the task, then project rules, then `docs/design.md`, then `docs/principles.md`. A rule that names a principle's id switches that principle off.

@@ -7,15 +7,16 @@ Review in a fresh context independent of the author. Change only the verdict fil
 
 1. Run `python3 .bong/scripts/bong_flow.py preflight --need 4`. On failure, tell the caller to run `setup-bong-skills`.
 
-2. Inputs: parent `<N>`, ticket `<T>`, plus `head_sha`, `review_path`, `review_rules`, `review_context` from `gate-ticket`. If invoked directly (e.g. `single` mode) without them, read `head_sha`, `rules`, `review_context`, and `brief.body` (`Parent: #N`) from `.bong/handoffs/ticket-<T>-checks.json` and default `review_path` to `.bong/handoffs/ticket-<T>-review.md`. Stop if `git rev-parse bong/ticket-<T>` differs from `head_sha`; request a new gate. Plain diff: use changed paths as Touches, read main-checkout docs, report in chat.
+2. Inputs: parent `<N>`, ticket `<T>`, plus `head_sha`, `review_path`, `review_rules`, `review_context`, `review_lenses` from `gate-ticket`. If invoked directly (e.g. `single` mode) without them, read `head_sha`, `rules`, `review_context`, `brief.review.lenses` (as `review_lenses`) and `brief.body` (`Parent: #N`) from `.bong/handoffs/ticket-<T>-checks.json` and default `review_path` to `.bong/handoffs/ticket-<T>-review.md`. Stop if `git rev-parse bong/ticket-<T>` differs from `head_sha`; request a new gate. Plain diff: use changed paths as Touches, read main-checkout docs, report in chat.
 
 3. Read `.bong/handoffs/ticket-<T>-checks.json`; require clean gate pass, matching head and `review_context`, else stop and request a new gate. Check `brief.body` (Acceptance Criteria, Scope, Out of Scope), `brief.touches`, and `rule_definitions`. Read `docs/principles.md` in main checkout; read `git show bong/spec-<N>:docs/context.md` and (UI only) `git show bong/spec-<N>:docs/design.md`. Inspect `git diff bong/spec-<N>...bong/ticket-<T>`. Get advisory rules via `python3 .bong/scripts/bong_flow.py rules --touches <glob> ...` in main checkout.
 
-4. Apply the lenses; each finding is a Blocker or Suggestion.
+4. Apply the lenses; each finding is a Blocker, Suggestion or Uncertain.
    - Spec: map each Acceptance Criterion to a named test or command, run it in `.bong/worktrees/ticket-<T>`, leave the worktree clean (remove created test/cache files), and list it under Evidence. A stub, `TODO` or mocked unit under test standing in for behaviour, a change outside Scope or Touches, or a new boundary or failure path without a literal-value test, is a Blocker.
    - Rules: a `must` rule in `review_rules` with a `check` passed the gate (`rule:<ID>` in `ticket-<T>-checks.json`): mark it `ok`, do not rerun. Judge other applying rules from the diff. Broken `must` is a Blocker; broken `should` a Suggestion.
    - Craft: judge against `docs/principles.md`; cite the id (`P7`), never restate it. Skip principles `docs/rules.md` switches off by id. Security, correctness or data risk is a Blocker, the rest Suggestions. Unknown library API: `.bong/refs/context7.md`.
    - Design, UI files only: a break of `docs/design.md` (tokens, components, required states, breakpoints, accessibility) is a Blocker.
+   - Deep ticket (`review_lenses` not empty): apply each lens and write line 5 `Lenses:` by `references/depth.md`.
 
 5. Write `review_path` (main checkout, not ticket worktree). Start with:
 
@@ -31,6 +32,6 @@ Context: <review_context>
 - Line 3: every applying `must` rule by id from `review_rules`, `ok` or `fail`; `Rules: none` if none. Keep `should` rules off. Any `fail` makes it `BLOCKED`.
 - Line 4: copy `review_context` from the gate.
 
-Below them: `Blockers:` (numbered, or `none`; `file:line`, criterion, rule or principle id, smallest fix), `Suggestions:` (at most 5), `Evidence:` (commands, results).
+Below them: `Blockers:` (numbered, or `none`; `file:line`, criterion, rule or principle id, smallest fix), `Suggestions:` (at most 5), `Uncertain:` (unconfirmed either way, each with what would settle it; never blocks), `Evidence:` (commands, results).
 
 Return the verdict line and Blockers to the caller.

@@ -170,6 +170,17 @@ Each section holds a short paragraph; a file is at most 1500 bytes. `applies` gl
 - **Ladder:** a regression test or check first (in its own ticket, or in a fix before its gate passes), else a written lesson, and a rule change only as a proposal to the user. A lesson that recurs moves up the ladder. Procedure: `skills/bong-orchestrate/references/learn.md`.
 - **Commands:** `bong_flow.py learnings --touches <glob> ... --parent N` lists matching lessons; `bong_flow.py learnings --parent N --lint` reports format errors (in the main checkout and the committed spec branch), oversize files and duplicate slugs.
 
+## Review depth
+
+Every ticket gets one independent review. Most get the `standard` review: the Spec, Rules, Craft and Design lenses. A ticket whose failure would be costly gets a `deep` review, which adds specialist lenses. Depth follows consequence, not diff size: schema or data migrations, authentication and authorization, money, deletion of data and public API contracts. A large mechanical diff stays standard.
+
+- **Declare:** `bong-plan` writes the depth into each ticket, and the user approves it with the plan: `- Review depth: standard`, or `- Review depth: deep (security, data)` with lenses from `security`, `data`, `api` and `money`. A ticket without the line is standard, so existing plans and tickets keep working. `bong-triage` keeps an existing line exactly when it rewrites a ticket and may only add or raise depth. `bong_tracker.py lint-plan` rejects `deep` with no lens, an unknown lens or an unreadable value (`bad-review-depth`); `start-ticket` and `gate-ticket` refuse such a ticket (stage `review-depth`) instead of reading it as standard.
+- **Config floor:** `review.deep_paths` in `.bong/config.json` lists `{"paths": [<glob>, ...], "lenses": [<lens>, ...]}` entries. A ticket whose Touches overlap an entry's paths gets those lenses and becomes deep. The floor only raises; it never lowers what a ticket declares. The template ships it empty: `"review": {"deep_paths": []}`. Example: `{"paths": ["db/migrations/**"], "lenses": ["data"]}`.
+- **Bind:** `start-ticket` and `gate-ticket` return `review_depth` and `review_lenses`. A deep ticket's recorded brief carries `review` (`{"depth": "deep", "lenses": [...]}`), so the depth is part of `review_context`: changing it after a gate makes that gate and its review stale. A standard brief has no `review` entry, so its `review_context` is the one it had before review depth existed. `start-ticket --refresh` that would drop a recorded lens (an edited issue, or a removed `review.deep_paths` entry) fails with stage `review-depth` and a `decision` object; it goes through only after the user's approval is recorded with `decision-open` and `decision-answer` under key `review-depth-T` for that exact change. Raising depth needs no approval. Before a ticket's first `start-ticket` the issue body is the only record of its depth, so an edit that lowers it there (by hand, or with `bong_tracker.py ticket-edit`, which does not read the current body) is not detected.
+- **Review:** a deep review applies each lens as `skills/bong-review/references/depth.md` describes (an independent subagent per lens where the host has subagents, otherwise one pass per lens) and merges the findings into the one review file with one verdict. Line 5 of that file is `Lenses: security ok, data ok`. Any specialist Blocker makes the verdict `BLOCKED`.
+- **Enforce:** `land-ticket`, `close-wave` and `ticket-close --verified` refuse a deep ticket whose review has no `Lenses:` line, leaves out a required lens, or marks a lens `fail`, even under `Verdict: PASS`. Standard reviews and earlier review files are read as before.
+- **Uncertain:** any review may list `Uncertain:` items below Suggestions: what the reviewer could not confirm either way, each with what would settle it. They never block and are never reported as Blockers.
+
 ## Scripts
 
 Setup copies five scripts into `.bong/scripts/`. Commands print compact JSON; put `--pretty` before the subcommand to indent it. `--help` on each script lists its subcommands.
@@ -201,9 +212,9 @@ Use `bong_tracker.py list-triage --parent N` for a parent spec or `bong_tracker.
 A ticket with code changes requires two evidence files for the head of `bong/ticket-T`.
 
 - `.bong/handoffs/ticket-T-checks.json`, written by `gate-ticket` on a clean worktree. It records the issue brief, `rule_definitions` and `review_context`.
-- `.bong/handoffs/ticket-T-review.md`, with `Verdict: PASS` on line 1 and `Context: <review_context>` on line 4 for reviews of newly gated tickets.
+- `.bong/handoffs/ticket-T-review.md`, with `Verdict: PASS` on line 1 and `Context: <review_context>` on line 4 for reviews of newly gated tickets, and `Lenses:` on line 5 for a deep ticket (see Review depth).
 
-Before landing, a new commit or a change to the applicable `must` rule definitions requires a new gate and review. Changes to the issue title, body, Touches or Verification require an approved `start-ticket --refresh` followed by a new gate and review. `ticket-close --verified` requires the branch to be merged into its spec branch. Already landed tickets close using the evidence and rules recorded at their gate, including legacy evidence for tickets landed before version 3. Prototype and needs-human tickets use `--no-evidence "<reason>"`.
+Before landing, a new commit or a change to the applicable `must` rule definitions requires a new gate and review. Changes to the issue title, body, Touches, Verification or review depth require an approved `start-ticket --refresh` followed by a new gate and review. `ticket-close --verified` requires the branch to be merged into its spec branch. Already landed tickets close using the evidence and rules recorded at their gate, including legacy evidence for tickets landed before version 3. Prototype and needs-human tickets use `--no-evidence "<reason>"`.
 
 ## Labels
 

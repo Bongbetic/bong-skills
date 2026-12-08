@@ -58,5 +58,8 @@
     "test": "none",
     "build": "none",
     "e2e": "none"
+  },
+  "review": {
+    "deep_paths": []
   }
 }

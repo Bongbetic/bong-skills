@@ -3549,6 +3549,33 @@ class TestHardenedLintAndExtractors(unittest.TestCase):
         quoted = bong_tracker.lint_plan(plan_with(ticket_block("T1", verification='pytest -k "a && b"')))
         self.assertEqual(quoted["warnings"], [])
 
+    def test_lint_plan_accepts_standard_deep_and_a_missing_review_depth(self) -> None:
+        for line in ("", "- Review depth: standard\n", "- Review depth: deep (data, security)\n"):
+            with self.subTest(line=line):
+                text = plan_with(ticket_block("T1") + line)
+                self.assertEqual(bong_tracker.lint_plan(text)["errors"], [])
+
+    def test_lint_plan_rejects_deep_without_a_lens_or_with_an_unknown_lens(self) -> None:
+        for value, fragment in (
+            ("deep", "names no lens"),
+            ("deep ()", "names no lens"),
+            ("deep (security, speed)", "unknown lens(es) speed"),
+            ("thorough", "cannot be read"),
+        ):
+            with self.subTest(value=value):
+                text = plan_with(ticket_block("T1", labels="ticket, needs-grilling") + f"- Review depth: {value}\n")
+                errors = bong_tracker.lint_plan(text)["errors"]
+                self.assertEqual(_codes(errors), ["bad-review-depth"])
+                self.assertIn(fragment, errors[0]["message"])
+                self.assertEqual(errors[0]["line"], 14)
+
+    def test_published_body_keeps_the_review_depth_line(self) -> None:
+        text = plan_with(ticket_block("T1") + "- Review depth: deep (api)\n")
+        ticket = bong_tracker.parse_plan_markdown(text)["tickets"][0]
+        body = bong_tracker.format_ticket_issue_body(ticket, 9, [])
+        self.assertIn("- Review depth: deep (api)", body)
+        self.assertEqual(bong_common.parse_review_depth(body), (["api"], ""))
+
 
 class TestTicketEditAndFinishDrift(CliTestCase):
     def test_ticket_edit_builds_per_platform_commands(self) -> None:

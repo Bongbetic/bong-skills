@@ -1126,5 +1126,149 @@ class TestErrorDetail(unittest.TestCase):
         )
 
 
+class TestReviewDepth(unittest.TestCase):
+    """The 'Review depth:' declaration, the review.deep_paths floor and the Lenses line of a deep review."""
+
+    def test_standard_and_deep_values(self) -> None:
+        self.assertEqual(bong_common.parse_review_depth_value("standard"), ([], ""))
+        self.assertEqual(bong_common.parse_review_depth_value(" `Standard` "), ([], ""))
+        self.assertEqual(
+            bong_common.parse_review_depth_value("deep (data, security, data)"), (["security", "data"], "")
+        )
+        self.assertEqual(bong_common.parse_review_depth_value("Deep(API,money)"), (["api", "money"], ""))
+
+    def test_bad_values_are_errors_not_standard(self) -> None:
+        for value, fragment in (
+            ("deep", "names no lens"),
+            ("deep ()", "names no lens"),
+            ("deep (security, speed)", "unknown lens(es) speed"),
+            ("deeper (security)", "cannot be read"),
+            ("high", "cannot be read"),
+            ("", "cannot be read"),
+        ):
+            with self.subTest(value=value):
+                lenses, error = bong_common.parse_review_depth_value(value)
+                self.assertEqual(lenses, [])
+                self.assertIn(fragment, error)
+
+    def test_body_without_the_line_is_standard_and_fenced_lines_are_ignored(self) -> None:
+        self.assertEqual(bong_common.parse_review_depth("Touches: src/**\n- [ ] works\n"), ([], ""))
+        fenced = "```\nReview depth: deep (data)\n```\n"
+        self.assertEqual(bong_common.parse_review_depth(fenced), ([], ""))
+        body = "Touches: db/**\n- Review depth: deep (data)\n"
+        self.assertEqual(bong_common.parse_review_depth(body), (["data"], ""))
+
+    def test_two_depth_lines_are_an_error(self) -> None:
+        lenses, error = bong_common.parse_review_depth("Review depth: standard\nReview depth: deep (data)\n")
+        self.assertEqual(lenses, [])
+        self.assertIn("more than one", error)
+
+    def test_floor_adds_the_lenses_of_entries_that_overlap_the_touches(self) -> None:
+        config = {
+            "review": {
+                "deep_paths": [
+                    {"paths": ["db/migrations/**"], "lenses": ["data"]},
+                    {"paths": ["src/auth/**", "src/session.py"], "lenses": ["security", "api"]},
+                ]
+            }
+        }
+        self.assertEqual(bong_common.review_floor_lenses(config, ["src/ui/**"]), [])
+        self.assertEqual(bong_common.review_floor_lenses(config, ["db/**"]), ["data"])
+        self.assertEqual(
+            bong_common.review_floor_lenses(config, ["src/**", "db/migrations/0002.sql"]), ["security", "data", "api"]
+        )
+        self.assertEqual(bong_common.review_floor_lenses({}, ["db/**"]), [])
+        self.assertEqual(bong_common.review_floor_lenses({"review": {"deep_paths": []}}, ["db/**"]), [])
+
+    def test_validate_config_accepts_a_floor_and_rejects_bad_entries(self) -> None:
+        config = json.loads(helpers.CONFIG_TEMPLATE.read_text(encoding="utf-8"))
+        self.assertEqual(config["review"], {"deep_paths": []})
+        config["review"]["deep_paths"] = [{"paths": ["db/migrations/**"], "lenses": ["data"]}]
+        bong_common.validate_config(config)
+        for deep_paths, fragment in (
+            ({"db/**": ["data"]}, "review.deep_paths must be a list"),
+            (["db/**"], "review.deep_paths[0] must be an object"),
+            ([{"paths": [], "lenses": ["data"]}], "review.deep_paths[0].paths must be a non-empty list"),
+            ([{"paths": ["/"], "lenses": ["data"]}], "review.deep_paths[0].paths entry '/' matches no path"),
+            ([{"paths": ["db/**"], "lenses": []}], "review.deep_paths[0].lenses must be a non-empty list"),
+            ([{"paths": ["db/**"], "lenses": ["speed"]}], "unknown lens(es) speed"),
+        ):
+            with self.subTest(deep_paths=deep_paths):
+                config["review"]["deep_paths"] = deep_paths
+                with self.assertRaises(ValueError) as ctx:
+                    bong_common.validate_config(config)
+                self.assertIn(fragment, str(ctx.exception))
+        config["review"] = []
+        with self.assertRaisesRegex(ValueError, "review must be an object"):
+            bong_common.validate_config(config)
+
+    def test_lenses_line_is_the_fifth_non_empty_line(self) -> None:
+        context = "ae" * 32
+        text = f"{REVIEW_PASS}Context: {context}\n\nLenses: security ok, data fail\n\nBlockers: none\n"
+        self.assertEqual(bong_common.parse_review_lenses(text), ({"security": "ok", "data": "fail"}, []))
+        parsed = bong_common.parse_review_evidence(text)
+        self.assertEqual((parsed["verdict"], parsed["context"], parsed["problems"]), ("PASS", context, []))
+
+    def test_missing_malformed_and_repeated_lenses_lines(self) -> None:
+        header = f"{REVIEW_PASS}Context: {'ae' * 32}\n"
+        lenses, problems = bong_common.parse_review_lenses(header + "Blockers: none\n")
+        self.assertIsNone(lenses)
+        self.assertIn("line right after the header", problems[0])
+        for line in ("Lenses: security", "Lenses: speed ok", "Lenses:"):
+            with self.subTest(line=line):
+                lenses, problems = bong_common.parse_review_lenses(header + line + "\n")
+                self.assertIsNone(lenses)
+                self.assertIn("malformed", problems[0])
+        lenses, problems = bong_common.parse_review_lenses(header + "Lenses: data fail, data ok\n")
+        self.assertEqual(lenses, {"data": "fail"})
+        self.assertEqual(problems, ["lens data listed twice on the Lenses line"])
+
+
+class TestLensEvidence(unittest.TestCase):
+    """evidence_problems with required lenses; without them a review is read exactly as before."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        handoffs = self.root / ".bong" / "handoffs"
+        handoffs.mkdir(parents=True)
+        (handoffs / "ticket-7-checks.json").write_text(CHECKS_PASS, encoding="utf-8")
+        self.review = handoffs / "ticket-7-review.md"
+        self.context = "ae" * 32
+
+    def problems(self, lenses_line: str | None, required: tuple[str, ...], verdict: str = "PASS") -> list[str]:
+        text = f"Verdict: {verdict}\nHead: {HEAD}\nRules: none\nContext: {self.context}\n"
+        if lenses_line is not None:
+            text += lenses_line + "\n"
+        self.review.write_text(text + "\nBlockers: none\n", encoding="utf-8")
+        return bong_common.evidence_problems(self.root, "7", HEAD, (), self.context, required)
+
+    def test_standard_review_ignores_any_lenses_line(self) -> None:
+        self.assertEqual(self.problems(None, ()), [])
+        self.assertEqual(self.problems("Lenses: data fail", ()), [])
+
+    def test_complete_deep_review_is_acceptable(self) -> None:
+        self.assertEqual(self.problems("Lenses: security ok, data ok", ("security", "data")), [])
+        self.assertEqual(self.problems("Lenses: data ok, security ok, api ok", ("security", "data")), [])
+
+    def test_deep_review_without_a_lenses_line_is_refused(self) -> None:
+        problems = self.problems(None, ("data",))
+        self.assertEqual(len(problems), 1)
+        self.assertIn("ticket-7-review.md: no 'Lenses:", problems[0])
+
+    def test_missing_required_lens_is_refused(self) -> None:
+        self.assertEqual(
+            self.problems("Lenses: security ok", ("security", "data")),
+            ["review file .bong/handoffs/ticket-7-review.md does not list required lens data"],
+        )
+
+    def test_failed_lens_with_a_pass_verdict_is_refused(self) -> None:
+        self.assertEqual(
+            self.problems("Lenses: security ok, data fail", ("security", "data")),
+            ["review file .bong/handoffs/ticket-7-review.md marks lens data as fail"],
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

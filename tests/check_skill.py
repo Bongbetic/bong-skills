@@ -46,7 +46,10 @@ BUDGETS = {
     "bong-orchestrate": 6697,
     "setup-bong-skills": 4800,
     "bong-plan": 4600,
-    "bong-review": 3300,
+    # Review depth: review_lenses among the inputs (also read from brief.review.lenses when invoked directly), one
+    # step 4 bullet pointing deep tickets to references/depth.md for the lenses and the Lenses line, and the
+    # Uncertain class and output section (+262 bytes).
+    "bong-review": 3562,
     "bong-prototype": 3300,  # Describe how to check the spec base and any existing UI branches and worktrees.
     "bong-triage": 3100,
 }
@@ -73,6 +76,7 @@ MUST_KEEP = {
     },
     "bong-triage": {
         "no close without confirmation": "never close a ticket without",
+        "keep the review depth line": "keep any `review depth:` line exactly",
     },
     "bong-orchestrate": {
         "rules in every brief": "every worker brief",
@@ -137,6 +141,7 @@ python3 .bong/scripts/bong_flow.py preflight --need 4
 Read `.bong/refs/host-tools.md` for the task-list tool names.
 
 Never close a ticket without the user's confirmation.
+Keep any `Review depth:` line exactly; only the user lowers it.
 
 - `needs-human`: a person must act first.
 - `needs-grilling`: an open design question remains.
@@ -617,6 +622,11 @@ def _self_test_samples() -> list[tuple[str, str, set[str]]]:
                 "Never close a ticket without the user's confirmation.",
                 "Close a ticket once verified.",
             ),
+            {"must-keep"},
+        ),
+        (
+            "review depth line not kept",
+            _edit(GOOD_SAMPLE, "Keep any `Review depth:` line exactly;", "Rewrite the body from the fixed fields;"),
             {"must-keep"},
         ),
         (

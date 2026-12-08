@@ -271,7 +271,8 @@ class FlowRepoTestCase(unittest.TestCase):
 
     def _gate_fields(self, ticket: int) -> dict[str, Any]:
         issue = self.tracker.issues[ticket]
-        live = bong_flow._issue_brief(issue)
+        config = json.loads((self.repo / ".bong" / "config.json").read_text(encoding="utf-8"))
+        live = bong_flow._issue_brief(issue, config)
         applied = bong_flow._applying_must(bong_flow.load_rules(self.repo), live["touches"])
         return bong_flow._gate_fields(ticket, live, applied)
 
@@ -3281,6 +3282,224 @@ class TestCloseWaveLessonCandidates(LessonRepoTestCase):
         self.assertEqual(out["status"], "fail")
         self.assertNotIn("lesson_candidates", out)
         self.assertIn("909", self._state_file()["lesson_evidence"])
+
+
+class TestReviewDepth(FlowRepoTestCase):
+    """Review depth: declared on the issue, raised by config review.deep_paths, bound into review_context and
+    enforced by land-ticket, close-wave and ticket-close --verified through the review's Lenses line."""
+
+    @staticmethod
+    def _body(depth: str | None, touches: str = "src/**") -> str:
+        body = issue_body(touches=touches, verification=PASS_CMD)
+        return body if depth is None else body + f"- Review depth: {depth}\n"
+
+    def _issue(self, ticket: int, depth: str | None, touches: str = "src/**") -> None:
+        self.tracker.add(make_issue(ticket, ["ticket", "ready-for-agent"], self._body(depth, touches)))
+
+    def _set_depth(self, ticket: int, depth: str | None) -> None:
+        self.tracker.issues[ticket]["body"] = self._body(depth)
+
+    def _set_floor(self, deep_paths: list[dict[str, Any]]) -> None:
+        path = self.repo / ".bong" / "config.json"
+        config = json.loads(path.read_text(encoding="utf-8"))
+        config["review"] = {"deep_paths": deep_paths}
+        path.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
+
+    def _deep_review(self, ticket: int, verdict: str, head: str, lenses: str | None) -> None:
+        self._write_review(ticket, verdict, head)
+        path = self.repo / ".bong" / "handoffs" / f"ticket-{ticket}-review.md"
+        extra = "" if lenses is None else f"{lenses}\n"
+        path.write_text(path.read_text(encoding="utf-8") + extra + "\nBlockers: none\n", encoding="utf-8")
+
+    def _start(self, ticket: int, *extra: str) -> dict[str, Any]:
+        return self._json(self._cli(["start-ticket", "42", str(ticket), *extra]))
+
+    def _gated(self, ticket: int, depth: str | None, touches: str = "src/**", rel: str = "src/a.py") -> Path:
+        self._issue(ticket, depth, touches)
+        self.assertEqual(self._start(ticket)["status"], "ok")
+        wt = self._ticket(ticket, rel)
+        gate = self._json(self._cli(["gate-ticket", "42", str(ticket)]))
+        self.assertEqual(gate["status"], "pass", gate)
+        return wt
+
+    def _land(self, ticket: int) -> dict[str, Any]:
+        return self._json(self._cli(["land-ticket", "42", str(ticket)]))
+
+    def _row(self, ticket: int) -> dict[str, Any]:
+        return {r["number"]: r for r in self._json(self._cli(["resume", "--parent", "42"]))["tickets"]}[ticket]
+
+    def test_a_ticket_without_the_field_is_standard_and_keeps_its_old_review_context(self) -> None:
+        self._issue(701, None)
+        start = self._start(701)
+        self.assertEqual((start["review_depth"], start["review_lenses"]), ("standard", []))
+        self.assertNotIn("review", self._state_file()["briefs"]["701"])
+        wt = self._ticket(701)
+        gate = self._json(self._cli(["gate-ticket", "42", "701"]))
+        self.assertEqual((gate["review_depth"], gate["review_lenses"]), ("standard", []))
+        issue = self.tracker.issues[701]
+        old_brief = {"title": issue["title"], "body": issue["body"], "touches": ["src/**"], "verification": PASS_CMD}
+        self.assertEqual(gate["review_context"], bong_flow._review_context(701, old_brief, []))
+        self._write_review(701, "PASS", self._head(wt))
+        self.assertEqual(self._land(701)["status"], "merged")
+
+    def test_deep_ticket_returns_its_lenses_and_binds_them_into_the_gate(self) -> None:
+        self._issue(702, "deep (data, security)")
+        start = self._start(702)
+        self.assertEqual((start["review_depth"], start["review_lenses"]), ("deep", ["security", "data"]))
+        self._ticket(702)
+        gate = self._json(self._cli(["gate-ticket", "42", "702"]))
+        self.assertEqual((gate["review_depth"], gate["review_lenses"]), ("deep", ["security", "data"]))
+        self.assertEqual(self._checks_record(702)["brief"]["review"], {"depth": "deep", "lenses": ["security", "data"]})
+        row = {r["number"]: r for r in self._json(self._cli(["resume", "--parent", "42"]))["tickets"]}[702]
+        self.assertEqual((row["action"], row["review_lenses"]), ("review", ["security", "data"]))
+
+    def test_land_refuses_an_incomplete_deep_review_and_merges_a_complete_one(self) -> None:
+        wt = self._gated(703, "deep (security, data)")
+        head = self._head(wt)
+        for lenses, fragment in (
+            (None, "line right after the header"),
+            ("Lenses: security ok", "does not list required lens data"),
+            ("Lenses: security ok, data fail", "marks lens data as fail"),
+        ):
+            with self.subTest(lenses=lenses):
+                self._deep_review(703, "PASS", head, lenses)
+                self.assertEqual(self._row(703)["action"], "review")
+                out = self._land(703)
+                self.assertEqual(out["status"], "refused")
+                self.assertTrue(any(fragment in p for p in out["problems"]), out["problems"])
+                self.assertNotIn("src/a.py", self._spec_files())
+        self._deep_review(703, "PASS", head, "Lenses: security ok, data ok")
+        self.assertEqual(self._row(703)["action"], "land")
+        self.assertEqual(self._land(703)["status"], "merged")
+
+    def test_changing_depth_after_the_gate_invalidates_that_gate_and_its_review(self) -> None:
+        wt = self._gated(704, None)
+        self._write_review(704, "PASS", self._head(wt))
+        first = self._checks_record(704)["review_context"]
+        self._set_depth(704, "deep (data)")
+        self.assertEqual(self._land(704)["status"], "refused")
+        self.assertEqual(self._start(704, "--refresh")["status"], "ok")
+        out = self._land(704)
+        self.assertIn("checks ran under another ticket brief; rerun gate-ticket", out["problems"])
+        second = self._json(self._cli(["gate-ticket", "42", "704"]))
+        self.assertNotEqual(first, second["review_context"])
+        out = self._land(704)
+        self.assertEqual(out["status"], "refused")
+        self.assertTrue(any("needs a fresh review" in p for p in out["problems"]), out["problems"])
+        self._deep_review(704, "PASS", self._head(wt), "Lenses: data ok")
+        self.assertEqual(self._land(704)["status"], "merged")
+
+    def test_refresh_cannot_lower_the_depth_without_the_users_recorded_approval(self) -> None:
+        wt = self._gated(705, "deep (security, data)")
+        first = self._checks_record(705)["review_context"]
+        self._deep_review(705, "PASS", self._head(wt), "Lenses: security ok, data ok")
+        self._set_depth(705, "deep (security)")
+        changed = self._json(self._cli(["gate-ticket", "42", "705"]))
+        self.assertEqual(changed["stage"], "ticket-changed")
+        self.assertEqual(changed["changed_fields"], ["body", "review"])
+        refused = self._start(705, "--refresh")
+        self.assertEqual((refused["status"], refused["stage"]), ("fail", "review-depth"))
+        self.assertIn("dropping data", refused["reason"])
+        decision = refused["decision"]
+        self.assertEqual(
+            (decision["key"], decision["revision"]), ("review-depth-705", "lenses-security+data-to-security")
+        )
+        self.assertEqual(self._state_file()["briefs"]["705"]["review"]["lenses"], ["security", "data"])
+
+        opened = self._json(self._cli(
+            ["decision-open", "42", decision["key"], decision["revision"], "--question", decision["question"]]
+        ))
+        self.assertEqual(self._start(705, "--refresh")["stage"], "review-depth")
+        self._cli(["decision-answer", "42", decision["key"], decision["revision"],
+                   "--id", opened["decision"]["id"], "--answer", "approve"])
+        accepted = self._start(705, "--refresh")
+        self.assertEqual((accepted["status"], accepted["review_lenses"]), ("ok", ["security"]))
+        self.assertEqual(self._state_file()["briefs"]["705"]["review"]["lenses"], ["security"])
+        out = self._land(705)
+        self.assertIn("checks ran under another ticket brief; rerun gate-ticket", out["problems"])
+        second = self._json(self._cli(["gate-ticket", "42", "705"]))
+        self.assertNotEqual(first, second["review_context"])
+        self.assertTrue(any("needs a fresh review" in p for p in self._land(705)["problems"]))
+
+    def test_refresh_may_raise_the_depth_without_approval(self) -> None:
+        self._gated(706, "deep (api)")
+        self._set_depth(706, "deep (api, money)")
+        out = self._start(706, "--refresh")
+        self.assertEqual((out["status"], out["review_lenses"]), ("ok", ["api", "money"]))
+
+    def test_config_floor_raises_depth_and_adds_lenses_but_never_lowers(self) -> None:
+        self._set_floor([{"paths": ["src/db/**"], "lenses": ["data"]}])
+        for ticket, depth, touches, expected in (
+            (707, None, "src/ui/**", []),
+            (708, None, "src/db/**", ["data"]),
+            (709, "standard", "src/db/**", ["data"]),
+            (710, "deep (security)", "src/db/m.sql", ["security", "data"]),
+            (711, "deep (data, api)", "src/ui/**", ["data", "api"]),
+        ):
+            with self.subTest(ticket=ticket):
+                self._issue(ticket, depth, touches)
+                out = self._start(ticket)
+                self.assertEqual(out["review_lenses"], expected)
+                self.assertEqual(out["review_depth"], "deep" if expected else "standard")
+
+    def test_removing_the_floor_after_start_is_a_lowering(self) -> None:
+        self._set_floor([{"paths": ["src/db/**"], "lenses": ["data"]}])
+        self._gated(712, None, "src/db/**", "src/db/m.sql")
+        self._set_floor([])
+        changed = self._json(self._cli(["gate-ticket", "42", "712"]))
+        self.assertEqual((changed["stage"], changed["changed_fields"]), ("ticket-changed", ["review"]))
+        self.assertEqual(self._start(712, "--refresh")["stage"], "review-depth")
+
+    def test_unreadable_declaration_is_refused_before_any_worktree_is_made(self) -> None:
+        self._issue(713, "deep")
+        out = self._start(713)
+        self.assertEqual((out["status"], out["stage"]), ("fail", "review-depth"))
+        self.assertIn("names no lens", out["reason"])
+        self.assertFalse((self.repo / ".bong" / "worktrees" / "ticket-713").exists())
+        self.assertEqual(self.tracker.state_calls, [])
+
+    def test_close_wave_and_verified_close_apply_the_same_lens_rule(self) -> None:
+        wt = self._gated(714, "deep (data)")
+        head = self._head(wt)
+        self._deep_review(714, "PASS", head, "Lenses: data ok")
+        self.assertEqual(self._land(714)["status"], "merged")
+        config = json.loads((self.repo / ".bong" / "config.json").read_text(encoding="utf-8"))
+        for lenses, fragment in (
+            ("Lenses: security ok", "does not list required lens data"),
+            ("Lenses: data fail", "marks lens data as fail"),
+        ):
+            with self.subTest(lenses=lenses):
+                self._deep_review(714, "PASS", head, lenses)
+                problems = bong_tracker._rule_evidence_problems(config, self.repo, "714", head)
+                self.assertTrue(any(fragment in p for p in problems), problems)
+                out = self._json(self._cli(["close-wave", "42", "714"]))
+                self.assertEqual(out["closed"], [])
+                self.assertIn(fragment, out["skipped"][0]["reason"])
+        self._deep_review(714, "PASS", head, "Lenses: data ok")
+        self.assertEqual(bong_tracker._rule_evidence_problems(config, self.repo, "714", head), [])
+        self.assertEqual(self._json(self._cli(["close-wave", "42", "714"]))["closed"], [714])
+
+    def test_legacy_evidence_of_a_landed_deep_ticket_needs_the_live_lenses(self) -> None:
+        wt = self._gated(715, "deep (data)")
+        head = self._head(wt)
+        self._deep_review(715, "PASS", head, "Lenses: data ok")
+        self.assertEqual(self._land(715)["status"], "merged")
+        path = bong_common.checks_evidence_path(self.repo, 715)
+        record = self._checks_record(715)
+        for key in ("brief", "rule_definitions", "review_context"):
+            del record[key]
+        path.write_text(json.dumps(record), encoding="utf-8")
+        self._write_review(715, "PASS", head)
+        config = json.loads((self.repo / ".bong" / "config.json").read_text(encoding="utf-8"))
+        issue = self.tracker.issues[715]
+        problems = bong_tracker._rule_evidence_problems(config, self.repo, "715", head, issue)
+        self.assertTrue(any("line right after the header" in p for p in problems), problems)
+        out = self._json(self._cli(["close-wave", "42", "715"]))
+        self.assertEqual(out["closed"], [])
+        self.assertIn("line right after the header", out["skipped"][0]["reason"])
+        self._deep_review(715, "PASS", head, "Lenses: data ok")
+        self.assertEqual(bong_tracker._rule_evidence_problems(config, self.repo, "715", head, issue), [])
+        self.assertEqual(self._json(self._cli(["close-wave", "42", "715"]))["closed"], [715])
 
 
 if __name__ == "__main__":

@@ -44,10 +44,13 @@ from bong_common import (
     load_state,
     masked_lines,
     matches_no_path,
+    ordered_lenses,
+    parse_review_depth,
     parse_review_evidence,
     patterns_overlap,
     resolve_runtime,
     review_evidence_path,
+    review_floor_lenses,
     review_head_matches,
     run_cmd,
     worker_handoff_path,
@@ -337,15 +340,55 @@ def _ticket_applying_must(
     return _applying_must(parsed, bong_tracker._extract_touches_from_issue(issue))
 
 
-def _issue_brief(issue: dict[str, Any]) -> dict[str, Any]:
-    """The review brief as it appears in the issue, plus its parsed gate inputs."""
+def _issue_brief(issue: dict[str, Any], config: dict[str, Any]) -> dict[str, Any]:
+    """The review brief as it appears in the issue, plus its parsed gate inputs.
+
+    A deep or unreadable review depth adds a "review" entry (_review_entry). A standard brief has none, so its
+    review_context is the one it had before review depth existed.
+    """
     body = _issue_body(issue)
-    return {
+    brief: dict[str, Any] = {
         "title": issue.get("title", ""),
         "body": body,
         "touches": bong_tracker._extract_touches_from_issue(issue),
         "verification": parse_verification(body),
     }
+    review = _review_entry(body, brief["touches"], config)
+    if review is not None:
+        brief["review"] = review
+    return brief
+
+
+def _review_entry(body: str, touches: list[str], config: dict[str, Any]) -> dict[str, Any] | None:
+    """None for a standard review; {"depth": "deep", "lenses": [...]} with the lenses the issue declares plus those
+    config review.deep_paths adds (it only raises); {"depth": "invalid", "error": ...} when the declaration cannot
+    be read, which start-ticket, gate-ticket and land-ticket refuse instead of reading it as standard."""
+    declared, error = parse_review_depth(body)
+    if error:
+        return {"depth": "invalid", "error": error}
+    lenses = ordered_lenses([*declared, *review_floor_lenses(config, touches)])
+    return {"depth": "deep", "lenses": lenses} if lenses else None
+
+
+def _review_lenses(brief: Any) -> list[str]:
+    """The specialist lenses a brief requires; [] for a standard brief."""
+    review = brief.get("review") if isinstance(brief, dict) else None
+    lenses = review.get("lenses") if isinstance(review, dict) else None
+    return ordered_lenses(lens for lens in lenses if isinstance(lens, str)) if isinstance(lenses, list) else []
+
+
+def _review_depth_error(brief: dict[str, Any]) -> str:
+    """Why the brief's review depth cannot be read; '' when it can."""
+    review = brief.get("review")
+    if isinstance(review, dict) and review.get("depth") == "invalid":
+        return f"{review.get('error', 'the review depth cannot be read')}; fix the issue's Review depth line"
+    return ""
+
+
+def _depth_fields(brief: dict[str, Any]) -> dict[str, Any]:
+    """review_depth and review_lenses as start-ticket, gate-ticket and resume return them."""
+    lenses = _review_lenses(brief)
+    return {"review_depth": "deep" if lenses else "standard", "review_lenses": lenses}
 
 
 def _wrong_parent_reason(issue: dict[str, Any], parent: int) -> str:
@@ -561,20 +604,24 @@ def _checks_need_gate(
 
 def _ticket_evidence_problems(
     repo_root: Path, ticket: int, head: str, parsed: dict[str, Any],
-    applied: list[dict[str, Any]], review_context: str | None = None,
+    applied: list[dict[str, Any]], review_context: str | None = None, lenses: list[str] | tuple[str, ...] = (),
 ) -> list[str]:
-    """Everything that blocks landing or closing a ticket at head."""
+    """Everything that blocks landing or closing a ticket at head. lenses: those a deep review must show."""
     return (
         _rules_file_problems(parsed)
-        + evidence_problems(repo_root, ticket, head, [rule["id"] for rule in applied], review_context)
+        + evidence_problems(repo_root, ticket, head, [rule["id"] for rule in applied], review_context, lenses)
         + _rule_result_problems(repo_root, ticket, applied)
     )
 
 
 def _historical_evidence_problems(
     repo_root: Path, ticket: int, head: str, parsed: dict[str, Any], applied: list[dict[str, Any]],
+    live: dict[str, Any] | None = None,
 ) -> list[str]:
-    """Validate evidence against the gate inputs in force when an already merged ticket landed."""
+    """Validate evidence against the gate inputs in force when an already merged ticket landed.
+
+    The review depth comes from the recorded brief. Legacy evidence has none, so the live brief's lenses bind it.
+    """
     record = _checks_record_or_none(repo_root, ticket) or {}
     definitions = _historical_rule_definitions(record)
     if "rule_definitions" in record or "review_context" in record:
@@ -584,13 +631,16 @@ def _historical_evidence_problems(
         context = _review_context(ticket, brief, definitions)
         if record.get("review_context") != context:
             return ["checks have no matching historical review context"]
-        return _ticket_evidence_problems(repo_root, ticket, head, parsed, definitions, context)
+        return _ticket_evidence_problems(repo_root, ticket, head, parsed, definitions, context, _review_lenses(brief))
 
     # Already merged legacy tickets have no definition snapshot. Preserve their original close path.
     listed = record.get("rules")
     if isinstance(listed, list):
         applied = [rule for rule in applied if rule["id"] in listed]
-    return _ticket_evidence_problems(repo_root, ticket, head, parsed, applied)
+    depth_error = _review_depth_error(live) if live is not None else ""
+    if depth_error:
+        return [depth_error]
+    return _ticket_evidence_problems(repo_root, ticket, head, parsed, applied, None, _review_lenses(live))
 
 
 def _load_valid_config(config_path: str, repo_root: Path) -> dict[str, Any]:
@@ -971,7 +1021,7 @@ def _ticket_facts(
     }
     if state in ("in-review", "in-progress"):
         head = _head_or_none(repo_root, number)
-        live = _issue_brief(issue)
+        live = _issue_brief(issue, config)
         applied = _applying_must(parsed, live["touches"])
         context = _gate_fields(number, live, applied)["review_context"]
         facts["review_blocked"] = _review_blocked_for(repo_root, number, head, context)
@@ -979,7 +1029,8 @@ def _ticket_facts(
             facts["checks_failed"] = _checks_failed_for(repo_root, number, head, live, applied)
         if state == "in-review":
             facts["evidence_ok"] = head is not None and not (
-                _ticket_evidence_problems(repo_root, number, head, parsed, applied, context)
+                _review_depth_error(live)
+                or _ticket_evidence_problems(repo_root, number, head, parsed, applied, context, _review_lenses(live))
                 or _checks_input_problems(repo_root, number, live, applied)
             )
             facts["checks_stale"] = _checks_need_gate(repo_root, number, head, applied, live)
@@ -988,6 +1039,7 @@ def _ticket_facts(
                 "review_path": str(review_evidence_path(repo_root, number)),
                 "review_rules": [rule["id"] for rule in applied],
                 "review_context": context,
+                **_depth_fields(live),
             }
     if state in ("ready-for-agent", "needs-human"):
         facts["blockers_closed"] = _blockers_closed(issue, by_num, config, repo_root)
@@ -996,7 +1048,7 @@ def _ticket_facts(
         head = _head_or_none(repo_root, number)
         applied = _applying_must(parsed, bong_tracker._extract_touches_from_issue(issue))
         facts["landed_evidence_ok"] = head is not None and not _historical_evidence_problems(
-            repo_root, number, head, parsed, applied
+            repo_root, number, head, parsed, applied, _issue_brief(issue, config)
         )
     return facts
 
@@ -1163,6 +1215,44 @@ def resume(config: dict[str, Any], repo_root: Path, parent: int, state_path: str
     return {"parent": parent, "tickets": rows, "summary": summary, "decisions": current}
 
 
+def _depth_lowering(
+    state_path: str, repo_root: Path, parent: int, ticket: int, live: dict[str, Any]
+) -> dict[str, Any] | None:
+    """The refusal of a --refresh that would drop a lens the recorded brief requires; None when nothing drops.
+
+    Review depth is approved with the plan, so lowering it needs the user's approval, recorded as decision
+    review-depth-<T> for exactly this change (from the recorded lenses to the current ones).
+    """
+    record = _brief_record(state_path, repo_root, ticket)
+    before, after = _review_lenses(record), _review_lenses(live)
+    dropped = [lens for lens in before if lens not in after]
+    if not dropped:
+        return None
+    key = f"review-depth-{ticket}"
+    revision = f"lenses-{'+'.join(before)}-to-{'+'.join(after) or 'none'}"
+    now = f"deep ({', '.join(after)})" if after else "standard"
+    question = (
+        f"Ticket #{ticket} was started with a deep review ({', '.join(before)}); its brief now asks for {now}, "
+        f"dropping {', '.join(dropped)}. Approve to lower the review depth; reject to keep it."
+    )
+    if bong_herdr._approved(load_state(state_path, repo_root), key, revision):
+        return None
+    return {
+        "status": "fail",
+        "ticket": ticket,
+        "parent": parent,
+        "stage": "review-depth",
+        "reason": (
+            f"the refresh would lower the review depth of ticket #{ticket} (dropping {', '.join(dropped)}); "
+            "review depth is approved with the plan, so only the user may lower it. Restore the issue's "
+            "Review depth line or the config review.deep_paths entry, or open decision "
+            f"{key} revision {revision} with decision-open, ask the user and record the answer; "
+            "approve lets start-ticket --refresh continue"
+        ),
+        "decision": {"key": key, "revision": revision, "question": question},
+    }
+
+
 def _start_refusal(state: str, touches: list[str]) -> str:
     if state not in START_STATES:
         return f"ticket state is {state}; start-ticket needs ready-for-agent, in-progress or in-review"
@@ -1206,6 +1296,13 @@ def start_ticket(
     if parsed["errors"]:
         return {"status": "fail", "ticket": ticket, "parent": parent, "reason": _first_rules_error(parsed)}
     applied = _applying_must(parsed, touches)
+    live = _issue_brief(issue, config)
+    depth_error = _review_depth_error(live)
+    if depth_error:
+        return {"status": "fail", "ticket": ticket, "parent": parent, "stage": "review-depth", "reason": depth_error}
+    lowering = _depth_lowering(state_path, repo_root, parent, ticket, live) if refresh else None
+    if lowering is not None:
+        return lowering
     decision = bong_herdr.human_decision(config, load_state(state_path, repo_root), ticket)
     if decision is not None and not decision["approved"]:
         return {
@@ -1233,7 +1330,6 @@ def start_ticket(
         "worktree_path": wt["worktree_path"],
         "branch": wt["branch"],
     }
-    live = _issue_brief(issue)
     body, verification = live["body"], live["verification"]
     _record_brief(state_path, repo_root, ticket, live, refresh)
     try:
@@ -1254,6 +1350,7 @@ def start_ticket(
         "handoff_path": str(handoff.resolve()),
         "rules": [{"id": rule["id"], "text": rule["text"]} for rule in applied],
         "learnings": lessons,
+        **_depth_fields(live),
     }
     if lesson_warnings:
         out["learnings_warnings"] = lesson_warnings
@@ -1337,7 +1434,7 @@ def gate_ticket(
     wrong = _wrong_parent_reason(issue, parent)
     if wrong:
         return {"status": "fail", "ticket": ticket, "stage": "wrong-parent", "reason": wrong}
-    live = _issue_brief(issue)
+    live = _issue_brief(issue, config)
     touches, verification = live["touches"], live["verification"]
     wt = bong_worktree._ticket_worktree(repo_root, ticket)
     ctx = {"config": config, "repo_root": repo_root, "state_path": state_path, "ticket": ticket}
@@ -1353,6 +1450,9 @@ def gate_ticket(
             "recorded": {"touches": started_brief.get("touches"), "verification": started_brief.get("verification")},
             "current": {"touches": touches, "verification": verification},
         }
+    depth_error = _review_depth_error(live)
+    if depth_error:
+        return {"status": "fail", "ticket": ticket, "stage": "review-depth", "reason": depth_error}
     if not wt.is_dir():
         reason = f"ticket worktree {wt} does not exist; run start-ticket first"
         return {"status": "fail", "ticket": ticket, "stage": "worktree", "reason": _one_line(reason)}
@@ -1459,6 +1559,7 @@ def gate_ticket(
         "review_path": str(review_evidence_path(repo_root, ticket)),
         "review_rules": fields["rules"],
         "review_context": fields["review_context"],
+        **_depth_fields(live),
     }
 
 
@@ -1485,11 +1586,14 @@ def land_ticket(
     wrong = _wrong_parent_reason(issue, parent)
     if wrong:
         return {"status": "refused", "ticket": ticket, "problems": [wrong]}
-    live = _issue_brief(issue)
+    live = _issue_brief(issue, config)
     touches = live["touches"]
     record = _brief_record(state_path, repo_root, ticket)
     if record is not None and _brief_changed(record, live):
         return {"status": "refused", "ticket": ticket, "problems": [_brief_change_reason(parent, ticket)]}
+    depth_error = _review_depth_error(live)
+    if depth_error:
+        return {"status": "refused", "ticket": ticket, "problems": [depth_error]}
     if not touches:
         return {"status": "refused", "ticket": ticket, "problems": ["the issue has no Touches"]}
     try:
@@ -1499,7 +1603,8 @@ def land_ticket(
     head = ticket_head_sha(repo_root, ticket)
     applied = _applying_must(parsed, touches)
     problems = _checks_input_problems(repo_root, ticket, live, applied) + _ticket_evidence_problems(
-        repo_root, ticket, head, parsed, applied, _gate_fields(ticket, live, applied)["review_context"]
+        repo_root, ticket, head, parsed, applied, _gate_fields(ticket, live, applied)["review_context"],
+        _review_lenses(live),
     )
     if problems:
         return {"status": "refused", "ticket": ticket, "problems": problems}
@@ -1532,7 +1637,8 @@ def _not_closable(
     if not _is_ancestor(repo_root, head, spec_head):
         return "merged after the spec checks ran; run close-wave again"
     applied = _applying_must(parsed, bong_tracker._extract_touches_from_issue(issue))
-    return "; ".join(_historical_evidence_problems(repo_root, ticket, head, parsed, applied))
+    live = _issue_brief(issue, config)
+    return "; ".join(_historical_evidence_problems(repo_root, ticket, head, parsed, applied, live))
 
 
 def _spec_dirty(spec_wt: Path, after_checks: bool) -> dict[str, Any]:
@@ -1996,7 +2102,10 @@ def build_parser() -> argparse.ArgumentParser:
             p_ticket.add_argument(
                 "--refresh",
                 action="store_true",
-                help="Replace the recorded Touches and Verification with the issue's current values",
+                help=(
+                    "Replace the recorded brief with the issue's current one; lowering the review depth "
+                    "needs the user's approval (decision review-depth-<ticket>)"
+                ),
             )
 
     p_close = sub.add_parser("close-wave", help="Run the spec checks, then close the merged tickets")

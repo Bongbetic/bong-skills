@@ -4,6 +4,8 @@ Open and answer through `.bong/refs/human-decisions.md`.
 
 For an external `needs-human` step, use `human-<T>` and a hash of the exact instructions and check as the revision. Ask the user to perform the steps and confirm completion. Require their confirmation and run the check before closing. Keep credentials out of decision records.
 
+Review depth is approved with the plan. When `start-ticket` or `gate-ticket` fails with stage `review-depth`, never send it to a worker. An unreadable `Review depth:` line: show the user the `reason` and fix the line with their answer (`ticket-edit`, then `start-ticket <N> <T> --refresh`). A refresh that would drop a lens comes with a `decision` object, key `review-depth-<T>`: restore the issue's line or the config entry, or open that decision with its `key`, `revision` and `question` unchanged, ask the user, record the answer, and rerun `start-ticket <N> <T> --refresh` only on `approve`. A lowered depth then needs a new gate and review.
+
 ## Publish
 
 1. When every child is closed, prune finished detail from `docs/context.md` (keep architecture, ADRs and gotchas). If the spec taught something meaningful that no lesson covers yet, run the learn step once (`references/learn.md`). Commit changes in `.bong/worktrees/spec-<N>`. Run `python3 .bong/scripts/bong_worktree.py run-checks <N> --spec` (including e2e). Pass the spec's End-to-End Verification with `--cmd` if it differs from configured checks or all checks are `none`. Fix failures on the spec branch or make tickets. On resume, reuse clean passing evidence only when the head and required commands still match.

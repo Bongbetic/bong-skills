@@ -20,9 +20,10 @@ description: Use when the user wants a feature or project planned, specified, or
    - An open design question: `Labels: ticket, needs-grilling`.
    - Blockers: `Blocked by: T1, T2` or `Blocked by: none`.
    - Verification runs without a shell: wrap shell syntax in `sh -c '...'`.
+   - Review depth by consequence, not size: migrations, auth, money, data deletion or public API get `Review depth: deep (<lens>, ...)` (`security`, `data`, `api`, `money`); others `standard`.
 8. Check the rules: run `python3 .bong/scripts/bong_flow.py rules --touches <glob> ...` once with all tickets' Touches; a rule binds the tickets its `applies` globs match, or all without `applies`. List each ticket that breaks a rule. The user resolves each: changes the ticket or the rule in `docs/rules.md`. Continue when the list is empty.
 9. Run `python3 .bong/scripts/bong_tracker.py lint-plan docs/plans/<file>.md`. Fix every error; rerun until it exits `0`.
-10. Approval gate. Show the ticket count by label, the wave order (what runs together, what waits), and each ticket's title, Touches, blockers and Acceptance Criteria. Ask through the host question tool: Approve, Adjust, Cancel. Get the user's explicit approval before creating any issue. Adjust: change the draft, go to step 8. Cancel: stop.
+10. Approval gate. Show the ticket count by label, the wave order (what runs together, what waits), and each ticket's title, Touches, blockers, review depth and Acceptance Criteria. Ask through the host question tool: Approve, Adjust, Cancel. Get the user's explicit approval before creating any issue. Adjust: change the draft, go to step 8. Cancel: stop.
 11. Publish: `python3 .bong/scripts/bong_tracker.py publish-plan docs/plans/<file>.md`. `--dry-run` prints the commands only. It marks created issues in the plan, so a rerun after a partial failure creates nothing twice.
 12. Set **Active Focus** in `docs/context.md` to parent `#<N>` and open tickets. Ask through the host question tool whether to commit the plan, `docs/context.md` and new `docs/research/` files, saying why: the spec branch is cut from committed history, so workers and the pull request would miss them. Commit only on a yes. Then ask what comes next: `bong-prototype` (when a prototype gate ticket exists) or `bong-orchestrate`.
 
@@ -43,6 +44,7 @@ description: Use when the user wants a feature or project planned, specified, or
 - Blocked by: none
 - Touches: src/shared/types.ts, tests/shared/types.test.ts
 - Verification: npm test -- tests/shared/types.test.ts
+- Review depth: standard
 
 **Scope**
 - ...

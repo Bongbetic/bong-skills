@@ -35,6 +35,7 @@ from bong_common import (
     masked_lines,
     matches_no_path,
     normalize_remote_url,
+    parse_review_depth,
     paths_conflict,
     resolve_repo_path,
     run_cmd,
@@ -301,6 +302,9 @@ def parse_plan_markdown(text: str) -> dict[str, Any]:
             if m_ver:
                 verification = m_ver.group(1).strip()
                 field_lines["verification"] = lineno
+                continue
+            if re.match(r"^(?:-\s*)?Review depth:", stripped, re.IGNORECASE):
+                field_lines.setdefault("review_depth", lineno)
 
         explicit_labels = list(labels)
         if "ticket" not in labels:
@@ -663,6 +667,9 @@ def _ticket_errors(ticket: dict[str, Any], ids: set[str]) -> list[dict[str, Any]
                     f"Touches entry {entry!r} matches no path; name real paths or globs",
                 )
             )
+    _, depth_error = parse_review_depth(ticket["raw_body"])
+    if depth_error:
+        out.append(_finding(tid, field_lines.get("review_depth", header), "bad-review-depth", depth_error))
     if "ready-for-agent" not in ticket["labels"]:
         return out
     if not ticket["touches"]:
@@ -1414,11 +1421,14 @@ class EvidenceError(ValueError):
         self.problems = problems
 
 
-def _rule_evidence_problems(config: dict[str, Any], repo_root: Path, tid: str, head: str) -> list[str]:
+def _rule_evidence_problems(
+    config: dict[str, Any], repo_root: Path, tid: str, head: str, issue: dict[str, Any] | None = None
+) -> list[str]:
     """Problems that block closing a ticket at head: the rules file, the evidence files and the rule results.
 
     This is the check land-ticket and close-wave make (bong_flow), read from the main checkout's rules. Only the
-    must rules the ticket's gate ran under bind the rule results.
+    must rules the ticket's gate ran under bind the rule results. The issue, when read, gives the review depth of
+    legacy evidence that recorded no brief.
     """
     # bong_flow imports this module when it loads, so it is imported here, when both are loaded.
     import bong_flow
@@ -1428,7 +1438,8 @@ def _rule_evidence_problems(config: dict[str, Any], repo_root: Path, tid: str, h
         applied = bong_flow._ticket_applying_must(config, repo_root, int(tid), parsed)
     except (RuntimeError, ValueError, OSError) as exc:
         return [f"cannot read ticket #{tid} for its Touches: {bong_flow._one_line(exc)}"]
-    return bong_flow._historical_evidence_problems(repo_root, int(tid), head, parsed, applied)
+    live = bong_flow._issue_brief(issue, config) if issue is not None else None
+    return bong_flow._historical_evidence_problems(repo_root, int(tid), head, parsed, applied, live)
 
 
 def _in_spec_branch(repo_root: Path, head: str, branch: str | None = None) -> bool:
@@ -1481,7 +1492,7 @@ def _check_ticket_evidence(
             [f"ticket branch {branch} was not found; a ticket without code needs --no-evidence \"<reason>\""],
         )
     head = ticket_head_sha(repo_root, tid)
-    problems = _rule_evidence_problems(config, repo_root, tid, head)
+    problems = _rule_evidence_problems(config, repo_root, tid, head, issue)
     if problems:
         raise EvidenceError(tid, problems)
     spec = _landing_spec_branch(tid, parent, issue, read_error)
