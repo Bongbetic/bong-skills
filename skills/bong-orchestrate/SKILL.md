@@ -23,7 +23,7 @@ description: Use when a parent spec issue with child tickets exists and the user
 
 4. Start: `python3 .bong/scripts/bong_flow.py start-ticket <N> <T>` per wave ticket (rerun for in-flight brief). Dispatch on `ok` only; else follow `error`/`reason`. Brief:
    - work in `worktree_path` inside `touches`; `body`, `acceptance_criteria`, `verification`;
-   - paste each `rules` text into every worker brief;
+   - paste each `rules` text and `learnings` lesson into every worker brief;
    - `docs/principles.md` by id; `docs/design.md` for UI; `docs/context.md` decisions that apply;
    - failing test first; commit when `verification` passes; write the summary to `handoff_path`;
    - never ask the user, edit issues, labels or the task list; if scope or rules block work, explain in the summary and stop.
@@ -50,7 +50,7 @@ description: Use when a parent spec issue with child tickets exists and the user
 9. Close the wave when every ticket is merged or parked (`blocked`, `needs-human`, `needs-grilling`): `python3 .bong/scripts/bong_flow.py close-wave <N> <T> [<T> ...]` (the merged tickets). All checks `none`: add `--cmd "<spec End-to-End command>"`.
    - `fail`: nothing closed. Fix in `.bong/worktrees/spec-<N>` (obey protected files/rules; non-trivial fixes need review or a ticket), commit, rerun. Stage `rules`: user fixes `docs/rules.md`.
    - `partial`: handle each `skipped` and `close_errors` entry.
-   - `ok` (or `partial`, handled): update and commit `docs/context.md` in `.bong/worktrees/spec-<N>` (architecture, decisions, Active Focus; <100 lines) for later waves/PR; step 3.
+   - `ok` (or `partial`, handled): update and commit `docs/context.md` in `.bong/worktrees/spec-<N>` (architecture, decisions, Active Focus; <100 lines) for later waves/PR; `lesson_candidates` not empty: `references/learn.md`; step 3.
 
 10. Failures and `blocked`: for a `blocked` ticket (no `failure` object), follow Human escalation in `references/escalation.md` directly (stop and ask the user: Retry, Release or Abandon). Otherwise read `failure` or `record-failure`: `advisor_required` or `human_escalation_required` -> `references/escalation.md`; neither -> send the failure to the worker and try again.
 

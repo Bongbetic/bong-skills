@@ -49,6 +49,9 @@ from bong_common import (
 )
 
 FAILURE_HISTORY_LIMIT = 5
+# Failures counted per ticket for the learn step (close-wave lesson candidates); the newest reasons are kept.
+LESSON_EVIDENCE_KEY = "lesson_evidence"
+LESSON_EVIDENCE_LIMIT = 10
 HERDR_FREE_MODES = ("subagents", "single")  # Modes in which no Herdr pane is needed.
 TAIL_LINES = 40
 ADVISOR_LOG_TAIL_LINES = 400
@@ -1027,6 +1030,24 @@ def require_human_decision(config: dict[str, Any], state: dict[str, Any], ticket
         raise HumanDecisionRequiredError(validate_id(ticket_id), decision, action)
 
 
+def _note_lesson_evidence(state: dict[str, Any], key: str, reason: str) -> None:
+    """Count a failure under state["lesson_evidence"], which close-wave reads for lesson candidates.
+
+    It sits outside the ticket record, so reset-failures (a human Retry) does not erase it and the escalation
+    revision, a hash of the ticket record, does not change. close-wave drops it when it closes the ticket.
+    """
+    store = state.get(LESSON_EVIDENCE_KEY)
+    if not isinstance(store, dict):
+        store = state[LESSON_EVIDENCE_KEY] = {}
+    entry = store.get(key)
+    entry = entry if isinstance(entry, dict) else {}
+    count = entry.get("failures")
+    count = count if isinstance(count, int) and not isinstance(count, bool) else 0
+    reasons = entry.get("reasons")
+    reasons = [item for item in reasons if isinstance(item, str)] if isinstance(reasons, list) else []
+    store[key] = {"failures": count + 1, "reasons": (reasons + [reason])[-LESSON_EVIDENCE_LIMIT:]}
+
+
 def record_failure(
     config: dict[str, Any],
     ticket_id: str | int,
@@ -1050,6 +1071,7 @@ def record_failure(
         stamp = {"timestamp": datetime.now(timezone.utc).isoformat(), "reason": text}
         entry["history"] = (_failure_history(entry) + [stamp])[-FAILURE_HISTORY_LIMIT:]
         locked["tickets"][key] = entry
+        _note_lesson_evidence(locked, key, text)
 
     saved = update_state(apply_failure, state_path=state_path, repo_root=root)
     entry = _ticket_entry(saved, key)

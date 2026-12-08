@@ -2992,5 +2992,296 @@ class TestStartTicketFailureCap(FlowRepoTestCase):
         self.assertEqual(self.start()[1]["status"], "ok")
 
 
+def lesson_doc(
+    title: str = "Mock the clock in token tests",
+    applies: str = "src/**",
+    status: str = "active",
+    updated: str = "2026-12-01",
+    retire: str | None = None,
+    fix: str = "Freeze time with a fixture.",
+) -> str:
+    """A docs/learnings/<slug>.md in the lesson format of references/learn.md."""
+    lines = [f"# {title}", "", f"- applies: {applies}", f"- status: {status}", f"- updated: {updated}"]
+    if retire is not None:
+        lines.append(f"- retire when: {retire}")
+    lines += [
+        "",
+        "## Root cause",
+        "Token expiry used the wall clock.",
+        "",
+        "## Evidence",
+        "Ticket #7 failed the gate three times near midnight.",
+        "",
+        "## Fix",
+        fix,
+        "",
+        "## Prevention",
+        "tests/test_token.py::test_expiry_is_clock_independent",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+LEARN_REFERENCE = helpers.REPO_ROOT / "skills" / "bong-orchestrate" / "references" / "learn.md"
+
+
+class TestParseLesson(unittest.TestCase):
+    def _codes(self, text: str, slug: str = "mock-the-clock") -> list[str]:
+        return [error["code"] for error in bong_flow.parse_lesson(slug, text, f"docs/learnings/{slug}.md")["errors"]]
+
+    def test_valid_lesson_gives_every_field(self) -> None:
+        parsed = bong_flow.parse_lesson("mock-the-clock", lesson_doc(retire="the clock library is removed"), "p.md")
+        self.assertEqual(parsed["errors"], [])
+        lesson = parsed["lesson"]
+        self.assertEqual(lesson["title"], "Mock the clock in token tests")
+        self.assertEqual(lesson["applies"], ["src/**"])
+        self.assertEqual((lesson["status"], lesson["updated"]), ("active", "2026-12-01"))
+        self.assertEqual(lesson["retire_when"], "the clock library is removed")
+        self.assertEqual(lesson["root_cause"], "Token expiry used the wall clock.")
+        self.assertEqual(lesson["fix"], "Freeze time with a fixture.")
+        self.assertEqual(lesson["prevention"], "tests/test_token.py::test_expiry_is_clock_independent")
+
+    def test_stale_lesson_parses_with_its_status(self) -> None:
+        parsed = bong_flow.parse_lesson("x", lesson_doc(status="stale"), "p.md")
+        self.assertEqual(parsed["lesson"]["status"], "stale")
+
+    def test_malformed_lessons_report_their_errors_and_give_no_lesson(self) -> None:
+        cases = {
+            "missing-title": "no title here\n",
+            "bad-status": lesson_doc(status="maybe"),
+            "bad-updated": lesson_doc(updated="2026-13-40"),
+            "bad-applies": lesson_doc(applies="/"),
+            "missing-section": lesson_doc().replace("## Evidence", "## Notes"),
+            "bad-field": lesson_doc().replace("- status: active", "- status: active\n- owner: me"),
+        }
+        for code, text in cases.items():
+            with self.subTest(code=code):
+                self.assertIn(code, self._codes(text))
+                self.assertIsNone(bong_flow.parse_lesson("x", text, "p.md")["lesson"])
+        self.assertIn("missing-field", self._codes(lesson_doc().replace("- updated: 2026-12-01\n", "")))
+        self.assertIn("bad-slug", self._codes(lesson_doc(), slug="Mock_Clock"))
+
+    def test_oversize_lesson_is_an_error(self) -> None:
+        self.assertIn("too-large", self._codes(lesson_doc(fix="x" * bong_flow.LESSON_BYTE_LIMIT)))
+
+    def test_the_example_in_learn_md_is_a_valid_lesson(self) -> None:
+        text = LEARN_REFERENCE.read_text(encoding="utf-8")
+        start = text.index("```markdown\n") + len("```markdown\n")
+        example = text[start:text.index("```", start)]
+        parsed = bong_flow.parse_lesson("example", example, "example.md")
+        self.assertEqual(parsed["errors"], [])
+        self.assertEqual(parsed["lesson"]["status"], "active")
+
+
+class LessonRepoTestCase(FlowRepoTestCase):
+    def _main_lesson(self, slug: str, text: str) -> None:
+        path = self.repo / "docs" / "learnings" / f"{slug}.md"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+    def _spec_lesson(self, slug: str, text: str) -> None:
+        """Commit a lesson on bong/spec-42 in the spec worktree, where the Orchestrator writes lessons."""
+        spec_wt = bong_worktree._ensure_spec_worktree(self.repo, "42", ".bong/config.json")
+        self._commit(spec_wt, f"docs/learnings/{slug}.md", text, f"lesson {slug}")
+
+    def _start(self, ticket: int, touches: str = "src/**", state: str = "ready-for-agent") -> dict[str, Any]:
+        if ticket not in self.tracker.issues:
+            body = issue_body(touches=touches, verification=PASS_CMD)
+            self.tracker.add(make_issue(ticket, ["ticket", state], body))
+        result = self._cli(["start-ticket", "42", str(ticket)])
+        self.assertEqual(result.exit_code, 0, result.stdout + result.stderr)
+        return self._json(result)
+
+
+class TestLearningsCommand(LessonRepoTestCase):
+    def test_lists_matching_lessons_newest_first(self) -> None:
+        self._main_lesson("api-a", lesson_doc("Api older", "src/api/**", updated="2026-11-01"))
+        self._main_lesson("api-b", lesson_doc("Api newer", "src/api/**", updated="2026-12-05"))
+        self._main_lesson("docs", lesson_doc("Docs only", "docs/**"))
+        self._main_lesson("old", lesson_doc("Retired api", "src/api/**", status="stale", updated="2026-12-08"))
+        out = self._json(self._cli(["learnings", "--touches", "src/api/users.py"]))
+        self.assertEqual([lesson["slug"] for lesson in out["learnings"]], ["api-b", "api-a", "old"])
+        self.assertEqual(out["learnings"][2]["status"], "stale")
+        self.assertEqual(self._json(self._cli(["learnings"]))["count"], 4)
+        self.assertEqual(self._json(self._cli(["learnings", "--touches", "lib/**"]))["learnings"], [])
+
+    def test_lint_reports_errors_oversize_and_duplicate_slugs(self) -> None:
+        self._main_lesson("good", lesson_doc("Same lesson"))
+        self._main_lesson("good-again", lesson_doc("Same  lesson!"))
+        self._main_lesson("big", lesson_doc("Big", fix="y" * 2000))
+        self._main_lesson("broken", "# Broken\n\n- status: active\n")
+        result = self._cli(["learnings", "--lint"])
+        self.assertEqual(result.exit_code, 1)
+        out = self._json(result)
+        self.assertEqual((out["status"], out["count"]), ("fail", 1))
+        by_file = {(error["file"], error["code"]) for error in out["errors"]}
+        self.assertIn(("docs/learnings/good-again.md", "duplicate-slug"), by_file)
+        self.assertIn(("docs/learnings/big.md", "too-large"), by_file)
+        self.assertIn(("docs/learnings/broken.md", "missing-field"), by_file)
+        self.assertIn(("docs/learnings/broken.md", "missing-section"), by_file)
+
+    def test_lint_is_clean_without_lessons_and_with_good_ones(self) -> None:
+        self.assertEqual(self._json(self._cli(["learnings", "--lint"]))["status"], "ok")
+        self._main_lesson("good", lesson_doc())
+        result = self._cli(["learnings", "--lint"])
+        self.assertEqual(result.exit_code, 0, result.stdout)
+        self.assertEqual(self._json(result)["count"], 1)
+
+    def test_listing_skips_a_bad_file_with_a_warning(self) -> None:
+        self._main_lesson("good", lesson_doc())
+        self._main_lesson("bad", "not a lesson\n")
+        out = self._json(self._cli(["learnings"]))
+        self.assertEqual([lesson["slug"] for lesson in out["learnings"]], ["good"])
+        self.assertIn("docs/learnings/bad.md", out["warnings"][0])
+
+    def test_parent_adds_the_spec_branch_lessons_and_its_copy_wins(self) -> None:
+        self._spec_lesson("spec-only", lesson_doc("Written in this spec"))
+        self._main_lesson("shared", lesson_doc("Shared lesson"))
+        self._spec_lesson("shared", lesson_doc("Shared lesson", status="stale"))
+        without = self._json(self._cli(["learnings"]))
+        self.assertEqual([lesson["slug"] for lesson in without["learnings"]], ["shared"])
+        with_parent = self._json(self._cli(["learnings", "--parent", "42"]))
+        by_slug = {lesson["slug"]: lesson for lesson in with_parent["learnings"]}
+        self.assertEqual(set(by_slug), {"spec-only", "shared"})
+        self.assertEqual(by_slug["shared"]["status"], "stale")
+        self.assertEqual(by_slug["shared"]["path"], "bong/spec-42:docs/learnings/shared.md")
+        self.assertEqual(with_parent["sources"], ["docs/learnings", "bong/spec-42:docs/learnings"])
+
+    def test_lint_with_parent_sees_a_broken_lesson_committed_on_the_spec_branch(self) -> None:
+        self._main_lesson("good", lesson_doc())
+        self._spec_lesson("broken", "# Broken\n\n- applies: src/**\n")
+        self.assertEqual(self._cli(["learnings", "--lint"]).exit_code, 0)
+        result = self._cli(["learnings", "--parent", "42", "--lint"])
+        self.assertEqual(result.exit_code, 1)
+        files = {error["file"] for error in self._json(result)["errors"]}
+        self.assertEqual(files, {"bong/spec-42:docs/learnings/broken.md"})
+
+    def test_a_lesson_that_is_not_utf8_is_skipped_alone(self) -> None:
+        self._spec_lesson("good", lesson_doc())
+        spec_wt = self.repo / ".bong" / "worktrees" / "spec-42"
+        (spec_wt / "docs" / "learnings" / "latin.md").write_bytes(b"\xe9\xe9 not a lesson\n")
+        self._git(spec_wt, "add", "docs/learnings/latin.md")
+        self._git(spec_wt, "commit", "-m", "latin-1 file")
+        out = self._json(self._cli(["learnings", "--parent", "42"]))
+        self.assertEqual([lesson["slug"] for lesson in out["learnings"]], ["good"])
+        self.assertIn("bong/spec-42:docs/learnings/latin.md", out["warnings"][0])
+
+
+class TestStartTicketLearnings(LessonRepoTestCase):
+    def test_no_matching_lesson_gives_an_empty_list(self) -> None:
+        self._main_lesson("docs", lesson_doc("Docs only", "docs/**"))
+        out = self._start(801, "src/**")
+        self.assertEqual(out["learnings"], [])
+        self.assertNotIn("learnings_warnings", out)
+
+    def test_at_most_three_active_lessons_newest_first(self) -> None:
+        for day in range(1, 6):
+            self._main_lesson(f"l{day}", lesson_doc(f"Lesson {day}", "src/**", updated=f"2026-12-0{day}"))
+        self._main_lesson("stale", lesson_doc("Stale one", "src/**", status="stale", updated="2026-12-09"))
+        out = self._start(802, "src/auth/**")
+        self.assertEqual([lesson["slug"] for lesson in out["learnings"]], ["l5", "l4", "l3"])
+        first = out["learnings"][0]
+        self.assertEqual(first["title"], "Lesson 5")
+        self.assertEqual(first["fix"], "Freeze time with a fixture.")
+        self.assertNotIn("status", first)
+
+    def test_a_lesson_committed_on_the_spec_branch_reaches_the_next_ticket(self) -> None:
+        self.assertEqual(self._start(803)["learnings"], [])
+        self._spec_lesson("mock-the-clock", lesson_doc())
+        self._main_lesson("merged-earlier", lesson_doc("From a merged spec", updated="2026-11-01"))
+        out = self._start(804)
+        self.assertEqual([lesson["slug"] for lesson in out["learnings"]], ["mock-the-clock", "merged-earlier"])
+        self.assertEqual(out["learnings"][0]["path"], "bong/spec-42:docs/learnings/mock-the-clock.md")
+
+    def test_a_lesson_marked_stale_on_the_spec_branch_is_not_returned(self) -> None:
+        self._main_lesson("shared", lesson_doc("Shared lesson"))
+        self._spec_lesson("shared", lesson_doc("Shared lesson", status="stale"))
+        self.assertEqual(self._start(805)["learnings"], [])
+
+    def test_a_malformed_lesson_is_skipped_with_a_warning(self) -> None:
+        self._main_lesson("good", lesson_doc())
+        self._spec_lesson("broken", "# Broken\n\n- applies: src/**\n")
+        out = self._start(806)
+        self.assertEqual(out["status"], "ok")
+        self.assertEqual([lesson["slug"] for lesson in out["learnings"]], ["good"])
+        self.assertEqual(len(out["learnings_warnings"]), 1)
+        self.assertIn("bong/spec-42:docs/learnings/broken.md", out["learnings_warnings"][0])
+
+    def test_adding_a_lesson_changes_no_review_context_or_brief_record(self) -> None:
+        self._start(807)
+        wt = self._ticket(807, "src/a.py")
+        first = self._json(self._cli(["gate-ticket", "42", "807"]))
+        self.assertEqual(first["status"], "pass", first)
+        self._write_review(807, "PASS", self._head(wt))
+        brief = self._state_file()["briefs"]["807"]
+
+        self._spec_lesson("mock-the-clock", lesson_doc())
+        rerun = self._start(807)
+        self.assertEqual([lesson["slug"] for lesson in rerun["learnings"]], ["mock-the-clock"])
+        self.assertEqual(self._state_file()["briefs"]["807"], brief)
+        second = self._json(self._cli(["gate-ticket", "42", "807"]))
+        self.assertEqual(second["status"], "pass", second)
+        self.assertEqual(second["review_context"], first["review_context"])
+        landed = self._cli(["land-ticket", "42", "807"])
+        self.assertEqual(self._json(landed)["status"], "merged", landed.stdout)
+
+
+class TestCloseWaveLessonCandidates(LessonRepoTestCase):
+    def _config(self) -> dict[str, Any]:
+        return json.loads(config_text(PASS_CMD))
+
+    def _land(self, ticket: int, rel: str) -> None:
+        self._land_ready(ticket, rel)
+        self.assertEqual(self._cli(["land-ticket", "42", str(ticket)]).exit_code, 0)
+
+    def test_a_wave_that_passed_first_time_names_no_candidate(self) -> None:
+        self._land(901, "src/a.py")
+        self._land(902, "src/b.py")
+        out = self._json(self._cli(["close-wave", "42", "901", "902"]))
+        self.assertEqual(out["status"], "ok", out)
+        self.assertEqual(out["lesson_candidates"], [])
+
+    def test_failed_and_blocked_tickets_are_named_with_their_reasons(self) -> None:
+        self._land(903, "src/a.py")
+        self._land(904, "src/b.py")
+        self._land(905, "src/c.py")
+        bong_herdr.record_failure(self._config(), "903", "checks: failed check(s): test", repo_root=self.repo)
+        bong_herdr.record_failure(self._config(), "904", "review: token expiry untested", repo_root=self.repo)
+        out = self._json(self._cli(["close-wave", "42", "903", "904", "905"]))
+        self.assertEqual(out["status"], "ok", out)
+        self.assertEqual(
+            out["lesson_candidates"],
+            [
+                {"ticket": 903, "failures": 1, "blocked_review": False, "reasons": ["checks: failed check(s): test"]},
+                {"ticket": 904, "failures": 1, "blocked_review": True, "reasons": ["review: token expiry untested"]},
+            ],
+        )
+        self.assertEqual(self._state_file().get("lesson_evidence"), {})
+
+    def test_a_human_retry_reset_keeps_the_candidate(self) -> None:
+        self._land(906, "src/a.py")
+        bong_herdr.record_failure(self._config(), "906", "checks: failed check(s): test", repo_root=self.repo)
+        bong_herdr.reset_failures("906", repo_root=self.repo)
+        out = self._json(self._cli(["close-wave", "42", "906"]))
+        self.assertEqual([item["ticket"] for item in out["lesson_candidates"]], [906])
+
+    def test_a_skipped_ticket_is_not_named_and_keeps_its_evidence(self) -> None:
+        self._land(907, "src/a.py")
+        self._ready(908, "src/b.py")
+        bong_herdr.record_failure(self._config(), "908", "checks: failed check(s): test", repo_root=self.repo)
+        out = self._json(self._cli(["close-wave", "42", "907", "908"]))
+        self.assertEqual(out["status"], "partial")
+        self.assertEqual(out["lesson_candidates"], [])
+        self.assertIn("908", self._state_file()["lesson_evidence"])
+
+    def test_a_failed_spec_check_names_no_candidate(self) -> None:
+        self._land(909, "src/a.py")
+        bong_herdr.record_failure(self._config(), "909", "checks: failed check(s): test", repo_root=self.repo)
+        (self.repo / ".bong" / "config.json").write_text(config_text(FAIL_CMD), encoding="utf-8")
+        out = self._json(self._cli(["close-wave", "42", "909"]))
+        self.assertEqual(out["status"], "fail")
+        self.assertNotIn("lesson_candidates", out)
+        self.assertIn("909", self._state_file()["lesson_evidence"])
+
+
 if __name__ == "__main__":
     unittest.main()

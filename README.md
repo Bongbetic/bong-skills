@@ -145,11 +145,36 @@ Rules are the `## Rules` section of `docs/rules.md`, one per line:
 - **Verify:** `gate-ticket` runs each applying `must` rule's `check` and records it as `rule:R7`. A `check` on a `should` rule produces a warning. The reviewer marks each applying `must` rule `ok` or `fail` on the `Rules:` line. `land-ticket` and `ticket-close --verified` refuse a `fail` or a missing rule. For spec integration, `close-wave` runs the current check commands from the main checkout against the merged spec for rule IDs bound at the gate that still apply. An edited check for a bound ID can fail integration. A new ID applies to tickets gated after it is added.
 - **Change:** only the user changes rules. A ticket may not edit the protected files (rules, principles, `AGENTS.md`, `CLAUDE.md`, `.bong/config.json`, `.bong/scripts/`, `.bong/refs/`) unless its Touches names the exact file. A ticket that cannot be done without breaking a rule goes to `needs-grilling`.
 
+## Lessons
+
+A lesson is one file, `docs/learnings/<slug>.md`, in the target project. The Orchestrator writes it on the spec branch with the wave's `docs/context.md` update, only after a verified failure, a review correction or a spec that taught something; routine success writes nothing. `docs/context.md` links the lessons that matter now under Known Gotchas. The folder appears with the first lesson.
+
+```
+# Mock the clock in token expiry tests
+
+- applies: src/auth/**, tests/auth/**
+- status: active
+- updated: 2026-12-09
+- retire when: token expiry no longer reads the system clock
+
+## Root cause
+## Evidence
+## Fix
+## Prevention
+```
+
+Each section holds a short paragraph; a file is at most 1500 bytes. `applies` globs match like Touches.
+
+- **Read back:** `start-ticket` returns up to 3 `active` lessons whose `applies` overlap the ticket's Touches, newest `updated` first, as `learnings`, read from the main checkout's `docs/learnings/` and from `bong/spec-N` (whose copy wins). The Orchestrator pastes them into the worker brief. Lessons are advice: they are not part of the recorded brief or `review_context`, so adding one invalidates no gate or review. A malformed lesson is skipped and named in `learnings_warnings`.
+- **Trigger:** `close-wave` returns `lesson_candidates`: each ticket it closed that had recorded failures, with `failures`, `reasons` and `blocked_review`. The counts survive `reset-failures`. An empty list means the learn step is skipped. A candidate does not force a lesson: the Orchestrator writes at most one per run, and only when it would change what a future worker does on a different ticket and the cause is likely to recur; otherwise it writes nothing and says so in one line.
+- **Ladder:** a regression test or check first (in its own ticket, or in a fix before its gate passes), else a written lesson, and a rule change only as a proposal to the user. A lesson that recurs moves up the ladder. Procedure: `skills/bong-orchestrate/references/learn.md`.
+- **Commands:** `bong_flow.py learnings --touches <glob> ... --parent N` lists matching lessons; `bong_flow.py learnings --parent N --lint` reports format errors (in the main checkout and the committed spec branch), oversize files and duplicate slugs.
+
 ## Scripts
 
 Setup copies five scripts into `.bong/scripts/`. Commands print compact JSON; put `--pretty` before the subcommand to indent it. `--help` on each script lists its subcommands.
 
-- `bong_flow.py`: workflow, rules and decisions (`preflight`, `resume`, `start-ticket`, `gate-ticket`, `land-ticket`, `close-wave`, `release-ticket`, `rules`, `decision-open`, `decision-answer`).
+- `bong_flow.py`: workflow, rules and decisions (`preflight`, `resume`, `start-ticket`, `gate-ticket`, `land-ticket`, `close-wave`, `release-ticket`, `rules`, `learnings`, `decision-open`, `decision-answer`).
 - `bong_tracker.py`: issue tracker commands (`ready-wave`, `list-triage`, `ticket-state`, `ticket-edit`, `finish-spec`).
 - `bong_herdr.py`: Herdr panes, read-only worker observation, failures and the Advisor.
 - `bong_worktree.py`: git worktrees and checks (`prepare-spec`, `run-checks`, `cleanup-spec`).
@@ -161,12 +186,12 @@ Setup copies five scripts into `.bong/scripts/`. Commands print compact JSON; pu
 
 1. `bong_flow.py preflight --need 4`, then `bong_flow.py resume --parent N` for one suggested action per child.
 2. `bong_tracker.py ready-wave --parent N`: the next wave of unblocked tickets with disjoint Touches.
-3. `bong_flow.py start-ticket N T` creates the spec branch and ticket worktree, sets `in-progress` and returns the worker brief and handoff path. A new spec branch starts from the configured local base branch, with its `origin` tracking ref as a fallback. A configured base missing at both refs is an error. Legacy configs without `remote.branch` use the current checkout.
+3. `bong_flow.py start-ticket N T` creates the spec branch and ticket worktree, sets `in-progress` and returns the worker brief (with up to 3 matching lessons) and handoff path. A new spec branch starts from the configured local base branch, with its `origin` tracking ref as a fallback. A configured base missing at both refs is an error. Legacy configs without `remote.branch` use the current checkout.
 4. A worker implements the ticket in its worktree and commits.
 5. `bong_flow.py gate-ticket N T`: checks Touches, a clean commit, the checks and the rules; sets `in-review`.
 6. `bong-review` runs in a fresh context (in `single` mode, the Orchestrator pauses for a fresh-session or manual review) and writes the review file.
 7. `bong_flow.py land-ticket N T`: merges the reviewed commit into `bong/spec-N`.
-8. `bong_flow.py close-wave N T ...`: runs the spec checks and closes the merged tickets. The Orchestrator then syncs `docs/context.md` and returns to step 2.
+8. `bong_flow.py close-wave N T ...`: runs the spec checks and closes the merged tickets. The Orchestrator then syncs `docs/context.md`, runs the learn step when `lesson_candidates` is not empty, and returns to step 2.
 9. When all children close, commit the final `docs/context.md` update on the spec branch. Run `bong_worktree.py run-checks N --spec`. Pass the spec's End-to-End Verification with `--cmd` when the configured checks do not already cover that command. Preview publication with `bong_tracker.py finish-spec N --dry-run`, record the user's answer and publish with `bong_tracker.py finish-spec N --approval REVISION` after approval.
 
 Use `bong_tracker.py list-triage --parent N` for a parent spec or `bong_tracker.py list-triage --ticket T` for an individual issue. Use unfiltered `bong_tracker.py list-triage` for repository-wide triage. Triage reports next actions. Implementation requires a separate request or explicit authorization in the same request.

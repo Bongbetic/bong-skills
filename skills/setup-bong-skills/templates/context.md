@@ -18,4 +18,4 @@ Keep this file under ~100 lines. Read before starting work; update when architec
 
 ## Known Gotchas
 
-<!-- Active constraints, environment quirks, or subtle edge cases discovered during implementation. -->
+<!-- One line per active gotcha, linking its lesson file: - <gotcha>: docs/learnings/<slug>.md. The detail (root cause, evidence, fix, prevention) lives in docs/learnings/, not here; link only the lessons that matter now. -->

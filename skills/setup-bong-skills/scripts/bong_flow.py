@@ -8,11 +8,13 @@ so a skill makes one call where it used to make several.
 from __future__ import annotations
 
 import argparse
+import datetime
 import hashlib
 import json
 import re
 import shlex
 import shutil
+import subprocess
 import sys
 import uuid
 from collections.abc import Callable
@@ -84,6 +86,17 @@ _RULE_HEAD_RE = re.compile(r"^(\S+)\s+\[([^\]]*)\]\s*(.*)$")
 _RULE_ID_RE = re.compile(r"R[0-9]+")
 _APPLIES_MARK = " | applies:"
 _CHECK_MARK = " | check:"
+# Lessons: one file per lesson, docs/learnings/<slug>.md, read back into the worker brief by start-ticket.
+LEARNINGS_RELDIR = "docs/learnings"
+LESSON_BYTE_LIMIT = 1500  # three lessons stay small in a worker brief
+LESSON_BRIEF_LIMIT = 3
+LESSON_STATUSES = ("active", "stale")
+LESSON_FIELDS = ("applies", "status", "updated", "retire when")
+LESSON_REQUIRED_FIELDS = ("applies", "status", "updated")
+LESSON_SECTIONS = ("root cause", "evidence", "fix", "prevention")
+_LESSON_SLUG_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+_LESSON_FIELD_RE = re.compile(r"^-\s+([A-Za-z][A-Za-z ]*?)\s*:\s*(.*)$")
+_LESSON_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 PYTHON_MIN = (3, 10)
 CONTEXT7_DEFAULT_CMD = "npx ctx7@latest"  # the default in references/context7.md
 # Hint and home page for each external tool that preflight names when it is missing.
@@ -462,10 +475,13 @@ def _record_brief(
 
 
 def _forget_brief(state_path: str, repo_root: Path, ticket: int) -> None:
+    """Drop a closed ticket's brief record and its lesson evidence in one state update."""
+
     def drop(state: dict[str, Any]) -> None:
-        briefs = state.get("briefs")
-        if isinstance(briefs, dict):
-            briefs.pop(str(ticket), None)
+        for name in ("briefs", bong_herdr.LESSON_EVIDENCE_KEY):
+            store = state.get(name)
+            if isinstance(store, dict):
+                store.pop(str(ticket), None)
 
     update_state(drop, state_path=state_path, repo_root=repo_root)
 
@@ -1227,7 +1243,8 @@ def start_ticket(
 
     handoff = worker_handoff_path(repo_root, ticket)
     handoff.parent.mkdir(parents=True, exist_ok=True)
-    return {
+    lessons, lesson_warnings = _brief_lessons(repo_root, parent, touches)
+    out = {
         "status": "ok",
         **base,
         "touches": touches,
@@ -1236,7 +1253,11 @@ def start_ticket(
         "body": body,
         "handoff_path": str(handoff.resolve()),
         "rules": [{"id": rule["id"], "text": rule["text"]} for rule in applied],
+        "learnings": lessons,
     }
+    if lesson_warnings:
+        out["learnings_warnings"] = lesson_warnings
+    return out
 
 
 def _failed_results(record: dict[str, Any]) -> list[dict[str, Any]]:
@@ -1538,6 +1559,26 @@ def _cleanup_closed(repo_root: Path, parent: int, ticket: int, state_path: str) 
     return error
 
 
+def _lesson_candidate(evidence: Any, ticket: int) -> dict[str, Any] | None:
+    """A ticket that failed (a gate failure or a recorded failure such as a BLOCKED review) before it passed.
+
+    blocked_review is true when a recorded reason starts with 'review:', the reason bong-orchestrate records for
+    a BLOCKED verdict. None for a ticket with no recorded failure.
+    """
+    entry = evidence.get(str(ticket)) if isinstance(evidence, dict) else None
+    failures = entry.get("failures") if isinstance(entry, dict) else None
+    if not isinstance(failures, int) or isinstance(failures, bool) or failures < 1:
+        return None
+    reasons = entry.get("reasons")
+    reasons = [item for item in reasons if isinstance(item, str)] if isinstance(reasons, list) else []
+    return {
+        "ticket": ticket,
+        "failures": failures,
+        "blocked_review": any(reason.startswith("review:") for reason in reasons),
+        "reasons": reasons,
+    }
+
+
 def _spec_changed_files(repo_root: Path, parent: int, config_path: str) -> list[str]:
     """Files changed on bong/spec-<parent> relative to the configured base branch (or empty if unknown)."""
     spec_br = bong_worktree._spec_branch(parent)
@@ -1615,6 +1656,9 @@ def close_wave(
     closed: list[int] = []
     skipped: list[dict[str, Any]] = []
     close_errors: list[dict[str, Any]] = []
+    candidates: list[dict[str, Any]] = []
+    # Read before the loop: closing a ticket resets its failures and drops its lesson evidence.
+    evidence = load_state(state_path, repo_root).get(bong_herdr.LESSON_EVIDENCE_KEY)
     comment_tail = f"spec checks pass at {spec['head_sha'][:12]}."
     for ticket in tickets:
         reason = _not_closable(config, repo_root, parent, ticket, parsed, spec["head_sha"])
@@ -1630,6 +1674,9 @@ def close_wave(
             close_errors.append({"ticket": ticket, "error": f"close failed: {_one_line(exc)}"})
             continue
         closed.append(ticket)
+        candidate = _lesson_candidate(evidence, ticket)
+        if candidate is not None:
+            candidates.append(candidate)
         if close_result.get("labels") == "failed":
             label_error = _one_line(close_result.get("labels_error", ""))
             fix = f"remove them with: python3 .bong/scripts/bong_tracker.py ticket-label {ticket} --remove in-review"
@@ -1647,6 +1694,7 @@ def close_wave(
         "skipped": skipped,
         "close_errors": close_errors,
         "spec_checks": "pass",
+        "lesson_candidates": candidates,
     }
 
 
@@ -1675,6 +1723,239 @@ def rules_listing(repo_root: Path, touches: list[str] | None, lint: bool) -> dic
         }
     listed = parsed["rules"] if touches is None else applying_rules(parsed["rules"], touches)
     return {"count": len(listed), "rules": [_public_rule(rule) for rule in listed]}
+
+
+def _lesson_error(path: str, line: int, code: str, message: str) -> dict[str, Any]:
+    return {"file": path, **_error(line, code, message)}
+
+
+def _lesson_title_key(title: str) -> str:
+    """The slug a title reduces to; two lessons with the same key are the same lesson written twice."""
+    return "-".join(re.findall(r"[a-z0-9]+", title.lower()))
+
+
+def _lesson_field_errors(path: str, fields: dict[str, tuple[int, str]]) -> list[dict[str, Any]]:
+    found: list[dict[str, Any]] = []
+    for name in LESSON_REQUIRED_FIELDS:
+        if name not in fields:
+            found.append(_lesson_error(path, 1, "missing-field", f"no '- {name}: ...' line"))
+    if "applies" in fields:
+        line, value = fields["applies"]
+        globs = _globs(value)
+        if not globs:
+            found.append(_lesson_error(path, line, "bad-applies", "applies names no glob"))
+        for glob in globs:
+            if matches_no_path(glob):
+                found.append(_lesson_error(path, line, "bad-applies", f"applies glob {glob!r} matches no path"))
+    if "status" in fields and fields["status"][1] not in LESSON_STATUSES:
+        line, value = fields["status"]
+        found.append(_lesson_error(path, line, "bad-status", f"status {value!r} must be active or stale"))
+    if "updated" in fields:
+        line, value = fields["updated"]
+        try:
+            valid = bool(_LESSON_DATE_RE.fullmatch(value)) and bool(datetime.date.fromisoformat(value))
+        except ValueError:
+            valid = False
+        if not valid:
+            found.append(_lesson_error(path, line, "bad-updated", f"updated {value!r} must be a date YYYY-MM-DD"))
+    if "retire when" in fields and not fields["retire when"][1]:
+        found.append(_lesson_error(path, fields["retire when"][0], "bad-field", "retire when is empty"))
+    return found
+
+
+def parse_lesson(slug: str, text: str, path: str) -> dict[str, Any]:
+    """One lesson file: '# title', '- key: value' fields, then the four '## ' sections. HTML comments are ignored.
+
+    Returns {"lesson": dict or None, "errors": [...]}; a file with any error gives no lesson.
+    """
+    errors: list[dict[str, Any]] = []
+    size = len(text.encode("utf-8"))
+    if size > LESSON_BYTE_LIMIT:
+        errors.append(_lesson_error(path, 1, "too-large", f"{size} bytes; the limit is {LESSON_BYTE_LIMIT}"))
+    if not _LESSON_SLUG_RE.fullmatch(slug):
+        errors.append(_lesson_error(path, 1, "bad-slug", f"file name {slug!r} must be lower-case words joined by -"))
+    title = ""
+    fields: dict[str, tuple[int, str]] = {}
+    sections: dict[str, list[str]] = {}
+    current: str | None = None
+    for line_no, line in enumerate(_visible_lines(text), start=1):
+        stripped = line.strip()
+        if not title:
+            if not stripped:
+                continue
+            if not stripped.startswith("# ") or not stripped[2:].strip():
+                errors.append(_lesson_error(path, line_no, "missing-title", "the first line must be '# <title>'"))
+                return {"lesson": None, "errors": errors}
+            title = stripped[2:].strip()
+            continue
+        if stripped.startswith("## "):
+            current = stripped[3:].strip().lower()
+            if current not in LESSON_SECTIONS:
+                errors.append(_lesson_error(path, line_no, "unknown-section", f"unknown section {stripped[3:]!r}"))
+            elif current in sections:
+                errors.append(_lesson_error(path, line_no, "duplicate-section", f"section {stripped[3:]!r} repeats"))
+            sections.setdefault(current, [])
+            continue
+        if current is not None:
+            if stripped:
+                sections[current].append(stripped)
+            continue
+        if not stripped:
+            continue
+        match = _LESSON_FIELD_RE.match(stripped)
+        name = match.group(1).lower() if match else ""
+        if name not in LESSON_FIELDS:
+            errors.append(_lesson_error(path, line_no, "bad-field", f"expected '- <field>: <value>': {stripped}"))
+        elif name in fields:
+            errors.append(_lesson_error(path, line_no, "bad-field", f"field {name!r} repeats"))
+        else:
+            fields[name] = (line_no, match.group(2).strip())
+    if not title:
+        errors.append(_lesson_error(path, 1, "missing-title", "the file is empty"))
+        return {"lesson": None, "errors": errors}
+    errors.extend(_lesson_field_errors(path, fields))
+    for name in LESSON_SECTIONS:
+        if not sections.get(name):
+            message = f"section '## {name.capitalize()}' is missing or empty"
+            errors.append(_lesson_error(path, 1, "missing-section", message))
+    if errors:
+        errors.sort(key=lambda item: item["line"])
+        return {"lesson": None, "errors": errors}
+    lesson = {
+        "slug": slug,
+        "title": title,
+        "path": path,
+        "applies": _globs(fields["applies"][1]),
+        "status": fields["status"][1],
+        "updated": fields["updated"][1],
+        "retire_when": fields.get("retire when", (0, ""))[1],
+        **{name.replace(" ", "_"): " ".join(sections[name]) for name in LESSON_SECTIONS},
+    }
+    return {"lesson": lesson, "errors": []}
+
+
+def _checkout_lesson_files(repo_root: Path) -> dict[str, tuple[str, str]]:
+    """slug -> (path, text) for each docs/learnings/*.md in the main checkout's working tree."""
+    folder = repo_root / LEARNINGS_RELDIR
+    if not folder.is_dir():
+        return {}
+    return {
+        path.stem: (f"{LEARNINGS_RELDIR}/{path.name}", path.read_text(encoding="utf-8", errors="replace"))
+        for path in sorted(folder.glob("*.md"))
+        if path.is_file()
+    }
+
+
+def _branch_lesson_files(repo_root: Path, branch: str) -> dict[str, tuple[str, str]] | None:
+    """slug -> (branch:path, text) for each docs/learnings/*.md committed on branch; None when the branch is absent.
+
+    ls-tree on refs/heads/<branch> doubles as the branch check, so a tag or remote ref of that name never counts.
+    """
+    ref = f"refs/heads/{branch}"
+    listing = run_cmd(["git", "ls-tree", "-z", ref, "--", f"{LEARNINGS_RELDIR}/"], cwd=repo_root, check=False)
+    if listing.returncode != 0:
+        return None
+    found: dict[str, tuple[str, str]] = {}
+    for item in listing.stdout.split("\0"):
+        meta, _, rel = item.partition("\t")
+        if meta.split(" ")[1:2] != ["blob"] or not rel.endswith(".md"):
+            continue
+        # Bytes, decoded like a checkout file, so one file in another encoding does not hide the other lessons.
+        shown = subprocess.run(["git", "show", f"{ref}:{rel}"], cwd=repo_root, capture_output=True, check=False)
+        if shown.returncode == 0:
+            found[Path(rel).stem] = (f"{branch}:{rel}", shown.stdout.decode("utf-8", errors="replace"))
+    return found
+
+
+def load_lessons(repo_root: Path, parent: int | None) -> dict[str, Any]:
+    """Every lesson visible to a ticket of spec parent, with the format errors found.
+
+    Lessons come from the main checkout's docs/learnings/ (lessons of merged specs) and, with a parent whose
+    branch exists, from docs/learnings/ committed on bong/spec-<parent>, where the Orchestrator writes them
+    during the spec. The spec branch copy of a slug wins. A file with an error gives no lesson.
+    """
+    files = _checkout_lesson_files(repo_root)
+    sources = [LEARNINGS_RELDIR]
+    if parent is not None:
+        branch = bong_worktree._spec_branch(parent)
+        committed = _branch_lesson_files(repo_root, branch)
+        if committed is not None:
+            files.update(committed)
+            sources.append(f"{branch}:{LEARNINGS_RELDIR}")
+    lessons: list[dict[str, Any]] = []
+    errors: list[dict[str, Any]] = []
+    first_by_key: dict[str, str] = {}
+    for slug in sorted(files):
+        path, text = files[slug]
+        parsed = parse_lesson(slug, text, path)
+        errors.extend(parsed["errors"])
+        lesson = parsed["lesson"]
+        if lesson is None:
+            continue
+        key = _lesson_title_key(lesson["title"])
+        if key in first_by_key:
+            message = f"same title slug {key!r} as {first_by_key[key]}; update that lesson instead"
+            errors.append(_lesson_error(path, 1, "duplicate-slug", message))
+            continue
+        first_by_key[key] = path
+        lessons.append(lesson)
+    return {"lessons": lessons, "errors": errors, "sources": sources}
+
+
+def _lesson_order(lesson: dict[str, Any]) -> tuple[int, int, str]:
+    """Active before stale, then the most recently updated, then by slug."""
+    updated = datetime.date.fromisoformat(lesson["updated"]).toordinal()
+    return (0 if lesson["status"] == "active" else 1, -updated, lesson["slug"])
+
+
+def matching_lessons(lessons: list[dict[str, Any]], touches: list[str] | None) -> list[dict[str, Any]]:
+    """The lessons whose applies globs overlap the Touches (all when touches is None), in _lesson_order."""
+    listed = [lesson for lesson in lessons if touches is None or _rule_globs_cover(lesson["applies"], touches)]
+    return sorted(listed, key=_lesson_order)
+
+
+def _error_line(item: dict[str, Any]) -> str:
+    return f"{item['file']} line {item['line']}: {item['message']}"
+
+
+def _brief_lessons(repo_root: Path, parent: int, touches: list[str]) -> tuple[list[dict[str, Any]], list[str]]:
+    """Up to LESSON_BRIEF_LIMIT active lessons for the worker brief, and a warning per unreadable lesson file.
+
+    Lessons are advice: they never fail start-ticket and are not part of the recorded brief or review context.
+    """
+    try:
+        loaded = load_lessons(repo_root, parent)
+    except (OSError, RuntimeError, ValueError) as exc:
+        return [], [f"lessons not read: {_one_line(exc)}"]
+    active = [lesson for lesson in loaded["lessons"] if lesson["status"] == "active"]
+    chosen = matching_lessons(active, touches)[:LESSON_BRIEF_LIMIT]
+    brief = [{key: value for key, value in lesson.items() if key != "status"} for lesson in chosen]
+    seen: set[str] = set()
+    warnings: list[str] = []
+    for item in loaded["errors"]:
+        if item["file"] not in seen:
+            seen.add(item["file"])
+            warnings.append(f"skipped lesson {_error_line(item)}")
+    return brief, warnings
+
+
+def learnings_listing(repo_root: Path, parent: int | None, touches: list[str] | None, lint: bool) -> dict[str, Any]:
+    """The lessons of docs/learnings/ (and bong/spec-<parent>), only those that overlap touches when given."""
+    loaded = load_lessons(repo_root, parent)
+    if lint:
+        status = "fail" if loaded["errors"] else "ok"
+        return {
+            "status": status,
+            "count": len(loaded["lessons"]),
+            "sources": loaded["sources"],
+            "errors": loaded["errors"],
+            "warnings": [],
+        }
+    listed = matching_lessons(loaded["lessons"], touches)
+    out: dict[str, Any] = {"count": len(listed), "sources": loaded["sources"], "learnings": listed}
+    if loaded["errors"]:
+        out["warnings"] = [f"skipped lesson {_error_line(item)}" for item in loaded["errors"]]
+    return out
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1736,6 +2017,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--touches", nargs="+", default=None, metavar="PATTERN", help="Only the rules that apply to these Touches"
     )
     p_rules.add_argument("--lint", action="store_true", help="Report rule errors and warnings; fails on any error")
+
+    p_learn = sub.add_parser("learnings", help="List the lessons in docs/learnings/, or lint them")
+    p_learn.add_argument(
+        "--touches", nargs="+", default=None, metavar="PATTERN", help="Only the lessons whose applies globs overlap"
+    )
+    p_learn.add_argument("--parent", default=None, help="Also read the lessons committed on bong/spec-<parent>")
+    p_learn.add_argument("--lint", action="store_true", help="Report lesson format errors; fails on any error")
     return parser
 
 
@@ -1744,6 +2032,9 @@ def _run(args: argparse.Namespace, repo_root: Path) -> dict[str, Any]:
         return preflight(args.need, args.config, repo_root)
     if args.command == "rules":
         return rules_listing(repo_root, args.touches, args.lint)
+    if args.command == "learnings":
+        parent = None if args.parent is None else _num(args.parent)
+        return learnings_listing(repo_root, parent, args.touches, args.lint)
     if args.command == "decision-open":
         return decision_open(repo_root, args.state, _num(args.parent), args.key, args.revision, args.question, args.replaces)
     if args.command == "decision-answer":

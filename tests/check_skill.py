@@ -41,7 +41,9 @@ STANDARD_LABEL_NAMES = frozenset(name for name, _, _ in bong_tracker.STANDARD_LA
 
 # Raised ~10% after the 2026-12-08 audit fixes so clarity and workflow guards do not force unrelated cuts.
 BUDGETS = {
-    "bong-orchestrate": 6620,  # Step 7: in herdr mode a set roles.reviewer reviews in its own pane (+20 bytes).
+    # Step 7: in herdr mode a set roles.reviewer reviews in its own pane (+20 bytes). Learn step: lessons
+    # (`learnings`) go into every worker brief in step 4 and step 9 points to references/learn.md (+77 bytes).
+    "bong-orchestrate": 6697,
     "setup-bong-skills": 4800,
     "bong-plan": 4600,
     "bong-review": 3300,

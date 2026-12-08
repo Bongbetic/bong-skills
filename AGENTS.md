@@ -7,7 +7,7 @@ This repository defines the `Bongbetic/bong-skills` agent skill pack (`skills.sh
 - `skills/<name>/SKILL.md`: 6 skills (`setup-bong-skills`, `bong-plan`, `bong-prototype`, `bong-triage`, `bong-orchestrate`, `bong-review`). Each needs frontmatter with `name` matching its directory and a `Use when` description.
 - `skills/setup-bong-skills/scripts/`: Python 3 CLIs `bong_flow.py`, `bong_tracker.py`, `bong_herdr.py`, `bong_worktree.py`. `bong_common.py` is a library they import, not a command.
 - `skills/setup-bong-skills/references/`: reference files copied to `.bong/refs/` (`protocol.md`, `host-tools.md`, `context7.md`, `human-decisions.md`), plus `interview.md`, which setup reads and does not copy.
-- `skills/bong-orchestrate/references/`: reference files only `bong-orchestrate` reads (`herdr.md`, `escalation.md`, `decisions.md`).
+- `skills/bong-orchestrate/references/`: reference files only `bong-orchestrate` reads (`herdr.md`, `escalation.md`, `decisions.md`, `learn.md`).
 - `skills/setup-bong-skills/templates/`: starter files for target projects.
 - `tests/`: standard-library `unittest` suite. `tests/check_skill.py` checks each SKILL.md for budget, description, commands, labels, removed keys, references and must-keep rules. `tests/evals/triggers.md` lists trigger prompts; `tests/evals/smoke.md` is a manual smoke run in a real Herdr session.
 - `CHANGELOG.md`: user-visible changes.
