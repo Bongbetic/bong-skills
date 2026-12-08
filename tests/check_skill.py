@@ -42,7 +42,8 @@ STANDARD_LABEL_NAMES = frozenset(name for name, _, _ in bong_tracker.STANDARD_LA
 BUDGETS = {
     "bong-orchestrate": 6000,
     "setup-bong-skills": 4400,
-    "bong-plan": 4000,
+    # Raised from 4000: step 12 asks to commit the plan, so workers and the pull request get it (found by the end-to-end run).
+    "bong-plan": 4200,
     "bong-review": 3000,
     "bong-prototype": 2800,
     "bong-triage": 2800,

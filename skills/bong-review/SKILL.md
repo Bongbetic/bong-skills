@@ -12,8 +12,8 @@ The reviewer is independent of the author: a fresh context, never the one that w
 3. Run `python3 .bong/scripts/bong_tracker.py ticket-view <T> --full` (Acceptance Criteria, Scope, Out of Scope, Touches). Read `docs/principles.md`, `docs/context.md`, and `docs/design.md` (UI only) from the main checkout, not the ticket branch. Read `git diff bong/spec-<N>...bong/ticket-<T>`. Get applying rules: `python3 .bong/scripts/bong_flow.py rules --touches <glob> ...`.
 
 4. Apply the lenses; each finding is a Blocker or Suggestion.
-   - Spec: map each Acceptance Criterion to a named test or command, run it in `.bong/worktrees/ticket-<T>`, and list it under Evidence. A stub, `TODO` or mocked unit under test standing in for behaviour, or a change outside Scope or Touches, is a Blocker. Each new boundary and failure path has a test with a literal expected value.
-   - Rules: a `must` rule in `review_rules` with a `check` passed the gate: mark it `ok`, do not rerun. Judge other applying rules from the diff. Broken `must` is a Blocker; broken `should` a Suggestion.
+   - Spec: map each Acceptance Criterion to a named test or command, run it in `.bong/worktrees/ticket-<T>`, and list it under Evidence. A stub, `TODO` or mocked unit under test standing in for behaviour, a change outside Scope or Touches, or a new boundary or failure path without a literal-value test, is a Blocker.
+   - Rules: a `must` rule in `review_rules` with a `check` passed the gate (`rule:<ID>` in `ticket-<T>-checks.json`): mark it `ok`, do not rerun. Judge other applying rules from the diff. Broken `must` is a Blocker; broken `should` a Suggestion.
    - Craft: judge against `docs/principles.md`; cite the id (`P7`), never restate it. Skip principles `docs/rules.md` switches off by id. Security, correctness or data risk is a Blocker, the rest Suggestions. Unknown library API: check it per `.bong/refs/context7.md`.
    - Design, UI files only: a break of `docs/design.md` (tokens, components, required states, breakpoints, accessibility) is a Blocker.
 
@@ -27,8 +27,8 @@ Rules: R1 ok, R4 ok
 
 - Line 1: `Verdict: PASS` with zero Blockers, else `Verdict: BLOCKED`.
 - Line 2: `Head:` and the full `head_sha`.
-- Line 3: every applying `must` rule by id from `review_rules`, `ok` or `fail`; `Rules: none` if there are none. Keep `should` rules off. Any `fail` makes it `BLOCKED`.
+- Line 3: every applying `must` rule by id from `review_rules`, `ok` or `fail`; `Rules: none` if none. Keep `should` rules off. Any `fail` makes it `BLOCKED`.
 
-Below them: `Blockers:` (numbered; `file:line`, criterion, rule or principle id, smallest fix), `Suggestions:` (at most 5), `Evidence:` (commands run, their results).
+Below them: `Blockers:` (numbered, or `none`; `file:line`, criterion, rule or principle id, smallest fix), `Suggestions:` (at most 5), `Evidence:` (commands, results).
 
 Return the verdict line and Blockers to the caller.
