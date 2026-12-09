@@ -80,8 +80,9 @@ RULE_LEVELS = ("must", "should")
 # Configured checks that run only at the end of a spec (run-checks --spec with no --exclude), not at a gate or wave.
 END_ONLY_CHECKS = ("e2e",)
 LANDED_NOTE = (
-    "landed, but its evidence files are missing or invalid; ask the user, "
-    "then close with ticket-close --verified --no-evidence"
+    "landed, but its evidence files are missing or invalid, and a landed ticket cannot be gated again; "
+    "ticket-close --verified --no-evidence refuses until the user approves the decision it names: open it, "
+    "ask the user, record the answer, then rerun the close"
 )
 ESCALATION_NOTE = (
     "at the human-escalation point with no recorded approval, so land-ticket refuses it; open this row's decision "
@@ -1914,9 +1915,34 @@ def close_wave(
     }
 
 
-def release_ticket(config: dict[str, Any], repo_root: Path, ticket: int, to: str, reason: str | None) -> dict[str, Any]:
-    """Move a stuck ticket to ready-for-agent or blocked. The worktree and branch stay."""
-    bong_tracker.ticket_state(config, repo_root, str(ticket), to)
+# ticket-state sets these only on a ticket already cleared for a worker, so their label alone shows that.
+IN_FLIGHT_RELEASE_STATES = frozenset({"in-progress", "in-review"})
+
+
+def release_ticket(
+    config: dict[str, Any],
+    repo_root: Path,
+    ticket: int,
+    to: str,
+    reason: str | None,
+    state_path: str = DEFAULT_STATE_PATH,
+) -> dict[str, Any]:
+    """Move a stuck ticket to ready-for-agent or blocked. The worktree and branch stay.
+
+    An in-progress or in-review ticket, or a blocked one that start-ticket started (a recorded brief), goes back to
+    ready-for-agent on the user's Release choice or the resume release action without a ready-<T> decision. Any
+    other ticket needs that decision, as ticket-state ready-for-agent does: anyone can set blocked, so a blocked
+    label alone does not show that the ticket was ever cleared for a worker.
+    """
+    approved = False
+    if to == bong_tracker.READY_STATE:
+        state = _workflow_state(bong_tracker._extract_labels(bong_tracker.ticket_view(config, repo_root, str(ticket))))
+        started = _brief_record(state_path, repo_root, ticket) is not None
+        approved = state in IN_FLIGHT_RELEASE_STATES or (state == "blocked" and started)
+    try:
+        bong_tracker.ticket_state(config, repo_root, str(ticket), to, state_path=state_path, approved=approved)
+    except bong_tracker.DecisionRequiredError as exc:
+        return {"status": "refused", "ticket": ticket, "problems": exc.problems, "decision": exc.decision}
     if reason:
         bong_tracker.ticket_comment(config, repo_root, str(ticket), reason)
     return {"status": "ok", "ticket": ticket, "state": to}
@@ -2260,7 +2286,7 @@ def _run(args: argparse.Namespace, repo_root: Path) -> dict[str, Any]:
         return decision_answer(repo_root, args.state, _num(args.parent), args.key, args.revision, args.id, args.answer)
     config = _load_valid_config(args.config, repo_root)
     if args.command == "release-ticket":
-        return release_ticket(config, repo_root, _num(args.ticket), args.to, args.reason)
+        return release_ticket(config, repo_root, _num(args.ticket), args.to, args.reason, args.state)
     parent = _num(args.parent)
     if args.command == "resume":
         return resume(config, repo_root, parent, args.state)

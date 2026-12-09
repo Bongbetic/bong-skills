@@ -33,6 +33,7 @@ from bong_common import (
     lens_label,
     load_config,
     load_json,
+    load_state,
     masked_lines,
     matches_no_path,
     normalize_remote_url,
@@ -105,6 +106,10 @@ TICKET_STATE_LABELS: tuple[str, ...] = (
     "needs-human",
     "needs-grilling",
 )
+
+READY_STATE = "ready-for-agent"
+# States of a ticket already cleared for a worker; the CLI moves a ticket into in-progress or in-review only from one.
+IN_FLIGHT_STATES = frozenset({READY_STATE, "in-progress", "in-review"})
 
 # An open issue carrying any of these is already in the workflow, so list-triage skips it.
 TRIAGE_SKIP_LABELS = WORKFLOW_STATE_LABELS | frozenset(TICKET_STATE_LABELS)
@@ -1344,11 +1349,34 @@ def ticket_label(
     return {"ticket": int(tid), "added": add_labels, "removed": remove_labels}
 
 
-def ticket_state(config: dict[str, Any], repo_root: Path, ticket_id: str, state: str) -> dict[str, Any]:
-    """Set one workflow state label and remove the other state labels and needs-triage in one edit call."""
+def ticket_state(
+    config: dict[str, Any],
+    repo_root: Path,
+    ticket_id: str,
+    state: str,
+    *,
+    state_path: str = DEFAULT_STATE_PATH,
+    approved: bool = False,
+) -> dict[str, Any]:
+    """Set one workflow state label and remove the other state labels and needs-triage in one edit call.
+
+    ready-for-agent sends the issue text to a worker, so it needs the user's approved decision ready-<T> for the
+    ticket as it reads now (require_ticket_decision). approved is for internal callers that already hold the
+    user's approval, such as release-ticket; the CLI never passes it.
+    """
     if state not in TICKET_STATE_LABELS:
         raise ValueError(f"Unknown ticket state {state!r}; expected one of {', '.join(TICKET_STATE_LABELS)}.")
     tid = validate_id(ticket_id)
+    if state == READY_STATE and not approved:
+        verify_remote_lock(config, repo_root)
+        issue = ticket_view(config, repo_root, tid)
+        question = (
+            f"Mark ticket #{tid} ready-for-agent, so a worker gets its body as ticket-view {tid} --full shows it "
+            "and its Verification command runs at the gate?"
+        )
+        require_ticket_decision(
+            repo_root, state_path, tid, issue, READY_DECISION, question, "ticket-state ready-for-agent"
+        )
     # A ticket that has a state has been triaged, so needs-triage goes in the same edit.
     others = [lbl for lbl in TICKET_STATE_LABELS if lbl != state] + ["needs-triage"]
     ticket_label(config, repo_root, tid, [state], others)
@@ -1450,6 +1478,56 @@ class EvidenceError(ValueError):
         super().__init__(f"Refusing to close ticket #{ticket}: " + "; ".join(problems))
         self.ticket = ticket
         self.problems = problems
+
+
+class DecisionRequiredError(EvidenceError):
+    """A command refused until the user approves decision (key, revision, question) under spec parent."""
+
+    def __init__(self, ticket: str, problems: list[str], decision: dict[str, Any]) -> None:
+        super().__init__(ticket, problems)
+        self.decision = decision
+
+
+# Decision keys and revision prefixes the tracker computes and enforces itself, per ticket.
+CLOSE_DECISION = ("human", "close")
+READY_DECISION = ("ready", "ready")
+
+
+def ticket_revision(prefix: str, tid: str, issue: dict[str, Any]) -> str:
+    """<prefix>-<12 hex>: a hash of the ticket number, title and raw body, so an edit voids an earlier approval."""
+    body = str(issue.get("body") or issue.get("description") or "")
+    inputs = [int(tid), str(issue.get("title") or ""), body]
+    return f"{prefix}-{hashlib.sha256(json.dumps(inputs, ensure_ascii=True).encode('ascii')).hexdigest()[:12]}"
+
+
+def require_ticket_decision(
+    repo_root: Path,
+    state_path: str,
+    tid: str,
+    issue: dict[str, Any],
+    kind: tuple[str, str],
+    question: str,
+    command: str,
+) -> None:
+    """Raise DecisionRequiredError unless decision <key>-<tid> is approved for the live ticket's revision.
+
+    The decision is looked up under any spec, as bong_herdr._approved does. The refusal names the spec to open it
+    under: the ticket's parent, or the ticket's own number when it has none.
+    """
+    from bong_herdr import _approved
+
+    key, revision = f"{kind[0]}-{tid}", ticket_revision(kind[1], tid, issue)
+    if _approved(load_state(state_path, repo_root), key, revision):
+        return
+    parent = _extract_parent_from_issue(issue) or int(tid)
+    problem = (
+        f"{command} needs the user's recorded approval for ticket #{tid} as it reads now. Open decision {key} "
+        f"revision {revision} under spec #{parent} with decision-open, ask the user and record the answer; "
+        f"approve lets {command} continue"
+    )
+    raise DecisionRequiredError(
+        tid, [problem], {"parent": parent, "key": key, "revision": revision, "question": question}
+    )
 
 
 def _rule_evidence_problems(
@@ -1681,11 +1759,15 @@ def ticket_close(
     parent: str | int | None = None,
     approved_design: str | None = None,
     config_path: str = DEFAULT_CONFIG_PATH,
+    state_path: str = DEFAULT_STATE_PATH,
 ) -> dict[str, Any]:
     """Close an issue ONLY when --verified is asserted and its evidence passes, or no_evidence gives a reason.
 
     parent is the spec whose branch must contain the ticket head. Only close_wave passes it, and it has already
     checked that the issue names that parent (bong_flow._not_closable); without it, the issue's parent is read.
+
+    no_evidence on a prototype ticket rests on the approved design check. On any other ticket it needs the user's
+    approved decision human-<T> for the ticket's current revision (require_ticket_decision).
 
     The close command runs first; a failed close leaves no label edit and no comment. Then one label edit removes
     every workflow state label and needs-triage, and the closing comment goes last. A failed label edit is reported
@@ -1719,6 +1801,17 @@ def ticket_close(
             raise EvidenceError(tid, [f"Cannot verify approved design: {exc}"]) from exc
     elif approved_design is not None:
         raise EvidenceError(tid, ["--approved-design only applies to prototype tickets."])
+    elif reason is not None:
+        # Outside the prototype gate, only the user can say a ticket is done without evidence.
+        # The question carries no tracker text: it is passed on a command line and shown to the user as is.
+        question = (
+            f"Close ticket #{tid}, as ticket-view {tid} --full shows it, as verified without evidence files? "
+            "Approve only if its work is done and checked another way: a human step, a duplicate, a fix in "
+            "another commit, or a landed merge whose evidence is missing."
+        )
+        require_ticket_decision(
+            repo_root, state_path, tid, issue, CLOSE_DECISION, question, "ticket-close --no-evidence"
+        )
 
     if reason is None:
         evidence: dict[str, Any] = {
@@ -2070,7 +2163,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_state = sub.add_parser("ticket-state", help="Set one workflow state label and remove the other state labels")
     p_state.add_argument("ticket_id", help="Issue number")
-    p_state.add_argument("state", choices=TICKET_STATE_LABELS, help="Workflow state label to set")
+    # dest differs from the global --state (the state file path), which a positional "state" would overwrite.
+    p_state.add_argument(
+        "workflow_state", metavar="state", choices=TICKET_STATE_LABELS, help="Workflow state label to set"
+    )
 
     p_cmt = sub.add_parser("ticket-comment", help="Add a comment to an issue")
     p_cmt.add_argument("ticket_id", help="Issue number")
@@ -2098,7 +2194,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-evidence",
         default=None,
         metavar="<reason>",
-        help="Close without evidence files (prototype or needs-human tickets); the reason goes in the closing comment",
+        help=(
+            "Close without evidence files (prototype or needs-human tickets); the reason goes in the closing comment. "
+            "Outside a prototype it needs the user's approved decision human-<T>"
+        ),
     )
     p_cls.add_argument(
         "--approved-design",
@@ -2196,10 +2295,29 @@ def main(argv: list[str] | None = None) -> int:
                     "depth approved with the plan. Only the user lowers it: start-ticket refuses the lowered ticket "
                     f"with decision review-depth-{tid}, and removes the label itself once the user approves."
                 )
+            state_labels = [label for label in args.add if label in TICKET_STATE_LABELS]
+            if state_labels:
+                raise ValueError(
+                    f"ticket-label does not add {', '.join(state_labels)}: a workflow state is set with "
+                    f"ticket-state {tid} <state>, which keeps one state at a time and asks for the user's "
+                    "approval where a state needs it."
+                )
             out = ticket_label(config, repo_root, tid, args.add, args.remove)
         elif args.command == "ticket-state":
             tid = validate_id(args.ticket_id)
-            out = ticket_state(config, repo_root, tid, args.state)
+            if args.workflow_state in IN_FLIGHT_STATES - {READY_STATE}:
+                # in-progress and in-review belong to tickets already cleared for a worker; anything else is
+                # marked ready-for-agent first, which needs the user's approval.
+                verify_remote_lock(config, repo_root)
+                labels = _extract_labels(ticket_view(config, repo_root, tid))
+                if not labels & IN_FLIGHT_STATES:
+                    current = ", ".join(sorted(labels & set(TICKET_STATE_LABELS))) or "no state"
+                    raise ValueError(
+                        f"ticket #{tid} has {current}; ticket-state sets {args.workflow_state} only on a ticket "
+                        f"that is ready-for-agent, in-progress or in-review. Mark it ready first: ticket-state "
+                        f"{tid} ready-for-agent, which needs the user's approval."
+                    )
+            out = ticket_state(config, repo_root, tid, args.workflow_state, state_path=args.state)
         elif args.command == "ticket-comment":
             tid = validate_id(args.ticket_id)
             text = _read_text_arg(args.body, args.body_file)
@@ -2219,7 +2337,7 @@ def main(argv: list[str] | None = None) -> int:
             text = _read_text_arg(args.comment, args.comment_file)
             out = ticket_close(
                 config, repo_root, tid, args.verified, comment_text=text, no_evidence=args.no_evidence,
-                approved_design=args.approved_design, config_path=args.config,
+                approved_design=args.approved_design, config_path=args.config, state_path=args.state,
             )
         elif args.command == "finish-spec":
             result = finish_spec(
@@ -2242,6 +2360,10 @@ def main(argv: list[str] | None = None) -> int:
 
         emit(out, pretty=args.pretty)
         return 0
+    except DecisionRequiredError as exc:
+        refusal = {"status": "refused", "ticket": exc.ticket, "problems": exc.problems, "decision": exc.decision}
+        emit(refusal, pretty=args.pretty)
+        return 1
     except EvidenceError as exc:
         emit({"status": "refused", "ticket": exc.ticket, "problems": exc.problems}, pretty=args.pretty)
         return 1

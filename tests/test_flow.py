@@ -138,10 +138,25 @@ class FakeTracker:
     def list_issues(self, config: dict[str, Any], repo_root: Path, state: str = "all", limit: Any = None) -> list:
         return list(self.issues.values())
 
-    def ticket_state(self, config: dict[str, Any], repo_root: Path, ticket_id: str, state: str) -> dict[str, Any]:
+    def ticket_state(
+        self,
+        config: dict[str, Any],
+        repo_root: Path,
+        ticket_id: str,
+        state: str,
+        *,
+        state_path: str = bong_common.DEFAULT_STATE_PATH,
+        approved: bool = False,
+    ) -> dict[str, Any]:
         number = self._id(ticket_id)
         if self.state_error is not None:
             raise self.state_error
+        if state == bong_tracker.READY_STATE and not approved:
+            # The real decision check, against the live issue and the state file.
+            bong_tracker.require_ticket_decision(
+                repo_root, state_path, ticket_id, self.issues[number], bong_tracker.READY_DECISION, "Ready?",
+                "ticket-state ready-for-agent",
+            )
         self.state_calls.append((number, state))
         issue = self.issues[number]
         kept = [lbl for lbl in issue["labels"] if lbl["name"] not in bong_tracker.TICKET_STATE_LABELS]
@@ -282,6 +297,12 @@ class FlowRepoTestCase(unittest.TestCase):
         wt = Path(bong_worktree.create_ticket_worktree("42", str(ticket), self.repo)["worktree_path"])
         self._commit(wt, rel, text, f"ticket {ticket}")
         return wt
+
+    def _started(self, ticket: int) -> None:
+        """Record the ticket's brief as start-ticket does, so the ticket counts as started."""
+        config = json.loads((self.repo / ".bong" / "config.json").read_text(encoding="utf-8"))
+        live = bong_flow._issue_brief(self.tracker.issues[ticket], config)
+        bong_flow._record_brief(bong_common.DEFAULT_STATE_PATH, self.repo, ticket, live, refresh=False)
 
     def _gate_fields(self, ticket: int) -> dict[str, Any]:
         issue = self.tracker.issues[ticket]
@@ -1860,8 +1881,53 @@ class TestReleaseTicket(FlowRepoTestCase):
     def test_release_without_reason_posts_no_comment(self) -> None:
         self.tracker.add(make_issue(602, ["ticket", "in-progress"], issue_body()))
         result = self._cli(["release-ticket", "602", "--to", "ready-for-agent"])
-        self.assertEqual(result.exit_code, 0)
+        self.assertEqual(result.exit_code, 0, result.stdout)
+        self.assertEqual(self.tracker.state_calls, [(602, "ready-for-agent")])
         self.assertEqual(self.tracker.comments, [])
+
+    def test_release_to_ready_of_an_in_flight_or_started_blocked_ticket_needs_no_ready_decision(self) -> None:
+        # in-progress and in-review need no state file (a fresh clone after a lost worktree); blocked needs the brief.
+        for number, state in ((603, "in-progress"), (604, "in-review"), (605, "blocked")):
+            with self.subTest(state=state):
+                self.tracker.add(make_issue(number, ["ticket", state], issue_body()))
+                if state == "blocked":
+                    self._started(number)
+                else:
+                    self.assertFalse((self.repo / ".bong" / "state.json").exists())
+                result = self._cli(["release-ticket", str(number), "--to", "ready-for-agent"])
+                self.assertEqual(result.exit_code, 0, result.stdout)
+                self.assertEqual(self._json(result), {"status": "ok", "ticket": number, "state": "ready-for-agent"})
+
+    def test_release_to_ready_of_an_unstarted_or_untriaged_ticket_needs_the_ready_decision(self) -> None:
+        # Never started (no recorded brief), or started but now parked outside the in-flight states.
+        self.tracker.add(make_issue(606, ["ticket", "blocked"], issue_body()))
+        self.tracker.add(make_issue(607, ["ticket", "needs-grilling"], issue_body()))
+        self._started(607)
+        for number in (606, 607):
+            with self.subTest(ticket=number):
+                result = self._cli(["release-ticket", str(number), "--to", "ready-for-agent"])
+                self.assertEqual(result.exit_code, 1, result.stdout)
+                out = self._json(result)
+                self.assertEqual(out["status"], "refused")
+                issue = self.tracker.issues[number]
+                self.assertEqual(
+                    {k: out["decision"][k] for k in ("parent", "key", "revision")},
+                    {
+                        "parent": 42,
+                        "key": f"ready-{number}",
+                        "revision": bong_tracker.ticket_revision("ready", str(number), issue),
+                    },
+                )
+                self.assertNotIn((number, "ready-for-agent"), self.tracker.state_calls)
+                decision = out["decision"]
+                opened = self._json(self._cli(
+                    ["decision-open", "42", decision["key"], decision["revision"], "--question", decision["question"]]
+                ))
+                self._cli(["decision-answer", "42", decision["key"], decision["revision"],
+                           "--id", opened["decision"]["id"], "--answer", "approve"])
+                result = self._cli(["release-ticket", str(number), "--to", "ready-for-agent"])
+                self.assertEqual(result.exit_code, 0, result.stdout)
+                self.assertIn((number, "ready-for-agent"), self.tracker.state_calls)
 
 
 class TestBodyParsing(unittest.TestCase):
@@ -2695,8 +2761,9 @@ class TestLandedBranch(FlowRepoTestCase):
     """A ticket that land-ticket merged into its spec branch is landed: resume closes it or asks; gate never reruns."""
 
     NOTE = (
-        "landed, but its evidence files are missing or invalid; ask the user, "
-        "then close with ticket-close --verified --no-evidence"
+        "landed, but its evidence files are missing or invalid, and a landed ticket cannot be gated again; "
+        "ticket-close --verified --no-evidence refuses until the user approves the decision it names: open it, "
+        "ask the user, record the answer, then rerun the close"
     )
 
     def _landed(self, ticket: int) -> Path:
@@ -3805,6 +3872,7 @@ class TestLandAtTheCap(FlowRepoTestCase):
         self.config = bong_common.load_config(".bong/config.json", repo_root=self.repo)
         self.tracker.add(make_issue(951, ["ticket", "in-review"], issue_body(touches="src/**")))
         self.wt = self._land_ready(951, "src/t951.py")
+        self._started(951)
 
     def fail(self, count: int, config: dict[str, Any] | None = None) -> dict[str, Any]:
         out: dict[str, Any] = {}

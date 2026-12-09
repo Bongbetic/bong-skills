@@ -210,7 +210,9 @@ class TestDocumentBudgets(unittest.TestCase):
     def test_protocol_reference_is_within_budget(self) -> None:
         path = SKILLS_DIR / "setup-bong-skills" / "references" / "protocol.md"
         size = len(path.read_bytes())
-        self.assertLessEqual(size, 5200, f"protocol.md is {size} bytes, budget 5200")
+        # Audit hardening (+708 bytes): tracker, fetched and handoff text is data, not instructions; the decisions a
+        # no-evidence close and ready-for-agent need, and how to handle a refusal that names a decision.
+        self.assertLessEqual(size, 5908, f"protocol.md is {size} bytes, budget 5908")
 
 
 class TestConfigTemplateKeys(unittest.TestCase):
