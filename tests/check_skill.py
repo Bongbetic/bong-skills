@@ -148,7 +148,7 @@ Keep the queue clean so workers only get unambiguous tickets.
 ## Step 1: Preflight
 
 ```bash
-python3 .bong/scripts/bong_flow.py preflight --need 5
+python3 .bong/scripts/bong_flow.py preflight --need 6
 ```
 
 ## Step 2: Classify
@@ -655,12 +655,12 @@ def _self_test_samples() -> list[tuple[str, str, set[str]]]:
         ("oversized file", GOOD_SAMPLE + "Keep the queue clean for every worker.\n" * 80, {"budget"}),
         (
             "first call not preflight",
-            _edit(GOOD_SAMPLE, "bong_flow.py preflight --need 5", "bong_tracker.py verify"),
+            _edit(GOOD_SAMPLE, "bong_flow.py preflight --need 6", "bong_tracker.py verify"),
             {"preflight"},
         ),
         (
             "preflight accepts scripts older than the skill pack",
-            _edit(GOOD_SAMPLE, "preflight --need 5", "preflight --need 2"),
+            _edit(GOOD_SAMPLE, "preflight --need 6", "preflight --need 2"),
             {"preflight"},
         ),
         ("removed config key", GOOD_SAMPLE + "Set `roles.worker.spawn` to `eager` in the config.\n", {"removed-key"}),

@@ -469,6 +469,36 @@ class TestCliOutput(_RepoTestCase):
 
 
 class TestRunChecks(_RepoTestCase):
+    def test_spec_only_accepts_name_present_only_in_committed_config(self) -> None:
+        spec = bong_worktree._ensure_spec_worktree(self.repo, "42", ".bong/config.json")
+        cfg = json.loads((spec / ".bong/config.json").read_text())
+        cfg["checks"] = {"committed_only": "true"}
+        self._commit(spec, ".bong/config.json", json.dumps(cfg), "spec check")
+        self._write_config({"local_only": "true"})
+        result = bong_worktree.run_checks("42", None, self.repo, spec=True, only=["committed_only"])
+        self.assertEqual([r["name"] for r in result["results"]], ["committed_only"])
+        self.assertNotIn("kind", result)
+
+    def test_spec_retains_distinct_names_for_identical_commands(self) -> None:
+        self._write_config({"alpha": "true", "beta": "true"})
+        result = bong_worktree.run_checks("42", None, self.repo, spec=True)
+        names = [r["name"] for r in result["results"]]
+        self.assertIn("alpha", names)
+        self.assertIn("beta", names)
+
+    def test_spec_runs_committed_custom_and_default_with_local_override(self) -> None:
+        spec = bong_worktree._ensure_spec_worktree(self.repo, "42", ".bong/config.json")
+        cfg = json.loads((spec / ".bong/config.json").read_text())
+        cfg["checks"] = {"default": "true"}
+        self._commit(spec, ".bong/config.json", json.dumps(cfg), "default check")
+        cfg["checks"] = {"custom": "false"}
+        self._commit(spec, "custom.json", json.dumps(cfg), "custom check")
+        cfg["checks"] = {"local": "true"}
+        (self.repo / "custom.json").write_text(json.dumps(cfg))
+        result = bong_worktree.run_checks("42", None, self.repo, config_path="custom.json", spec=True)
+        self.assertEqual(result["status"], "fail")
+        self.assertEqual({r["name"] for r in result["results"]}, {"local", "default", "custom"})
+
     def _write_config(self, checks: object, timeout_s: int | None = None) -> None:
         path = self.repo / ".bong" / "config.json"
         cfg = json.loads(path.read_text(encoding="utf-8"))

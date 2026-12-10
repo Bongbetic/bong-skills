@@ -23,17 +23,19 @@ try:
 except ImportError:  # Non-POSIX platform: state updates run unlocked.
     fcntl = None
 
+SCRIPT_VERSION = 6
+
 def _installed_version() -> int:
-    """Report v5 only when every capability-bearing script was upgraded together."""
-    for name in ("bong_flow.py", "bong_tracker.py", "bong_worktree.py"):
+    """Report v6 only when every capability-bearing script was upgraded together."""
+    for name in ("bong_flow.py", "bong_tracker.py", "bong_worktree.py", "bong_herdr.py"):
         try:
             text = (Path(__file__).resolve().parent / name).read_text(encoding="utf-8")
         except OSError:
-            return 4
+            return 5
         match = re.search(r"(?m)^SCRIPT_VERSION = (\d+)\s*$", text)
-        if not match or int(match.group(1)) < 5:
-            return 4
-    return 5
+        if not match or int(match.group(1)) < 6:
+            return 5
+    return 6
 
 
 BONG_VERSION = _installed_version()

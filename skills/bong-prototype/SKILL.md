@@ -10,7 +10,7 @@ Write no production UI before the user approves the prototype and `docs/design.m
 ## Step 1: Preflight
 
 ```bash
-python3 .bong/scripts/bong_flow.py preflight --need 5
+python3 .bong/scripts/bong_flow.py preflight --need 6
 ```
 
 Stop if the script is missing or preflight fails: tell the user to run `setup-bong-skills`.
@@ -22,18 +22,18 @@ List flows, roles, data density, breakpoints and states (`default`, `loading`, `
 ## Step 2: Build
 
 - Write a clickable `.bong/prototypes/<slug>.html` or framework preview route, separate from production code.
-- If the visual direction is open, build 2 or 3 distinct directions the user can switch between.
+- For open visual direction, build 2 or 3 switchable directions.
 - Make every required state clickable. Wire tabs, dialogs and forms without backend persistence.
 
 ## Step 3: Present and decide
 
 1. Give the user the exact preview and its layout, palette, type and flow.
-2. For a spec ticket with a fingerprintable preview, use the `prototype-<T>` decision in `.bong/refs/human-decisions.md`. Otherwise ask manually.
-3. For pending or manual decisions, ask using `.bong/refs/protocol.md`: `Approve`, `Iterate`, `New direction`, recommended first. Continue only with approval of the exact preview. Both alternatives reject its revision. Revise and ask again.
+2. For a spec ticket with a fingerprintable preview, use the `prototype-<T>` decision in `.bong/refs/human-decisions.md`. For an unversioned dynamic preview, close requests a manual decision bound to the locked design blob.
+3. Ask pending decisions via `.bong/refs/protocol.md`: `Approve`, `Iterate`, `New direction`, recommended first. Continue only after exact preview approval. Both alternatives reject its revision. Revise and ask again.
 
 ## Step 4: Lock design.md
 
-Set `Status: active` in `docs/design.md` and fill every placeholder from the approved preview. Include its path and approval date, tokens, component and layout patterns, interactive states, breakpoints, keyboard and contrast. Target `WCAG 2.2 AA` unless the user specifies another standard. Record the decision in `docs/context.md`.
+Set `Status: active` in `docs/design.md` and fill every placeholder from the approved preview. Include `Preview: <path>` and approval date (and `Preview commit: <full-commit-id>` for a committed route), tokens, component and layout patterns, interactive states, breakpoints, keyboard and contrast. Target `WCAG 2.2 AA` unless the user specifies another standard. Record the decision in `docs/context.md`.
 
 ## Step 5: Verify the UI base and close the gate
 

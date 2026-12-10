@@ -84,28 +84,47 @@ def _read_by_script(name: str, scripts: str) -> bool:
 
 class TestRepoSkillPackaging(unittest.TestCase):
     def test_prior_version_is_rejected_by_current_skill_preflight(self) -> None:
-        with mock.patch.object(bong_flow, "BONG_VERSION", 4):
-            result = bong_flow._version_check(5)
+        with mock.patch.object(bong_flow, "BONG_VERSION", 5):
+            result = bong_flow._version_check(6)
         self.assertEqual(result["status"], "fail")
         self.assertIn("upgrade", result["detail"])
         for path in SKILL_FILES:
-            self.assertIn("preflight --need 5", _read(path))
+            self.assertIn("preflight --need 6", _read(path))
 
     def test_partial_upgrade_fails_preflight_even_with_new_common(self) -> None:
-        for stale in ("bong_flow.py", "bong_tracker.py", "bong_worktree.py"):
+        for stale in ("bong_tracker.py", "bong_worktree.py", "bong_common.py", "bong_herdr.py"):
             with self.subTest(stale=stale), tempfile.TemporaryDirectory() as temp:
                 scripts = Path(temp) / "scripts"
                 shutil.copytree(SCRIPT_DIR, scripts)
                 path = scripts / stale
-                path.write_text(_read(path).replace("SCRIPT_VERSION = 5\n", ""))
+                path.write_text(_read(path).replace("SCRIPT_VERSION = 6\n", ""))
                 result = subprocess.run(
-                    [sys.executable, str(scripts / "bong_flow.py"), "preflight", "--need", "5"],
+                    [sys.executable, str(scripts / "bong_flow.py"), "preflight", "--need", "6"],
                     cwd=temp, capture_output=True, text=True, check=False,
                 )
                 self.assertEqual(result.returncode, 1, result.stderr)
                 data = json.loads(result.stdout)
-                self.assertEqual(data["version"], 4)
+                self.assertEqual(data["version"], 5)
                 self.assertIn("upgrade", result.stdout)
+
+    def test_old_flow_can_import_new_tracker_with_old_common(self) -> None:
+        # Simulate an older common without operation_lock and an older flow that imports tracker
+        # before it can emit the version failure.
+        import ast
+        with tempfile.TemporaryDirectory() as temp:
+            scripts = Path(temp) / "scripts"
+            shutil.copytree(SCRIPT_DIR, scripts)
+            common = scripts / "bong_common.py"
+            source = common.read_text()
+            node = next(n for n in ast.parse(source).body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == "operation_lock")
+            lines = source.splitlines(keepends=True)
+            start = min([node.lineno, *(d.lineno for d in node.decorator_list)]) - 1
+            common.write_text("".join(lines[:start] + lines[node.end_lineno:]))
+            stub = scripts / "old_flow.py"
+            stub.write_text('import json, bong_tracker\nprint(json.dumps({"status": "fail", "version": 4, "need": 6}))\n')
+            result = subprocess.run([sys.executable, str(stub)], cwd=temp, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout)["status"], "fail")
 
     def test_all_skills_have_valid_frontmatter_and_symlinks(self) -> None:
         skills_dir = REPO_ROOT / "skills"

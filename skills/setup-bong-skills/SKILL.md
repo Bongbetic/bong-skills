@@ -8,11 +8,11 @@ description: Use when a repository has no .bong/config.json, preflight reports m
 ## 1. Pick the path
 
 ```bash
-python3 .bong/scripts/bong_flow.py preflight --need 5
+python3 .bong/scripts/bong_flow.py preflight --need 6
 ```
 
 - No `.bong/config.json` (a missing script is expected then): first run. Do steps 2 to 8.
-- `.bong/config.json` exists, and the script is missing or `version` fails: upgrade (last section). No interview.
+- `.bong/config.json` exists, and the script is missing, returns invalid JSON, or `version` fails: upgrade (last section). No interview.
 - `status` is `ok`: report checks and warnings, ask what to change, and change only that.
 - Another check fails (`tools`, `remote`, `auth`, `herdr`, `config`, `rules`): give the exact fix and rerun; for `tools`, give install guidance from `detail`; for `herdr`, also offer `subagents`. E.g. `gh`, `gt`, `glab` `auth login`; start inside Herdr. For `remote`, ask before any `git remote` change.
 

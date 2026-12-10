@@ -21,10 +21,43 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-SCRIPT_VERSION = 5
+SCRIPT_VERSION = 6
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
+
+# Check the complete installation before imports can fail on a partial upgrade.
+if __name__ == "__main__" and "preflight" in sys.argv[1:]:
+    incomplete = []
+    for _name in ("bong_flow.py", "bong_common.py", "bong_tracker.py", "bong_worktree.py", "bong_herdr.py"):
+        try:
+            _source = (SCRIPT_DIR / _name).read_text(encoding="utf-8")
+            _match = re.search(r"(?m)^SCRIPT_VERSION = (\d+)\s*$", _source)
+            if not _match or int(_match.group(1)) < SCRIPT_VERSION:
+                incomplete.append(_name)
+            compile(_source, _name, "exec")
+        except (OSError, SyntaxError, UnicodeError):
+            incomplete.append(_name)
+    if not incomplete:
+        try:
+            import importlib
+            for _module in ("bong_common", "bong_herdr", "bong_tracker", "bong_worktree"):
+                importlib.import_module(_module)
+            import ast
+            _tree = ast.parse(Path(__file__).read_text(encoding="utf-8"))
+            for _node in _tree.body:
+                if isinstance(_node, ast.ImportFrom) and _node.module == "bong_common":
+                    for _alias in _node.names:
+                        getattr(sys.modules["bong_common"], _alias.name)
+        except Exception:
+            incomplete.append(_module + ".py")
+    if incomplete:
+        try:
+            _need = int(sys.argv[sys.argv.index("--need") + 1])
+        except (ValueError, IndexError):
+            _need = SCRIPT_VERSION
+        print(json.dumps({"status": "fail", "version": 5, "need": _need, "checks": [{"name": "version", "status": "fail", "detail": "Incomplete script upgrade (" + ", ".join(incomplete) + "); run setup-bong-skills to upgrade all scripts and references."}], "warnings": [], "runtime": None}))
+        sys.exit(1)
 
 import bong_common
 import bong_herdr
@@ -366,6 +399,8 @@ def _issue_brief(issue: dict[str, Any], config: dict[str, Any]) -> dict[str, Any
         "touches": bong_tracker._extract_touches_from_issue(issue),
         "verification": parse_verification(body),
     }
+    if issue.get("parent") is not None:
+        brief["parent"] = bong_tracker._extract_parent_from_issue(issue)
     review = _review_entry(body, brief["touches"], config)
     if review is not None:
         brief["review"] = review
@@ -501,7 +536,16 @@ def _rule_definitions(applied: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return sorted((_public_rule(rule) for rule in applied), key=lambda rule: rule["id"])
 
 
-def _gate_fields(ticket: int, live: dict[str, Any], applied: list[dict[str, Any]]) -> dict[str, Any]:
+def _gate_fields(ticket: int, live: dict[str, Any], applied: list[dict[str, Any]],
+                 repo_root: Path | None = None) -> dict[str, Any]:
+    # Bind the exact committed design, not the moving spec commit. Unrelated spec commits remain valid.
+    live = dict(live)
+    if repo_root is not None:
+        parent = live.get("parent") or bong_tracker._extract_parent_from_issue({"body": live.get("body", "")})
+        if parent is not None:
+            result = run_cmd(["git", "rev-parse", "--verify", f"bong/spec-{parent}:docs/design.md"],
+                             cwd=repo_root, check=False)
+            live["design_blob"] = result.stdout.strip() if result.returncode == 0 else "missing"
     definitions = _rule_definitions(applied)
     return {
         "brief": live,
@@ -517,9 +561,12 @@ def _checks_input_problems(
     record = _checks_record_or_none(repo_root, ticket)
     if record is None or record.get("gate") is not True:
         return []
-    expected = _gate_fields(ticket, live, applied)
-    if record.get("brief") != live:
+    expected = _gate_fields(ticket, live, applied, repo_root)
+    recorded_brief = record.get("brief")
+    if not isinstance(recorded_brief, dict) or {k: v for k, v in recorded_brief.items() if k != "design_blob"} != live:
         return ["checks ran under another ticket brief; rerun gate-ticket"]
+    if recorded_brief.get("design_blob") != expected["brief"].get("design_blob"):
+        return ["spec design changed or was not recorded; rerun gate-ticket"]
     if record.get("rule_definitions") != expected["rule_definitions"]:
         return ["mandatory rule definitions changed or were not recorded; rerun gate-ticket"]
     if record.get("review_context") != expected["review_context"]:
@@ -1008,7 +1055,7 @@ def _checks_failed_for(
         record.get("gate") is True
         and record.get("head_sha") == head
         and record.get("status") == "fail"
-        and record.get("review_context") == _gate_fields(ticket, live, applied)["review_context"]
+        and record.get("review_context") == _gate_fields(ticket, live, applied, repo_root)["review_context"]
     )
 
 
@@ -1032,7 +1079,7 @@ def _blocker_closed(num: int, by_num: dict[int, dict[str, Any]], config: dict[st
     if issue is None:
         try:
             issue = bong_tracker.ticket_view(config, repo_root, str(num))
-        except (RuntimeError, ValueError):
+        except (RuntimeError, ValueError, OSError):
             return False
     return bong_tracker._issue_state(issue) == "closed"
 
@@ -1040,7 +1087,7 @@ def _blocker_closed(num: int, by_num: dict[int, dict[str, Any]], config: dict[st
 def _blockers_closed(
     issue: dict[str, Any], by_num: dict[int, dict[str, Any]], config: dict[str, Any], repo_root: Path
 ) -> bool:
-    return all(
+    return not issue.get("_bong_external_blockers") and all(
         _blocker_closed(num, by_num, config, repo_root)
         for num in bong_tracker._extract_blockers_from_issue(issue)
     )
@@ -1057,6 +1104,8 @@ def next_action(facts: dict[str, Any]) -> str:
         return "close" if facts.get("landed_evidence_ok", False) else "human"
     if facts["merged"]:
         return "close"
+    if state in ("ready-for-agent", "in-progress", "in-review") and not facts["blockers_closed"]:
+        return "wait"
     if state == "in-review":
         if facts["evidence_ok"]:
             return "land"
@@ -1085,7 +1134,9 @@ def _ticket_facts(
     parsed: dict[str, Any],
 ) -> dict[str, Any]:
     number = bong_tracker._issue_num(issue)
-    state = _workflow_state(bong_tracker._extract_labels(issue))
+    labels = bong_tracker._extract_labels(issue)
+    states = labels.intersection(bong_tracker.TICKET_STATE_LABELS)
+    state = "needs-grilling" if "needs-triage" in labels else (next(iter(states)) if len(states) == 1 else "ambiguous")
     worktree = _worktree_facts(repo_root, number, parent)
     facts: dict[str, Any] = {
         "state": state,
@@ -1106,7 +1157,7 @@ def _ticket_facts(
         head = _head_or_none(repo_root, number)
         live = _issue_brief(issue, config)
         applied = _applying_must(parsed, live["touches"])
-        context = _gate_fields(number, live, applied)["review_context"]
+        context = _gate_fields(number, live, applied, repo_root)["review_context"]
         facts["review_blocked"] = _review_blocked_for(repo_root, number, head, context)
         if state == "in-progress":
             facts["checks_failed"] = _checks_failed_for(repo_root, number, head, live, applied)
@@ -1126,8 +1177,8 @@ def _ticket_facts(
                 "review_context": context,
                 **_depth_fields(live),
             }
-    if state in ("ready-for-agent", "needs-human"):
-        facts["blockers_closed"] = _blockers_closed(issue, by_num, config, repo_root)
+    if state in ("ready-for-agent", "in-progress", "in-review", "needs-human"):
+        facts["blockers_closed"] = not issue.get("_bong_blocker_error") and _blockers_closed(issue, by_num, config, repo_root)
     facts["landed"] = _landed_in_spec(repo_root, number, parent)
     if facts["landed"]:
         head = _head_or_none(repo_root, number)
@@ -1275,7 +1326,19 @@ def resume(config: dict[str, Any], repo_root: Path, parent: int, state_path: str
     state_data = load_state(state_path, repo_root)
     parsed = load_rules(repo_root)
     rows: list[dict[str, Any]] = []
+    platform, _, _, _ = bong_tracker.get_remote_spec(config)
     for issue in sorted(children, key=bong_tracker._issue_num):
+        labels = bong_tracker._extract_labels(issue)
+        if (labels.intersection({"ready-for-agent", "in-progress", "in-review", "needs-human"})
+                and (platform == "gitlab" or ("blockedBy" not in issue and "blocked_by" not in issue))):
+            try:
+                latest = bong_tracker.ticket_view(config, repo_root, str(bong_tracker._issue_num(issue)))
+                if bong_tracker._issue_state(latest) == "closed" or bong_tracker._extract_parent_from_issue(latest) != parent:
+                    issue = {**issue, "_bong_blocker_error": "ticket closed or moved during resume"}
+                else:
+                    issue = latest
+            except (RuntimeError, ValueError, OSError) as exc:
+                issue = {**issue, "_bong_blocker_error": _one_line(exc)}
         facts = _ticket_facts(config, repo_root, parent, issue, by_num, parsed)
         number = bong_tracker._issue_num(issue)
         row = {
@@ -1286,6 +1349,10 @@ def resume(config: dict[str, Any], repo_root: Path, parent: int, state_path: str
             "failures": _failure_count(state_data, number),
             "action": next_action(facts),
         }
+        if facts["state"] in {"ambiguous", "needs-grilling"}:
+            row["note"] = "Resolve conflicting workflow labels or triage this ticket before continuing."
+        if issue.get("_bong_blocker_error"):
+            row["note"] = "Cannot read native blockers: " + issue["_bong_blocker_error"]
         if row["action"] == "review":
             row.update(facts["review_inputs"])
         if decision := bong_herdr.human_decision(config, state_data, number):
@@ -1421,28 +1488,21 @@ def _claim_start(
     for key in list(claims):
         current = by_num.get(int(key))
         if current is None:
-            current = bong_tracker.ticket_view(config, repo_root, key)
-        state = _workflow_state(bong_tracker._extract_labels(current))
-        if bong_tracker._issue_state(current) == "closed" or state not in START_STATES | {"blocked"}:
+            try:
+                current = bong_tracker.ticket_view(config, repo_root, key)
+            except (RuntimeError, ValueError, OSError):
+                continue  # An unreadable reservation remains protected.
+        if bong_tracker._issue_state(current) == "closed":
             del claims[key]
-    active = {}
-    for number, current in by_num.items():
-        state = _workflow_state(bong_tracker._extract_labels(current))
-        if bong_tracker._issue_state(current) != "closed" and state in {"in-progress", "in-review", "blocked"}:
-            active[str(number)] = {"touches": bong_tracker._extract_touches_from_issue(current), "state": state}
-    for key, claim in claims.items():
-        if key not in active:
-            active[key] = {"touches": claim["touches"], "state": "in-progress"}
-        else:
-            active[key]["touches"] = list(set(active[key]["touches"] + claim["touches"]))
+    active = bong_tracker.active_reservations(list(by_num.values()), claims, bong_tracker.issue_lookup(config, repo_root))
     existing = active.pop(str(ticket), None)
     touches = bong_tracker._extract_touches_from_issue(issue)
     for key, item in active.items():
         if bong_common.paths_conflict(touches, item["touches"]):
             return f"Touches conflict with active ticket #{key}"
     limit = int(config.get("runtime", {}).get("max_parallel_workers", 3))
-    if (existing is None or existing["state"] != "in-progress") and sum(
-        item["state"] == "in-progress" for item in active.values()
+    if (existing is None or not existing["working"]) and sum(
+        item["working"] for item in active.values()
     ) >= limit:
         return f"worker capacity reached ({limit})"
     previous = claims.get(str(ticket), {}).get("touches", [])
@@ -1486,8 +1546,12 @@ def _start_ticket_locked(
     wrong = _wrong_parent_reason(issue, parent)
     if wrong:
         return {"status": "fail", "ticket": ticket, "parent": parent, "reason": wrong}
+    labels = bong_tracker._extract_labels(issue)
+    states = labels.intersection(bong_tracker.TICKET_STATE_LABELS)
+    if len(states) != 1 or "needs-triage" in labels:
+        return {"status": "fail", "ticket": ticket, "parent": parent, "reason": "ticket needs exactly one workflow state and no needs-triage label"}
     touches = bong_tracker._extract_touches_from_issue(issue)
-    refusal = _start_refusal(_workflow_state(bong_tracker._extract_labels(issue)), touches)
+    refusal = _start_refusal(next(iter(states)), touches)
     if refusal:
         return {"status": "fail", "ticket": ticket, "parent": parent, "reason": refusal}
     parsed = load_rules(repo_root)
@@ -1495,6 +1559,9 @@ def _start_ticket_locked(
         return {"status": "fail", "ticket": ticket, "parent": parent, "reason": _first_rules_error(parsed)}
     applied = _applying_must(parsed, touches)
     live = _issue_brief(issue, config)
+    recorded = _brief_record(state_path, repo_root, ticket)
+    if not refresh and recorded is not None and _brief_changed(recorded, live):
+        return {"status": "fail", "ticket": ticket, "parent": parent, "stage": "ticket-changed", "reason": _brief_change_reason(parent, ticket)}
     depth_error = _review_depth_error(live)
     if depth_error:
         return {"status": "fail", "ticket": ticket, "parent": parent, "stage": "review-depth", "reason": depth_error}
@@ -1626,6 +1693,14 @@ def _worktree_not_on_ticket_reason(wt: Path, t_br: str, wt_head: str, wt_branch:
     )
 
 
+def _gate_state_problem(issue: dict[str, Any], ticket: int) -> str:
+    labels = bong_tracker._extract_labels(issue)
+    states = labels.intersection(bong_tracker.TICKET_STATE_LABELS)
+    if bong_tracker._issue_state(issue) == "closed" or states not in ({"in-progress"}, {"in-review"}) or "needs-triage" in labels:
+        return f"ticket #{ticket} must be open and in-progress or in-review alone, without needs-triage"
+    return ""
+
+
 def gate_ticket(
     config: dict[str, Any],
     repo_root: Path,
@@ -1639,6 +1714,11 @@ def gate_ticket(
     wrong = _wrong_parent_reason(issue, parent)
     if wrong:
         return {"status": "fail", "ticket": ticket, "stage": "wrong-parent", "reason": wrong}
+    state_problem = _gate_state_problem(issue, ticket)
+    if state_problem:
+        return {"status": "fail", "ticket": ticket, "stage": "state", "reason": state_problem}
+    if not _blockers_closed(issue, {}, config, repo_root):
+        return {"status": "fail", "ticket": ticket, "stage": "state", "reason": "ticket has open or unresolved blockers"}
     # Past the human-escalation point no further attempt is made until the user decides, so a gate run here means
     # a worker went on without the decision. Refused before any check runs, and no failure is recorded: that would
     # change the escalation revision the user is asked about.
@@ -1715,7 +1795,7 @@ def gate_ticket(
         reason = "ticket branch has no commits; nothing to review"
         return _gate_fail(**ctx, stage="no-commits", reason=reason)
 
-    fields = _gate_fields(ticket, live, applied)
+    fields = _gate_fields(ticket, live, applied, repo_root)
     record = bong_worktree.run_checks(
         parent,
         ticket,
@@ -1752,6 +1832,20 @@ def gate_ticket(
         reason = f"a check changed files in the worktree {wt}; commit or discard them, then rerun gate-ticket"
         return _gate_fail(**ctx, stage="uncommitted", reason=reason)
 
+    try:
+        latest = bong_tracker.ticket_view(config, repo_root, str(ticket))
+    except (RuntimeError, ValueError, OSError) as exc:
+        return {"status": "fail", "ticket": ticket, "stage": "state", "reason": _one_line(exc)}
+    state_problem = _gate_state_problem(latest, ticket)
+    if state_problem:
+        return {"status": "fail", "ticket": ticket, "stage": "state", "reason": state_problem}
+    if bong_tracker._extract_parent_from_issue(latest) != bong_tracker._extract_parent_from_issue(issue) or _issue_brief(latest, config) != live:
+        return {"status": "fail", "ticket": ticket, "stage": "ticket-changed", "reason": "ticket changed during checks; rerun gate-ticket"}
+    if not _blockers_closed(latest, {}, config, repo_root):
+        return {"status": "fail", "ticket": ticket, "stage": "state", "reason": "ticket has open or unresolved blockers"}
+    escalation = _human_decision_refusal(config, state_path, repo_root, ticket, "another attempt is gated", "gate-ticket")
+    if escalation is not None:
+        return escalation
     if started_brief is not None and live.keys() - started_brief.keys():
         _record_brief(state_path, repo_root, ticket, live, refresh=False)
     try:
@@ -1828,7 +1922,7 @@ def land_ticket(
     head = ticket_head_sha(repo_root, ticket)
     applied = _applying_must(parsed, touches)
     problems = _checks_input_problems(repo_root, ticket, live, applied) + _ticket_evidence_problems(
-        repo_root, ticket, head, parsed, applied, _gate_fields(ticket, live, applied)["review_context"],
+        repo_root, ticket, head, parsed, applied, _gate_fields(ticket, live, applied, repo_root)["review_context"],
         _review_lenses(live),
     ) + _new_review_criteria_problems(repo_root, ticket) + _reviewer_dispatch_problems(config, repo_root, ticket)
     if problems:
@@ -1840,9 +1934,17 @@ def land_ticket(
         return {"status": "refused", "ticket": ticket, "problems": [f"cannot read ticket #{ticket}: {_one_line(exc)}"]}
     if bong_tracker._issue_state(latest) == "closed":
         return {"status": "refused", "ticket": ticket, "problems": [f"ticket #{ticket} is closed"]}
+    wrong = _wrong_parent_reason(latest, parent)
+    if wrong or bong_tracker._extract_parent_from_issue(latest) != bong_tracker._extract_parent_from_issue(issue):
+        return {"status": "refused", "ticket": ticket, "problems": [wrong or "ticket parent changed before landing"]}
+    latest_brief = _issue_brief(latest, config)
+    if latest_brief != live:
+        return {"status": "refused", "ticket": ticket, "problems": ["ticket brief changed before landing; rerun gate-ticket"]}
+    if not _blockers_closed(latest, {}, config, repo_root):
+        return {"status": "refused", "ticket": ticket, "problems": ["ticket has open or unresolved blockers"]}
     labels = bong_tracker._extract_labels(latest)
     states = labels.intersection(bong_tracker.TICKET_STATE_LABELS)
-    if states != {"in-review"}:
+    if states != {"in-review"} or "needs-triage" in labels:
         state = ", ".join(sorted(states)) or "none"
         return {"status": "refused", "ticket": ticket, "problems": [f"ticket #{ticket} state is {state}; land-ticket needs in-review alone"]}
     try:

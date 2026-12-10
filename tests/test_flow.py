@@ -309,7 +309,7 @@ class FlowRepoTestCase(unittest.TestCase):
         config = json.loads((self.repo / ".bong" / "config.json").read_text(encoding="utf-8"))
         live = bong_flow._issue_brief(issue, config)
         applied = bong_flow._applying_must(bong_flow.load_rules(self.repo), live["touches"])
-        return bong_flow._gate_fields(ticket, live, applied)
+        return bong_flow._gate_fields(ticket, live, applied, self.repo)
 
     def _ready(self, ticket: int, rel: str = "src/a.py", text: str = "a = 1\n") -> Path:
         """A committed ticket with a passing checks evidence file at its head, written as gate-ticket writes it."""
@@ -697,7 +697,7 @@ def _facts(state: str, overrides: dict[str, Any]) -> dict[str, Any]:
         "worktree_exists": False,
         "dirty": False,
         "ahead": 0,
-        "blockers_closed": False,
+        "blockers_closed": True,
     }
     facts.update(overrides)
     return facts
@@ -1113,7 +1113,7 @@ class TestStartClaims(FlowRepoTestCase):
         self.tracker.issues[770]["body"] = issue_body(touches="other/**")
         self.tracker.add(make_issue(771, ["ticket", "ready-for-agent"], issue_body(touches="src/a.py")))
         self.assertIn("#770", self._json(self._cli(["start-ticket", "42", "771"]))["reason"])
-        self.assertEqual(self._json(self._cli(["start-ticket", "42", "770"]))["status"], "ok")
+        self.assertEqual(self._json(self._cli(["start-ticket", "42", "770"]))["stage"], "ticket-changed")
         self.assertIn("#770", self._json(self._cli(["start-ticket", "42", "771"]))["reason"])
         self.tracker.state_error = RuntimeError("label failed")
         self.assertEqual(self._json(self._cli(["start-ticket", "42", "770", "--refresh"]))["status"], "fail")
@@ -1358,6 +1358,7 @@ class TestBriefRecord(FlowRepoTestCase):
             self._state_file()["briefs"],
             {"601": {
                 "title": self.tracker.issues[601]["title"],
+                "parent": 42,
                 "body": self.tracker.issues[601]["body"],
                 "touches": ["src/**"],
                 "verification": PASS_CMD,
@@ -1429,7 +1430,7 @@ class TestBriefRecord(FlowRepoTestCase):
         self._start(607)
         self._edit_issue(607, "src/**, docs/**", PASS_CMD)
         rerun = self._json(self._cli(["start-ticket", "42", "607"]))
-        self.assertEqual(rerun["touches"], ["src/**", "docs/**"])
+        self.assertEqual(rerun["stage"], "ticket-changed")
         self.assertEqual(self._state_file()["briefs"]["607"]["touches"], ["src/**"])
         self._cli(["start-ticket", "42", "607", "--refresh"])
         self.assertEqual(self._state_file()["briefs"]["607"]["touches"], ["src/**", "docs/**"])
@@ -1987,6 +1988,8 @@ class TestNoVerificationReason(FlowRepoTestCase):
 
     def test_close_wave_with_every_check_none_asks_for_a_cmd(self) -> None:
         self._write_checks({"lint": "none", "test": "none"})
+        spec = bong_worktree._ensure_spec_worktree(self.repo, "42", ".bong/config.json")
+        self._commit(spec, ".bong/config.json", (self.repo / ".bong/config.json").read_text(), "disable spec checks")
         result = self._cli(["close-wave", "42", "343"])
         self.assertEqual(result.exit_code, 1)
         out = self._json(result)
@@ -2656,6 +2659,8 @@ class TestCheckedBrief(FlowRepoTestCase):
             "body": self.tracker.issues[630]["body"],
             "touches": ["src/**"],
             "verification": PASS_CMD,
+            "parent": 42,
+            "design_blob": "missing",
         })
         self.assertEqual(record["rules"], ["R3"])
         self.assertEqual(record["rule_definitions"], [{
@@ -3579,7 +3584,7 @@ class TestReviewDepth(FlowRepoTestCase):
         self.assertEqual((gate["review_depth"], gate["review_lenses"]), ("standard", []))
         issue = self.tracker.issues[701]
         old_brief = {"title": issue["title"], "body": issue["body"], "touches": ["src/**"], "verification": PASS_CMD}
-        self.assertEqual(gate["review_context"], bong_flow._review_context(701, old_brief, []))
+        self.assertEqual(gate["review_context"], bong_flow._gate_fields(701, bong_flow._issue_brief(issue, json.loads((self.repo / ".bong/config.json").read_text())), [], self.repo)["review_context"])
         self._write_review(701, "PASS", self._head(wt))
         self.assertEqual(self._land(701)["status"], "merged")
 
@@ -4264,3 +4269,25 @@ class TestGatedReviewCriteria(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestDesignReviewBinding(unittest.TestCase):
+    def test_review_context_tracks_design_blob_not_spec_commit(self):
+        repo = make_repo()
+        self.addCleanup(shutil.rmtree, repo, ignore_errors=True)
+        subprocess.run(["git", "branch", "bong/spec-42"], cwd=repo, check=True)
+        brief = {"body": "No parent line", "parent": 42, "touches": ["src/ui/**"]}
+        first = bong_flow._gate_fields(7, brief, [], repo)
+        design = repo / "docs/design.md"
+        design.parent.mkdir(exist_ok=True)
+        design.write_text("Status: active\n")
+        subprocess.run(["git", "add", "docs/design.md"], cwd=repo, check=True)
+        subprocess.run(["git", "commit", "-qm", "design"], cwd=repo, check=True)
+        subprocess.run(["git", "branch", "-f", "bong/spec-42", "HEAD"], cwd=repo, check=True)
+        second = bong_flow._gate_fields(7, brief, [], repo)
+        self.assertNotEqual(first["review_context"], second["review_context"])
+        (repo / "unrelated").write_text("x")
+        subprocess.run(["git", "add", "unrelated"], cwd=repo, check=True)
+        subprocess.run(["git", "commit", "-qm", "unrelated"], cwd=repo, check=True)
+        subprocess.run(["git", "branch", "-f", "bong/spec-42", "HEAD"], cwd=repo, check=True)
+        self.assertEqual(second, bong_flow._gate_fields(7, brief, [], repo))

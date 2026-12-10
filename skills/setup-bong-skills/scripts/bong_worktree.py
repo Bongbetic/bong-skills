@@ -12,7 +12,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-SCRIPT_VERSION = 5
+SCRIPT_VERSION = 6
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
@@ -496,6 +496,35 @@ def _check_entries(config: dict[str, Any]) -> list[tuple[str, str]]:
     return entries
 
 
+def _committed_check_entries(repo_root: Path, head: str, config_path: str) -> list[tuple[str, str]]:
+    """Read checks from the selected config at the exact commit being verified."""
+    path = Path(config_path)
+    paths = [Path(DEFAULT_CONFIG_PATH)]
+    try:
+        relative = (path if path.is_absolute() else repo_root / path).resolve().relative_to(repo_root.resolve())
+        if relative not in paths:
+            paths.append(relative)
+    except ValueError:
+        pass  # An external override has no committed counterpart.
+    entries: list[tuple[str, str]] = []
+    for relative in paths:
+        result = run_cmd(["git", "show", f"{head}:{relative.as_posix()}"], cwd=repo_root, check=False)
+        if result.returncode:
+            if relative == Path(DEFAULT_CONFIG_PATH):
+                history = run_cmd(["git", "log", "--all", "--format=%H", "-1", "--", relative.as_posix()], cwd=repo_root, check=False)
+                if history.returncode or history.stdout.strip():
+                    raise ValueError(f"Previously tracked config {relative} is missing from spec commit {head}; restore and commit it, then rerun final checks.")
+            continue  # A local-only override still contributes its local commands.
+        try:
+            config = json.loads(result.stdout)
+            if not isinstance(config, dict):
+                raise ValueError("expected a JSON object")
+            entries.extend(_check_entries(config))
+        except ValueError as exc:
+            raise ValueError(f"Invalid config {relative} in spec commit {head}: {exc}; fix and commit it, then rerun final checks.") from exc
+    return entries
+
+
 def _check_timeout_s(config: dict[str, Any]) -> int:
     """runtime.check_timeout_s when it is a positive int (not a bool), else DEFAULT_CHECK_TIMEOUT_S."""
     runtime = config.get("runtime")
@@ -614,11 +643,15 @@ def run_checks(
     tid = None if spec else validate_id(ticket_id)
 
     config = load_config(config_path, repo_root=repo_root)
-    configured = _select_checks(_check_entries(config), only, exclude)
+    configured = _select_checks(_check_entries(config), None if spec else only, exclude)
     extras = [(_extra_check_name(i), cmd) for i, cmd in enumerate(extra_cmds or [])]
     selected = configured + list(named_cmds or []) + extras
 
     if spec:
+        # Validate selectors against both configurations before creating a worktree.
+        if only and _branch_exists(repo_root, _spec_branch(pid)):
+            branch_head = run_cmd(["git", "rev-parse", f"refs/heads/{_spec_branch(pid)}"], cwd=repo_root).stdout.strip()
+            _select_checks(_check_entries(config) + _committed_check_entries(repo_root, branch_head, config_path), only, exclude)
         cwd = _ensure_spec_worktree(repo_root, pid, config_path)
         label, stem = f"spec-{pid}", f"spec-{pid}"
     else:
@@ -626,6 +659,17 @@ def run_checks(
         label, stem = tid, f"ticket-{tid}"
 
     head_sha = run_cmd(["git", "rev-parse", "HEAD"], cwd=cwd).stdout.strip()
+    if spec:
+        entries = _check_entries(config) + _committed_check_entries(repo_root, head_sha, config_path)
+        configured = _select_checks(entries, only, exclude)
+        seen: set[tuple[str, str]] = set()
+        unique: list[tuple[str, str]] = []
+        for entry in configured:
+            if entry not in seen:
+                unique.append(entry)
+                seen.add(entry)
+        configured = unique
+        selected = configured + list(named_cmds or []) + extras
     dirty = bool(run_cmd(["git", "status", "--porcelain"], cwd=cwd).stdout.strip())
     timeout = _check_timeout_s(config)
     results = [_run_one(name, cmd, cwd, timeout) for name, cmd in selected]

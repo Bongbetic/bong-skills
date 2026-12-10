@@ -5,7 +5,7 @@ description: Use when the user wants a feature or project planned, specified, or
 
 # bong-plan
 
-1. Run `python3 .bong/scripts/bong_flow.py preflight --need 5`. If the script is missing or `status` is `fail`, stop and tell the user to run `setup-bong-skills`.
+1. Run `python3 .bong/scripts/bong_flow.py preflight --need 6`. If the script is missing or `status` is `fail`, stop and tell the user to run `setup-bong-skills`.
 2. Scale gate: Trivial (one file, obvious fix) or Focused (a few files, no design decision) needs no spec (`AGENTS.md`). Say so in one line, then stop: make the change directly, or let the user decide.
 3. Mirror each remaining step as a task in the host task-list tool; without one, keep `.bong/handoffs/tasks.md`.
 4. Read `docs/context.md`, `docs/rules.md` and `docs/design.md`. If one is missing, stop and run `setup-bong-skills`.
@@ -24,7 +24,7 @@ description: Use when the user wants a feature or project planned, specified, or
 8. Check the rules: run `python3 .bong/scripts/bong_flow.py rules --touches <glob> ...` once with all tickets' Touches; a rule binds the tickets its `applies` globs match, or all without `applies`. List each ticket that breaks a rule. The user resolves each: changes the ticket or the rule in `docs/rules.md`. Continue when the list is empty.
 9. Run `python3 .bong/scripts/bong_tracker.py lint-plan docs/plans/<file>.md`. Fix every error; rerun until it exits `0`.
 10. Approval gate. Show the ticket count by label, the wave order (what runs together, what waits), and each ticket's title, Touches, blockers, review depth and Acceptance Criteria. Ask through the host question tool: Approve, Adjust, Cancel. Get the user's explicit approval before creating any issue. Adjust: change the draft, go to step 8. Cancel: stop.
-11. Publish: `python3 .bong/scripts/bong_tracker.py publish-plan docs/plans/<file>.md`. `--dry-run` prints the commands only. If a retry reports an indeterminate creation, inspect the tracker; restore the issue marker if created, or remove the pending marker only after confirming no issue exists.
+11. Publish: `python3 .bong/scripts/bong_tracker.py publish-plan docs/plans/<file>.md`. `--dry-run` prints commands. On interruption, inspect the tracker and resume the marked plan; remove a pending marker only after confirming no issue exists.
 12. Set **Active Focus** in `docs/context.md` to parent `#<N>` and open tickets. Ask through the host question tool whether to commit the plan, `docs/context.md` and new `docs/research/` files, saying why: the spec branch is cut from committed history, so workers and the pull request would miss them. Commit only on a yes. Then ask what comes next: `bong-prototype` (when a prototype gate ticket exists) or `bong-orchestrate`.
 
 ## Plan template
