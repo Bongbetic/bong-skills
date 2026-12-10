@@ -4,6 +4,14 @@ All notable changes to bong-skills are listed here. The format follows [Keep a C
 
 ## [Unreleased]
 
+### Security
+
+- Setup treats tracker text and tool output as untrusted data and confirms planned file changes and the target tracker before upgrading or creating labels. The static skill checker preserves these requirements.
+
+### Fixed
+
+- The design-review binding test uses the suite’s test-only Git identity rather than relying on a developer’s global Git configuration.
+
 ### Added
 
 - Prototype closure validates the saved preview approval and requires a design-bound manual approval for dynamic previews. UI review evidence binds the spec design blob, and partial script upgrades report actionable preflight JSON. Upgrade existing installations to script version 6 with `setup-bong-skills`.

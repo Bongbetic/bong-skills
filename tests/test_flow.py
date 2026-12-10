@@ -4272,6 +4272,7 @@ if __name__ == "__main__":
 
 
 class TestDesignReviewBinding(unittest.TestCase):
+    @mock.patch.dict(os.environ, GIT_IDENTITY_ENV)
     def test_review_context_tracks_design_blob_not_spec_commit(self):
         repo = make_repo()
         self.addCleanup(shutil.rmtree, repo, ignore_errors=True)
