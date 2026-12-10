@@ -11,12 +11,14 @@ import re
 import subprocess
 import sys
 import tempfile
+import uuid
 from collections import defaultdict, deque
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
+SCRIPT_VERSION = 5
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
@@ -40,6 +42,7 @@ from bong_common import (
     REVIEW_LENS_LABEL_PREFIX,
     REVIEW_LENSES,
     ordered_lenses,
+    operation_lock,
     parse_review_depth,
     paths_conflict,
     resolve_repo_path,
@@ -523,6 +526,8 @@ def _link_gitlab_blockers(cli: str, repo: str, issue_num: int, blocker_nums: lis
         )
         if proc.returncode != 0:
             detail = " ".join(error_detail(proc).split()) or "no output"
+            if "already exists" in detail.lower() or "already been taken" in detail.lower():
+                continue
             failures.append(f"#{b_num}: exit {proc.returncode}: {detail}")
     if failures:
         return "failed: " + "; ".join(failures)
@@ -543,9 +548,38 @@ def _insert_marker_after_heading(plan_path: Path, heading_re: re.Pattern[str], k
         m = heading_re.match(line)
         if m and m.group(1) == key:
             lines.insert(i + 1, marker)
-            plan_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            fd, tmp = tempfile.mkstemp(dir=plan_path.parent, prefix=f".{plan_path.name}.")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as output:
+                    output.write("\n".join(lines) + "\n")
+                    output.flush()
+                    os.fsync(output.fileno())
+                os.chmod(tmp, plan_path.stat().st_mode)
+                os.replace(tmp, plan_path)
+            finally:
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
             return
     raise ValueError(f"Could not find the heading for {key!r} in {plan_path}")
+
+
+def _remove_pending_marker(plan_path: Path, key: str) -> None:
+    marker = f"<!-- bong-pending: {key} -->"
+    lines = plan_path.read_text(encoding="utf-8").splitlines()
+    masked = _masked_lines(lines)
+    if marker not in masked:
+        return
+    fd, tmp = tempfile.mkstemp(dir=plan_path.parent, prefix=f".{plan_path.name}.")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as output:
+            output.write("\n".join(line for line, visible in zip(lines, masked) if visible != marker) + "\n")
+            output.flush()
+            os.fsync(output.fileno())
+        os.chmod(tmp, plan_path.stat().st_mode)
+        os.replace(tmp, plan_path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
 
 
 def format_ticket_issue_body(
@@ -581,6 +615,32 @@ def format_ticket_issue_body(
 
 def _finding(ticket_id: str | None, line: int | None, code: str, message: str) -> dict[str, Any]:
     return {"ticket": ticket_id, "line": line, "code": code, "message": message}
+
+
+def _section(text: str, name: str) -> str:
+    """Read a Markdown heading or bold section, ignoring fenced headings."""
+    lines = text.splitlines()
+    masked = _masked_lines(lines)
+    heading = re.compile(r"^\s*(?:#{1,6}\s+|\*\*)" + re.escape(name) + r"\s*(?:\*\*)?\s*:?[ \t]*$", re.I)
+    boundary = re.compile(r"^\s*(?:#{1,6}\s+|\*\*[^*]+\*\*\s*$)")
+    for i, line in enumerate(masked):
+        if heading.match(line):
+            end = next((j for j in range(i + 1, len(lines)) if boundary.match(masked[j])), len(lines))
+            return "\n".join(lines[i + 1:end]).strip()
+    return ""
+
+
+def plan_e2e_command(text: str) -> str:
+    """Return the single command in the plan's end-to-end section."""
+    section = _section(text, "End-to-End Verification")
+    lines = [line.strip().removeprefix("- ").strip().strip('`') for line in section.splitlines()
+             if line.strip() and not line.strip().startswith('```')]
+    if len(lines) != 1:
+        return ""
+    command = lines[0]
+    if command.lower() in EMPTY_FIELD_VALUES | {"...", "…"} or re.search(r"<[^<>]+>|(?<!\S)(?:\.\.\.|…)(?!\S)", command):
+        return ""
+    return command
 
 
 def _plan_has_title(lines: list[str]) -> bool:
@@ -698,12 +758,20 @@ def _ticket_errors(ticket: dict[str, Any], ids: set[str]) -> list[dict[str, Any]
         out.append(_finding(tid, field_lines.get("review_depth", header), "bad-review-depth", depth_error))
     if "ready-for-agent" not in ticket["labels"]:
         return out
+    if "blocked_by" not in field_lines:
+        out.append(_finding(tid, header, "missing-blockers", "ready-for-agent ticket must explicitly declare Blocked by (or none)"))
+    for name, code in (("Scope", "missing-scope"), ("Out of Scope", "missing-out-of-scope")):
+        section = _section(ticket["raw_body"], name)
+        content = re.sub(r"(?m)^\s*[-*]\s*", "", section).strip()
+        if content.lower() in EMPTY_FIELD_VALUES or content in {"...", "…"}:
+            out.append(_finding(tid, header, code, f"ready-for-agent ticket needs a meaningful {name} section"))
     if not ticket["touches"]:
         out.append(
             _finding(tid, field_lines.get("touches", header), "missing-touches", "ready-for-agent ticket has no Touches entry")
         )
-    masked_body = "\n".join(_masked_lines(ticket["raw_body"].splitlines()))
-    if not re.search(r"^\s*-\s*\[ \]", masked_body, re.MULTILINE):
+    masked_body = "\n".join(_masked_lines(_section(ticket["raw_body"], "Acceptance Criteria").splitlines()))
+    criteria = re.findall(r"^[ \t]*-[ \t]*\[ \][ \t]*(.*)$", masked_body, re.MULTILINE)
+    if not criteria or any(not criterion.strip() or criterion.strip() in {"...", "…"} for criterion in criteria):
         out.append(
             _finding(tid, header, "missing-acceptance", "ready-for-agent ticket has no '- [ ]' acceptance criterion")
         )
@@ -775,7 +843,10 @@ def lint_plan(source: Path | str) -> dict[str, Any]:
         errors.append(_finding(None, None, "no-title", "plan has no '# <Title>' heading"))
     tickets: list[dict[str, Any]] = []
     if has_title and any(TICKET_HEADING_RE.match(line) for line in _masked_lines(lines)):
-        tickets = parse_plan_markdown(text)["tickets"]
+        parsed = parse_plan_markdown(text)
+        tickets = parsed["tickets"]
+        if not plan_e2e_command(parsed["spec_body"]):
+            errors.append(_finding(None, None, "missing-e2e", "plan needs one End-to-End Verification command"))
     elif has_title:
         errors.append(_finding(None, None, "no-tickets", "plan has no '### Ticket <ID>: <Title>' section"))
 
@@ -823,6 +894,18 @@ def approved_lens_labels(ticket: dict[str, Any], config: dict[str, Any]) -> list
 
 
 def publish_plan(
+    plan_path: Path, config: dict[str, Any], repo_root: Path, dry_run: bool = False, lint: bool = True,
+) -> dict[str, Any]:
+    if dry_run:
+        return _publish_plan(plan_path, config, repo_root, dry_run, lint)
+    lock_dir = repo_root / ".bong" / "handoffs"
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    lock_name = hashlib.sha256(str(plan_path.resolve()).encode()).hexdigest()
+    with operation_lock(lock_dir / f"publish-{lock_name}.lock"):
+        return _publish_plan(plan_path, config, repo_root, dry_run, lint)
+
+
+def _publish_plan(
     plan_path: Path,
     config: dict[str, Any],
     repo_root: Path,
@@ -844,6 +927,32 @@ def publish_plan(
     parsed = parse_plan_markdown(plan_path.read_text(encoding="utf-8"))
     ordered_tickets = topological_sort_tickets(parsed["tickets"])
 
+    plan_text = plan_path.read_text(encoding="utf-8")
+    key_match = re.search(r"(?m)^<!-- bong-publication-id: ([0-9a-f]{32}) -->$", "\n".join(_masked_lines(plan_text.splitlines())))
+    plan_key = key_match.group(1) if key_match else uuid.uuid4().hex
+    if not key_match and not dry_run:
+        _insert_marker_after_heading(plan_path, PARENT_HEADING_RE, parsed["title"], f"<!-- bong-publication-id: {plan_key} -->")
+    def identity(key: str) -> str:
+        return f"<!-- bong-publication: {plan_key}:{key} -->"
+
+    remote_issues = [] if dry_run else list_issues(config, repo_root, state="all")
+    def recover(key: str, expected_title: str, parent: int | str | None = None) -> int | None:
+        marker = identity(key)
+        matches = [issue for issue in remote_issues if marker in _masked_issue_body(issue).splitlines()]
+        if len(matches) > 1:
+            raise RuntimeError(f"Multiple remote issues carry publication identity {key}; resolve duplicates before retrying.")
+        if matches and (matches[0].get("title") != expected_title or
+                        (parent is not None and _extract_parent_from_issue(matches[0]) != parent)):
+            raise RuntimeError(f"Remote publication identity {key} has an unexpected title or parent; inspect it before retrying.")
+        return _issue_num(matches[0]) if matches else None
+
+    def refuse_legacy_collision(title: str, parent: int | str | None = None) -> None:
+        candidates = [issue for issue in remote_issues if issue.get("title") == title and
+                      not re.search(r"(?m)^<!-- bong-publication: [0-9a-f]{32}:[^ ]+ -->$", _masked_issue_body(issue)) and
+                      (parent is None or _extract_parent_from_issue(issue) == parent)]
+        if candidates:
+            raise RuntimeError(f"An issue named {title!r} may belong to an earlier publication without an identity; inspect it and add its marker before retrying.")
+
     id_to_num: dict[str, int] = {
         t["id"]: t["issue_number"] for t in ordered_tickets if t.get("issue_number") is not None
     }
@@ -851,35 +960,62 @@ def publish_plan(
     plan_ids = {t["id"] for t in ordered_tickets}
 
     parent_num: int | str | None = parsed["parent_issue"]
+    if parent_num is None and not dry_run:
+        parent_num = recover("parent", parsed["title"])
+        if parent_num is not None:
+            _insert_marker_after_heading(plan_path, PARENT_HEADING_RE, parsed["title"], f"<!-- bong-parent: #{parent_num} -->")
+            _remove_pending_marker(plan_path, "parent")
     created_parent = False
     parent_cmd: list[str] | None = None
     if parent_num is None:
+        if not dry_run:
+            refuse_legacy_collision(parsed["title"])
         cmd, stdin_text = build_create_issue_cmd(
             platform=platform,
             cli=cli,
             repo=repo,
             title=parsed["title"],
             labels=[PARENT_SPEC_LABEL],
-            body_text=parsed["spec_body"],
+            body_text=identity("parent") + "\n\n" + parsed["spec_body"],
         )
         if dry_run:
             parent_num = "<parent>"
             parent_cmd = cmd
         else:
+            if "<!-- bong-pending: parent -->" in _masked_lines(plan_path.read_text(encoding="utf-8").splitlines()):
+                raise RuntimeError("Parent creation was interrupted and its remote result is not visible; inspect the tracker before retrying.")
+            _insert_marker_after_heading(plan_path, PARENT_HEADING_RE, parsed["title"], "<!-- bong-pending: parent -->")
             proc = run_cmd(cmd, cwd=repo_root, input_text=stdin_text)
             parent_num = parse_created_issue_number(platform, proc.stdout)
             _insert_marker_after_heading(
                 plan_path, PARENT_HEADING_RE, parsed["title"], f"<!-- bong-parent: #{parent_num} -->"
             )
+            _remove_pending_marker(plan_path, "parent")
             created_parent = True
 
     results: list[dict[str, Any]] = []
     warnings: list[str] = []
     for ticket in ordered_tickets:
         tid = ticket["id"]
+        if ticket.get("issue_number") is None and not dry_run:
+            recovered = recover(tid, f"[{tid}] {ticket['title']}", parent_num)
+            if recovered is not None:
+                ticket["issue_number"] = recovered
+                id_to_num[tid] = recovered
+                _insert_marker_after_heading(plan_path, TICKET_HEADING_RE, tid, f"<!-- bong-issue: #{recovered} -->")
+                _remove_pending_marker(plan_path, tid)
         if ticket.get("issue_number") is not None:
-            results.append({"id": tid, "issue_number": ticket["issue_number"], "status": "existing"})
+            existing = {"id": tid, "issue_number": ticket["issue_number"], "status": "existing"}
+            if platform == "gitlab" and not dry_run:
+                blockers = [id_to_num[d] if d in id_to_num else int(d.lstrip("#")) for d in ticket.get("blocked_by", [])]
+                existing["blocker_links"] = _link_gitlab_blockers(cli, repo, ticket["issue_number"], blockers, repo_root)
+                if existing["blocker_links"] not in ("linked", "none"):
+                    warnings.append(f"ticket {tid} (#{ticket['issue_number']}): blocker link {existing['blocker_links']}")
+            results.append(existing)
             continue
+
+        if not dry_run:
+            refuse_legacy_collision(f"[{tid}] {ticket['title']}", parent_num)
 
         blocker_nums: list[int | str] = []
         for dep in ticket.get("blocked_by", []):
@@ -892,7 +1028,7 @@ def publish_plan(
             elif dep_clean.isdigit():
                 blocker_nums.append(int(dep_clean))
 
-        body_text = format_ticket_issue_body(ticket, parent_num, blocker_nums)
+        body_text = format_ticket_issue_body(ticket, parent_num, blocker_nums) + "\n" + identity(tid) + "\n"
         review_labels = approved_lens_labels(ticket, config)
         cmd, stdin_text = build_create_issue_cmd(
             platform=platform,
@@ -908,6 +1044,9 @@ def publish_plan(
             results.append({"id": tid, "cmd": cmd, "blocked_by": blocker_nums, "status": "dry-run"})
             continue
 
+        if f"<!-- bong-pending: {tid} -->" in _masked_lines(plan_path.read_text(encoding="utf-8").splitlines()):
+            raise RuntimeError(f"Ticket {tid} creation was interrupted and its remote result is not visible; inspect the tracker before retrying.")
+        _insert_marker_after_heading(plan_path, TICKET_HEADING_RE, tid, f"<!-- bong-pending: {tid} -->")
         proc = run_cmd(cmd, cwd=repo_root, input_text=stdin_text)
         issue_num = parse_created_issue_number(platform, proc.stdout)
         if platform == "gitlab":
@@ -916,6 +1055,7 @@ def publish_plan(
             link_status = "linked" if blocker_nums else "none"
         id_to_num[tid] = issue_num
         _insert_marker_after_heading(plan_path, TICKET_HEADING_RE, tid, f"<!-- bong-issue: #{issue_num} -->")
+        _remove_pending_marker(plan_path, tid)
         created = {
             "id": tid,
             "issue_number": issue_num,
@@ -2034,6 +2174,26 @@ def finish_spec(
     ahead = int(run_cmd(["git", "rev-list", "--count", f"{base_ref}..{head}"], cwd=repo_root).stdout.strip())
     if ahead == 0:
         return {"status": "refused", "reason": f"spec branch has no commits ahead of {base}"}
+    from bong_worktree import _check_entries
+
+    parent_issue = ticket_view(config, repo_root, parent)
+    e2e = plan_e2e_command(str(parent_issue.get("body") or parent_issue.get("description") or ""))
+    evidence = load_json(repo_root / ".bong" / "handoffs" / f"spec-{parent}-checks.json", default={})
+    required = {cmd for _, cmd in _check_entries(config) if cmd}
+    required.add(e2e)
+    results = evidence.get("results", []) if isinstance(evidence, dict) else []
+    passed = {r.get("cmd") for r in results if isinstance(r, dict) and isinstance(r.get("cmd"), str) and type(r.get("exit")) is int and r.get("exit") == 0} if isinstance(results, list) else set()
+    if (not e2e or not isinstance(evidence, dict) or not isinstance(results, list) or evidence.get("kind") != "final"
+            or evidence.get("status") != "pass" or evidence.get("head_sha") != head
+            or evidence.get("dirty") is not False or not required <= passed
+            or any(not isinstance(r, dict) or type(r.get("exit")) is not int or r.get("exit") != 0 for r in results)):
+        return {"status": "refused", "reason": "Missing or stale passing final spec checks; run all configured checks and the parent End-to-End Verification command on the clean spec HEAD."}
+    worktrees = run_cmd(["git", "worktree", "list", "--porcelain"], cwd=repo_root).stdout
+    for entry in worktrees.split("\n\n"):
+        if f"branch {branch_ref}" in entry.splitlines():
+            path = next((line[9:] for line in entry.splitlines() if line.startswith("worktree ")), "")
+            if not path or run_cmd(["git", "status", "--porcelain"], cwd=Path(path)).stdout.strip():
+                return {"status": "refused", "reason": "Spec worktree has uncommitted changes; clean it and rerun final checks."}
     warnings: list[str] = []
     if _ref_exists(repo_root, f"refs/remotes/origin/{base}"):
         behind = int(

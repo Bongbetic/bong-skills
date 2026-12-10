@@ -317,6 +317,9 @@ class FlowRepoTestCase(unittest.TestCase):
         bong_worktree.run_checks(
             42, ticket, self.repo, config_path=".bong/config.json", gate=True, record_fields=self._gate_fields(ticket)
         )
+        issue = self.tracker.issues[ticket]
+        issue["labels"] = [label for label in issue["labels"] if label["name"] not in bong_tracker.TICKET_STATE_LABELS]
+        issue["labels"].append({"name": "in-review"})
         return wt
 
     def _write_review(self, ticket: int, verdict: str, head: str, rules: str = "Rules: none") -> None:
@@ -327,7 +330,9 @@ class FlowRepoTestCase(unittest.TestCase):
         header = f"Verdict: {verdict}\nHead: {head}\n{rules}\n"
         if context is not None:
             header += f"Context: {context}\n"
-        path.write_text(header, encoding="utf-8")
+        criteria = bong_flow._gated_review_criteria((checks.get("brief") or {}).get("body", ""))
+        rows = "".join(f"- Criterion: {c} | Command: python3 test.py | Result: exit 0, assertions passed\n" for c in criteria)
+        path.write_text(header + "Evidence:\n" + rows, encoding="utf-8")
 
     def _land_ready(self, ticket: int, rel: str = "src/a.py", text: str = "a = 1\n") -> Path:
         wt = self._ready(ticket, rel, text)
@@ -924,6 +929,7 @@ class TestResume(FlowRepoTestCase):
     def test_blocked_review_at_head_sends_an_in_progress_ticket_to_dispatch(self) -> None:
         self.tracker.add(make_issue(115, ["ticket", "in-progress"], issue_body()))
         wt = self._ready(115, "src/c.py", "c = 3\n")
+        self.tracker.issues[115]["labels"] = [{"name": "ticket"}, {"name": "in-progress"}]
         self._write_review(115, "BLOCKED", self._head(wt))
         row = {r["number"]: r for r in self._json(self._cli(["resume", "--parent", "42"]))["tickets"]}[115]
         self.assertEqual((row["state"], row["worktree"]["ahead"], row["action"]), ("in-progress", 1, "dispatch"))
@@ -941,6 +947,7 @@ class TestResume(FlowRepoTestCase):
 
         self.assertTrue(bong_worktree.cleanup_ticket("120", self.repo, parent_id="42")["branch_deleted"])
         bong_worktree.create_ticket_worktree("42", "120", self.repo)
+        self.tracker.issues[120]["labels"] = [{"name": "ticket"}, {"name": "ready-for-agent"}]
         row = {r["number"]: r for r in self._json(self._cli(["resume", "--parent", "42"]))["tickets"]}[120]
         self.assertEqual((row["worktree"]["merged"], row["action"]), (False, "dispatch"))
 
@@ -1025,6 +1032,119 @@ class TestResume(FlowRepoTestCase):
         result = self._cli(["resume", "--parent", "../42"])
         self.assertEqual(result.exit_code, 1)
         self.assertIn("invalid id", json.loads(result.stderr)["error"])
+
+
+class TestStartClaims(FlowRepoTestCase):
+    def test_blockers_conflicts_capacity_and_cross_spec(self) -> None:
+        self.tracker.add(make_issue(750, ["ticket", "ready-for-agent"], issue_body(touches="src/a.py"), blocked_by=(999,)))
+        self.assertIn("blockers", self._json(self._cli(["start-ticket", "42", "750"]))["reason"])
+        self.tracker.issues[750]["blockedBy"] = []
+        self.tracker.add(make_issue(751, ["ticket", "in-review"], issue_body(touches="src/a.py").replace("Parent: #42", "Parent: #99"), parent=99))
+        self.assertIn("#751", self._json(self._cli(["start-ticket", "42", "750"]))["reason"])
+        self.tracker.issues[751]["state"] = "CLOSED"
+        for n in (752, 753, 754):
+            self.tracker.add(make_issue(n, ["ticket", "in-progress"], issue_body(touches=f"other/{n}.py")))
+        self.assertIn("capacity", self._json(self._cli(["start-ticket", "42", "750"]))["reason"])
+
+    def test_simultaneous_conflicting_starts_only_one_claims(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+        import threading
+
+        for n in (755, 756):
+            self.tracker.add(make_issue(n, ["ticket", "ready-for-agent"], issue_body(touches="src/a.py")))
+        config = json.loads((self.repo / ".bong/config.json").read_text())
+        barrier = threading.Barrier(2)
+        def start(n: int) -> dict[str, Any]:
+            barrier.wait()
+            return bong_flow.start_ticket(config, self.repo, 42, n, ".bong/config.json")
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(start, (755, 756)))
+        self.assertEqual(sorted(result["status"] for result in results), ["fail", "ok"])
+        self.assertIn("conflict", next(result["reason"] for result in results if result["status"] == "fail"))
+
+    def test_simultaneous_wave_claims_for_same_ticket_dispatch_once(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+        import threading
+
+        self.tracker.add(make_issue(774, ["ticket", "ready-for-agent"], issue_body()))
+        config = json.loads((self.repo / ".bong/config.json").read_text())
+        barrier = threading.Barrier(2)
+        def start(_: int) -> dict[str, Any]:
+            barrier.wait()
+            return bong_flow.start_ticket(config, self.repo, 42, 774, ".bong/config.json", from_wave=True)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(start, (0, 1)))
+        self.assertEqual(sorted(result["status"] for result in results), ["fail", "ok"])
+        self.assertIn("already claimed", next(result["reason"] for result in results if result["status"] == "fail"))
+        self.assertEqual(self._json(self._cli(["start-ticket", "42", "774"]))["status"], "ok")
+        self.assertEqual(self._json(self._cli(["start-ticket", "42", "774", "--refresh"]))["status"], "ok")
+        self.assertEqual(self._json(self._cli(["start-ticket", "42", "774", "--from-wave"]))["status"], "fail")
+
+    def test_wave_claim_failure_keeps_ticket_reserved_for_recovery(self) -> None:
+        self.tracker.add(make_issue(775, ["ticket", "ready-for-agent"], issue_body()))
+        self.tracker.state_error = RuntimeError("label failed")
+        self.assertEqual(self._json(self._cli(["start-ticket", "42", "775", "--from-wave"]))["stage"], "label")
+        self.tracker.state_error = None
+        refusal = self._json(self._cli(["start-ticket", "42", "775", "--from-wave"]))
+        self.assertIn("already claimed", refusal["reason"])
+        self.assertEqual(self._json(self._cli(["start-ticket", "42", "775"]))["status"], "ok")
+
+    def test_simultaneous_disjoint_starts_respect_last_worker_slot(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+        import threading
+
+        for n in (766, 767):
+            self.tracker.add(make_issue(n, ["ticket", "in-progress"], issue_body(touches=f"other/{n}.py")))
+        for n in (768, 769):
+            self.tracker.add(make_issue(n, ["ticket", "ready-for-agent"], issue_body(touches=f"src/{n}.py")))
+        config = json.loads((self.repo / ".bong/config.json").read_text())
+        barrier = threading.Barrier(2)
+        def start(n: int) -> dict[str, Any]:
+            barrier.wait()
+            return bong_flow.start_ticket(config, self.repo, 42, n, ".bong/config.json")
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(start, (768, 769)))
+        self.assertEqual(sorted(result["status"] for result in results), ["fail", "ok"])
+        self.assertIn("capacity", next(result["reason"] for result in results if result["status"] == "fail"))
+
+    def test_old_touches_remain_reserved_until_refresh(self) -> None:
+        self.tracker.add(make_issue(770, ["ticket", "ready-for-agent"], issue_body(touches="src/**")))
+        self.assertEqual(self._json(self._cli(["start-ticket", "42", "770"]))["status"], "ok")
+        self.tracker.issues[770]["body"] = issue_body(touches="other/**")
+        self.tracker.add(make_issue(771, ["ticket", "ready-for-agent"], issue_body(touches="src/a.py")))
+        self.assertIn("#770", self._json(self._cli(["start-ticket", "42", "771"]))["reason"])
+        self.assertEqual(self._json(self._cli(["start-ticket", "42", "770"]))["status"], "ok")
+        self.assertIn("#770", self._json(self._cli(["start-ticket", "42", "771"]))["reason"])
+        self.tracker.state_error = RuntimeError("label failed")
+        self.assertEqual(self._json(self._cli(["start-ticket", "42", "770", "--refresh"]))["status"], "fail")
+        self.tracker.state_error = None
+        self.assertIn("#770", self._json(self._cli(["start-ticket", "42", "771"]))["reason"])
+        self.assertEqual(self._json(self._cli(["start-ticket", "42", "770", "--refresh"]))["status"], "ok")
+        self.assertEqual(self._json(self._cli(["start-ticket", "42", "771"]))["status"], "ok")
+
+    def test_release_to_ready_frees_the_claim(self) -> None:
+        self.tracker.add(*(make_issue(n, ["ticket", "ready-for-agent"], issue_body()) for n in (764, 765)))
+        self.assertEqual(self._json(self._cli(["start-ticket", "42", "764"]))["status"], "ok")
+        self.assertEqual(self._json(self._cli(["release-ticket", "764", "--to", "ready-for-agent"]))["status"], "ok")
+        self.assertEqual(self._json(self._cli(["start-ticket", "42", "765"]))["status"], "ok")
+
+    def test_worktree_failure_explains_reservation_recovery(self) -> None:
+        self.tracker.add(make_issue(773, ["ticket", "ready-for-agent"], issue_body()))
+        with mock.patch.object(bong_worktree, "create_ticket_worktree", side_effect=RuntimeError("disk failure")):
+            out = self._json(self._cli(["start-ticket", "42", "773"]))
+        self.assertIn("reservation retained", out["reason"])
+        self.assertIn("release-ticket 773 --to blocked", out["reason"])
+        self.assertEqual(self._json(self._cli(["start-ticket", "42", "773"]))["status"], "ok")
+
+    def test_failed_label_claim_is_released_explicitly(self) -> None:
+        self.tracker.add(*(make_issue(n, ["ticket", "ready-for-agent"], issue_body()) for n in (757, 758)))
+        self.tracker.state_error = RuntimeError("failed")
+        self.assertEqual(self._json(self._cli(["start-ticket", "42", "757"]))["stage"], "label")
+        self.tracker.state_error = None
+        self.assertIn("#757", self._json(self._cli(["start-ticket", "42", "758"]))["reason"])
+        self._cli(["release-ticket", "757", "--to", "blocked"])
+        self.tracker.issues[757]["state"] = "CLOSED"
+        self.assertEqual(self._json(self._cli(["start-ticket", "42", "758"]))["status"], "ok")
 
 
 class TestStartTicket(FlowRepoTestCase):
@@ -1475,6 +1595,32 @@ class TestGateTicket(FlowRepoTestCase):
         self.assertIn("branch side", out["reason"])
         self.assertIn("bong/ticket-309", out["reason"])
         self.assertEqual(self.tracker.state_calls, [])
+
+
+class TestLandingState(FlowRepoTestCase):
+    def test_latest_closed_or_non_review_ticket_cannot_merge(self) -> None:
+        for number, state in ((760, "closed"), (761, "needs-human"), (762, "blocked"), (763, "multiple"), (772, "ready-for-agent")):
+            with self.subTest(state=state):
+                wt = self._ready(number, f"src/t{number}.py")
+                self._write_review(number, "PASS", self._head(wt))
+                issue = self.tracker.issues[number]
+                original = self.tracker.ticket_view
+                calls = 0
+                def view(config: dict[str, Any], root: Path, ticket: str) -> dict[str, Any]:
+                    nonlocal calls
+                    calls += 1
+                    if calls == 2:
+                        if state == "closed":
+                            issue["state"] = "CLOSED"
+                        elif state == "multiple":
+                            issue["labels"] = [{"name": "ticket"}, {"name": "in-review"}, {"name": "needs-human"}]
+                        else:
+                            issue["labels"] = [{"name": "ticket"}, {"name": state}]
+                    return original(config, root, ticket)
+                with mock.patch.object(bong_tracker, "ticket_view", side_effect=view):
+                    result = self._json(self._cli(["land-ticket", "42", str(number)]))
+                self.assertEqual(result["status"], "refused")
+                self.assertNotIn(f"src/t{number}.py", self._spec_files())
 
 
 class TestLandTicket(FlowRepoTestCase):
@@ -3270,6 +3416,7 @@ class TestStartTicketLearnings(LessonRepoTestCase):
         self.assertEqual(self._start(803)["learnings"], [])
         self._spec_lesson("mock-the-clock", lesson_doc())
         self._main_lesson("merged-earlier", lesson_doc("From a merged spec", updated="2026-11-01"))
+        self.tracker.issues[803]["state"] = "CLOSED"
         out = self._start(804)
         self.assertEqual([lesson["slug"] for lesson in out["learnings"]], ["mock-the-clock", "merged-earlier"])
         self.assertEqual(out["learnings"][0]["path"], "bong/spec-42:docs/learnings/mock-the-clock.md")
@@ -3392,7 +3539,8 @@ class TestReviewDepth(FlowRepoTestCase):
         self._write_review(ticket, verdict, head, rules)
         path = self.repo / ".bong" / "handoffs" / f"ticket-{ticket}-review.md"
         extra = "" if lenses is None else f"{lenses}\n"
-        path.write_text(path.read_text(encoding="utf-8") + extra + "\nBlockers: none\n", encoding="utf-8")
+        text = path.read_text(encoding="utf-8")
+        path.write_text(text.replace("Evidence:\n", extra + "Evidence:\n") + "\nBlockers: none\n", encoding="utf-8")
 
     def _start(self, ticket: int, *extra: str) -> dict[str, Any]:
         return self._json(self._cli(["start-ticket", "42", str(ticket), *extra]))
@@ -3534,6 +3682,7 @@ class TestReviewDepth(FlowRepoTestCase):
                 out = self._start(ticket)
                 self.assertEqual(out["review_lenses"], expected)
                 self.assertEqual(out["review_depth"], "deep" if expected else "standard")
+                self.tracker.issues[ticket]["state"] = "CLOSED"
 
     def test_removing_the_floor_after_start_is_a_lowering(self) -> None:
         self._set_floor([{"paths": ["src/db/**"], "lenses": ["data"]}])
@@ -4052,6 +4201,7 @@ class TestPublishedReviewDepth(FlowRepoTestCase):
         # Published before this change, or written by bong-triage: no approval on record to compare with.
         self._issue(1004, None)
         self.assertEqual(self._start(1004)["status"], "ok")
+        self.tracker.issues[1004]["state"] = "CLOSED"
         self._issue(1005, "standard")
         self.assertEqual(self._start(1005)["status"], "ok")
         self.assertEqual(self.tracker.label_calls, [])
@@ -4078,6 +4228,39 @@ class TestPublishedReviewDepth(FlowRepoTestCase):
         self.assertEqual((out["status"], out["review_depth"]), ("ok", "standard"), out)
         self.assertEqual(self.tracker.label_calls, [(1007, [], ["review-security"])])
 
+
+
+
+class TestReviewEvidenceLanding(FlowRepoTestCase):
+    def test_header_only_and_missing_criterion_cannot_land(self) -> None:
+        wt = self._ready(998)
+        self._write_review(998, "PASS", self._head(wt))
+        path = bong_common.review_evidence_path(self.repo, 998)
+        complete = path.read_text()
+        path.write_text(complete.split("Evidence:")[0])
+        out = self._json(self._cli(["land-ticket", "42", "998"]))
+        self.assertEqual(out["status"], "refused")
+        self.assertIn("Evidence:", " ".join(out["problems"]))
+        path.write_text(complete.rsplit("- Criterion:", 1)[0])
+        out = self._json(self._cli(["land-ticket", "42", "998"]))
+        self.assertEqual(out["status"], "refused")
+        self.assertIn("Errors carry a cause", " ".join(out["problems"]))
+        path.write_text(complete)
+        self.assertEqual(self._json(self._cli(["land-ticket", "42", "998"]))["status"], "merged")
+
+class TestGatedReviewCriteria(unittest.TestCase):
+    def test_only_acceptance_section_and_indented_continuations(self) -> None:
+        body = """- [ ] Outside
+**Acceptance Criteria**
+- [ ] Supports punctuation: x | y
+  and continuation
+- [x] Second
+**Scope**
+- [ ] Outside too
+"""
+        self.assertEqual(bong_flow._gated_review_criteria(body), ["Supports punctuation: x | y and continuation", "Second"])
+        self.assertEqual(bong_flow._gated_review_criteria("**Acceptance Criteria**\n- [ ] ...\n"), [])
+        self.assertEqual(bong_flow._gated_review_criteria("- [ ] Outside\n"), [])
 
 if __name__ == "__main__":
     unittest.main()

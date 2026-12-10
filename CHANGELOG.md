@@ -63,6 +63,11 @@ All notable changes to bong-skills are listed here. The format follows [Keep a C
 
 ### Changed
 
+- The `bong-orchestrate` byte budget increases to 6960 to document fresh-wave claims and recovery.
+- The `bong-plan` byte budget increases to 4730 to explain recovery after an indeterminate tracker response and show the required end-to-end command.
+- The `bong-review` byte budget increases to 3870 to document the required criterion evidence format.
+- Scripts are version 5: rerun `setup-bong-skills` in projects with version 4 copies. New landings require criterion-by-criterion review evidence; already-landed tickets retain their historical closure path. Final spec checks record an unfiltered run and check for worktree or HEAD changes during execution.
+
 - `ticket-label --add` refuses a workflow state label (`ready-for-agent`, `in-progress`, `in-review`, `blocked`, `needs-human`, `needs-grilling`) and points to `ticket-state`; removing one still works. `ticket-state` sets `in-progress` or `in-review` only on a ticket that is already `ready-for-agent`, `in-progress` or `in-review`.
 - The `resume` note for a landed ticket with missing or invalid evidence now says that `ticket-close --verified --no-evidence` needs the user's approved decision it names.
 

@@ -7,7 +7,7 @@ description: Use when a parent spec issue with child tickets exists and the user
 
 `<N>` parent issue, `<T>` ticket.
 
-1. Preflight: `python3 .bong/scripts/bong_flow.py preflight --need 4`. Missing script or `fail`: show `detail`, tell the user to run `setup-bong-skills`, stop. No parent `<N>`: stop; point to `bong-plan`.
+1. Preflight: `python3 .bong/scripts/bong_flow.py preflight --need 5`. Missing script or `fail`: show `detail`, tell the user to run `setup-bong-skills`, stop. No parent `<N>`: stop; point to `bong-plan`.
 
 2. Resume: `python3 .bong/scripts/bong_flow.py resume --parent <N>`. One task per row. Read `decisions` (`references/decisions.md`). Recover in-flight workers via step 5 before acting:
    - `gate` step 6; `review` step 7; `land` step 8; `close` step 9; `wait` nothing.
@@ -21,7 +21,7 @@ description: Use when a parent spec issue with child tickets exists and the user
    - `needs_grilling` or `not_ready`: run `bong-triage` with `--parent <N>`. `blocked`: surface to the user (step 10).
    - `stalled`: stop and report each open ticket's blocker.
 
-4. Start: `python3 .bong/scripts/bong_flow.py start-ticket <N> <T>` per wave ticket (rerun for in-flight brief). Dispatch on `ok` only; else follow `error`/`reason`. Brief:
+4. Start: `python3 .bong/scripts/bong_flow.py start-ticket <N> <T> --from-wave` for a fresh wave ticket; use plain `start-ticket <N> <T>` to recover an in-flight brief. Dispatch on `ok` only; a refused claim needs recovery, not dispatch. Brief:
    - work in `worktree_path` inside `touches`; `body`, `acceptance_criteria`, `verification`;
    - paste each `rules` text and `learnings` lesson into every worker brief;
    - `docs/principles.md` by id; `docs/design.md` for UI; `docs/context.md` decisions that apply;

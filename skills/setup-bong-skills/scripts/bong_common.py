@@ -23,7 +23,20 @@ try:
 except ImportError:  # Non-POSIX platform: state updates run unlocked.
     fcntl = None
 
-BONG_VERSION = 4
+def _installed_version() -> int:
+    """Report v5 only when every capability-bearing script was upgraded together."""
+    for name in ("bong_flow.py", "bong_tracker.py", "bong_worktree.py"):
+        try:
+            text = (Path(__file__).resolve().parent / name).read_text(encoding="utf-8")
+        except OSError:
+            return 4
+        match = re.search(r"(?m)^SCRIPT_VERSION = (\d+)\s*$", text)
+        if not match or int(match.group(1)) < 5:
+            return 4
+    return 5
+
+
+BONG_VERSION = _installed_version()
 DEFAULT_CONFIG_PATH = ".bong/config.json"
 DEFAULT_STATE_PATH = ".bong/state.json"
 DEFAULT_WORKER_TIMEOUT_MS = 1800000
@@ -196,6 +209,43 @@ def _state_lock(lock_path: Path) -> Iterator[None]:
             yield
         finally:
             fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+
+@contextlib.contextmanager
+def operation_lock(lock_path: Path) -> Iterator[None]:
+    """Serialize repository operations across processes on POSIX and Windows."""
+    if fcntl is not None:
+        with _state_lock(lock_path):
+            yield
+        return
+    try:
+        import errno
+        import msvcrt
+        import time
+    except ImportError as exc:
+        raise RuntimeError("operation locking is unavailable on this platform") from exc
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        if os.fstat(fd).st_size == 0:
+            os.write(fd, b"0")
+        while True:
+            os.lseek(fd, 0, os.SEEK_SET)
+            try:
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                break
+            except OSError as exc:
+                if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                    raise
+                time.sleep(0.05)
+        try:
+            yield
+        finally:
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
     finally:
         os.close(fd)
 
@@ -1277,6 +1327,32 @@ def _review_problems(
             problems.append(f"review file {name} does not list required rule {rule_id}")
     return problems + lens_problems
 
+
+def review_criteria_problems(repo_root: Path, ticket_id: str | int, criteria: list[str]) -> list[str]:
+    """Require a concrete command and result for every criterion from the gated brief."""
+    path = review_evidence_path(repo_root, ticket_id)
+    name = _evidence_name(path)
+    if not path.is_file():
+        return [f"review file {name} is missing criterion evidence"]
+    text = path.read_text(encoding="utf-8", errors="replace")
+    match = re.search(r"(?m)^Evidence:\s*$", text)
+    if not match:
+        return [f"review file {name} is missing an Evidence: section"]
+    section = text[match.end():]
+    section = re.split(r"(?m)^[A-Za-z][A-Za-z ]*:\s*$", section, maxsplit=1)[0]
+    problems = []
+    if not criteria:
+        return [f"review file {name} cannot be validated: gated brief has no acceptance criteria"]
+    placeholders = {"none", "n/a", "na", "todo", "tbd", "pass", "passed", "ok", "yes", "-", "...", "…"}
+    lines = [line.strip() for line in section.splitlines()]
+    for criterion in criteria:
+        prefix = f"- Criterion: {criterion} | Command: "
+        entries = [line[len(prefix):].rsplit(" | Result: ", 1) for line in lines if line.startswith(prefix)]
+        if len(entries) != 1 or len(entries[0]) != 2:
+            problems.append(f"review file {name} needs exactly one evidence row for criterion {criterion!r}")
+        elif any(not value.strip() or value.strip().lower() in placeholders or re.fullmatch(r"<[^<>]+>", value.strip()) for value in entries[0]):
+            problems.append(f"review file {name} needs a specific command and observed result for criterion {criterion!r}")
+    return problems
 
 def checks_problems(repo_root: Path, ticket_id: str | int, head_sha: str) -> list[str]:
     """Reasons the checks evidence file for a ticket is not valid at head_sha; the review file is not read.

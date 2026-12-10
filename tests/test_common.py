@@ -51,6 +51,32 @@ CHILD_CODE = textwrap.dedent(
 )
 
 
+class TestReviewCriterionEvidence(unittest.TestCase):
+    def test_requires_specific_rows_for_every_gated_criterion(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            path = bong_common.review_evidence_path(root, 1)
+            path.parent.mkdir(parents=True)
+            criteria = ["First outcome", "Second outcome"]
+            path.write_text("Verdict: PASS\nHead: abcdef0\nRules: none\nContext: abc\n")
+            self.assertTrue(bong_common.review_criteria_problems(root, 1, criteria))
+            path.write_text("Evidence:\n- Criterion: First outcome | Command: test app | Result: exit 0 and output matched\n")
+            self.assertTrue(bong_common.review_criteria_problems(root, 1, criteria))
+            with path.open("a") as output:
+                output.write("- Criterion: Second outcome | Command: todo | Result: pass\n")
+            self.assertTrue(bong_common.review_criteria_problems(root, 1, criteria))
+            with path.open("a") as output:
+                output.write("- Criterion: Second outcome | Command: test second | Result: expected output\n")
+            self.assertTrue(bong_common.review_criteria_problems(root, 1, criteria))
+            path.write_text("Evidence:\n- Criterion: First outcome | Command: test app | Result: exit 0 and output matched\n- Criterion: Second outcome | Command: test second | Result: expected output\n")
+            self.assertEqual(bong_common.review_criteria_problems(root, 1, criteria), [])
+            self.assertTrue(bong_common.review_criteria_problems(root, 1, []))
+            path.write_text("Evidence:\n- Criterion: First outcome | Command: <command run> | Result: <observed result>\n")
+            self.assertTrue(bong_common.review_criteria_problems(root, 1, [criteria[0]]))
+            path.write_text("Evidence:\n- Criterion: First outcome | Command: go | Result: exit 0\n")
+            self.assertEqual(bong_common.review_criteria_problems(root, 1, [criteria[0]]), [])
+
+
 class TestCommonAndConflicts(unittest.TestCase):
     def test_normalize_remote_url_variants(self) -> None:
         expected = "github.com/bongbetic/bong-skills"
@@ -637,7 +663,7 @@ class TestCommonArgs(unittest.TestCase):
         return parser
 
     def test_version_constant(self) -> None:
-        self.assertEqual(bong_common.BONG_VERSION, 4)
+        self.assertEqual(bong_common.BONG_VERSION, 5)
 
     def test_pretty_flag(self) -> None:
         self.assertTrue(self.make_parser().parse_args(["--pretty"]).pretty)

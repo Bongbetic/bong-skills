@@ -702,8 +702,29 @@ class TestRunChecks(_RepoTestCase):
         evidence = self._evidence("spec-42-checks.json")
         self.assertEqual(evidence["ticket"], "spec-42")
         self.assertEqual(evidence["status"], "pass")
+        self.assertEqual(evidence["kind"], "final")
         self.assertEqual(evidence["head_sha"], self._git(spec_wt, "rev-parse", "HEAD").strip())
         self.assertEqual([r["name"] for r in evidence["results"]], ["test"])
+
+    def test_spec_filtered_run_is_not_final_and_dirty_final_is_recorded(self) -> None:
+        self._write_config({"test": _py("open('made.txt', 'w').write('x')"), "e2e": "true"})
+        filtered = bong_worktree.run_checks("42", None, self.repo, spec=True, only=["e2e"])
+        self.assertNotIn("kind", filtered)
+        final = bong_worktree.run_checks("42", None, self.repo, spec=True)
+        self.assertEqual(final["kind"], "final")
+        self.assertIs(final["dirty"], True)
+
+    def test_spec_final_marks_head_changed_during_checks_dirty(self) -> None:
+        self._write_config({"test": "true"})
+        wt = bong_worktree._ensure_spec_worktree(self.repo, "42", ".bong/config.json")
+        before = self._git(wt, "rev-parse", "HEAD").strip()
+        result = bong_worktree.run_checks(
+            "42", None, self.repo, spec=True,
+            extra_cmds=[shlex.join(["git", "commit", "--allow-empty", "-m", "changed during check"])],
+        )
+        self.assertEqual(result["head_sha"], before)
+        self.assertNotEqual(self._git(wt, "rev-parse", "HEAD").strip(), before)
+        self.assertIs(result["dirty"], True)
 
     def test_named_and_extra_commands_run_after_configured_checks_in_order(self) -> None:
         self._ticket("101")

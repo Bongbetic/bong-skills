@@ -11,7 +11,7 @@ Record pass or fail for each step, with the Herdr version and the version line o
 ## 1. Runtime block
 
 ```bash
-python3 .bong/scripts/bong_flow.py preflight --need 4
+python3 .bong/scripts/bong_flow.py preflight --need 5
 ```
 
 - `runtime.mode` is `herdr`, `herdr_env` is `true`, `role_settings_applied` is `true`.

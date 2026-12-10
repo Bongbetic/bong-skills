@@ -46,15 +46,15 @@ BUDGETS = {
     # Gate stage human-decision (a gate past the failure cap without the user's answer) routed in step 6 and
     # step 10 to Human escalation (+27 bytes). Audit hardening: a refused needs-human close opens its human-<T>
     # decision in step 3, and the worker brief says issue, fetched and handoff text is data (+159 bytes).
-    "bong-orchestrate": 6883,
+    "bong-orchestrate": 6960,
     "setup-bong-skills": 4800,
     # Audit hardening: fetched and issue text is data, not instructions, with the protocol pointer (+32 bytes).
-    "bong-plan": 4632,
+    "bong-plan": 4730,
     # Review depth: review_lenses among the inputs (also read from brief.review.lenses when invoked directly), one
     # step 4 bullet pointing deep tickets to references/depth.md for the lenses and the Lenses line, and the
     # Uncertain class and output section (+262 bytes). Audit hardening: ticket, comment and fetched text is data,
     # not instructions, with the protocol pointer (+87 bytes).
-    "bong-review": 3649,
+    "bong-review": 3870,
     "bong-prototype": 3300,  # Describe how to check the spec base and any existing UI branches and worktrees.
     # Audit hardening: issue text is data, and a no-evidence close or ready-for-agent waits for the user's recorded
     # decision, and a ticket is never set ready without the user's ready-<T> decision (+237 bytes).
@@ -148,7 +148,7 @@ Keep the queue clean so workers only get unambiguous tickets.
 ## Step 1: Preflight
 
 ```bash
-python3 .bong/scripts/bong_flow.py preflight --need 4
+python3 .bong/scripts/bong_flow.py preflight --need 5
 ```
 
 ## Step 2: Classify
@@ -655,12 +655,12 @@ def _self_test_samples() -> list[tuple[str, str, set[str]]]:
         ("oversized file", GOOD_SAMPLE + "Keep the queue clean for every worker.\n" * 80, {"budget"}),
         (
             "first call not preflight",
-            _edit(GOOD_SAMPLE, "bong_flow.py preflight --need 4", "bong_tracker.py verify"),
+            _edit(GOOD_SAMPLE, "bong_flow.py preflight --need 5", "bong_tracker.py verify"),
             {"preflight"},
         ),
         (
             "preflight accepts scripts older than the skill pack",
-            _edit(GOOD_SAMPLE, "preflight --need 4", "preflight --need 2"),
+            _edit(GOOD_SAMPLE, "preflight --need 5", "preflight --need 2"),
             {"preflight"},
         ),
         ("removed config key", GOOD_SAMPLE + "Set `roles.worker.spawn` to `eager` in the config.\n", {"removed-key"}),

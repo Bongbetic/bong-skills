@@ -21,10 +21,12 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+SCRIPT_VERSION = 5
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+import bong_common
 import bong_herdr
 import bong_tracker
 import bong_worktree
@@ -52,6 +54,7 @@ from bong_common import (
     patterns_overlap,
     resolve_runtime,
     review_evidence_path,
+    review_criteria_problems,
     review_floor_lenses,
     review_head_matches,
     reviewer_pane_required,
@@ -673,6 +676,27 @@ def _ticket_evidence_problems(
     )
 
 
+
+def _gated_review_criteria(body: str) -> list[str]:
+    """Acceptance section checkbox text, with indented continuation lines joined by spaces."""
+    lines = masked_lines(bong_tracker._section(body, "Acceptance Criteria").splitlines())
+    criteria: list[str] = []
+    for line in lines:
+        match = re.match(r"\s*-\s*\[[ xX]\]\s*(.*)", line)
+        if match:
+            criteria.append(match.group(1).strip())
+        elif criteria and re.match(r"\s{2,}\S", line):
+            criteria[-1] += " " + line.strip()
+    placeholders = {"...", "…", "none", "n/a", "todo", "tbd", "-"}
+    return criteria if all(c and c.lower() not in placeholders for c in criteria) else []
+
+def _new_review_criteria_problems(repo_root: Path, ticket: int) -> list[str]:
+    record = _checks_record_or_none(repo_root, ticket) or {}
+    brief = record.get("brief")
+    if not isinstance(brief, dict) or not isinstance(brief.get("body"), str):
+        return ["checks are missing the gated brief needed for criterion evidence"]
+    return review_criteria_problems(repo_root, ticket, _gated_review_criteria(brief["body"]))
+
 def _historical_evidence_problems(
     repo_root: Path, ticket: int, head: str, parsed: dict[str, Any], applied: list[dict[str, Any]],
     live: dict[str, Any] | None = None,
@@ -1090,6 +1114,7 @@ def _ticket_facts(
             facts["evidence_ok"] = head is not None and not (
                 _review_depth_error(live)
                 or _ticket_evidence_problems(repo_root, number, head, parsed, applied, context, _review_lenses(live))
+                or _new_review_criteria_problems(repo_root, number)
                 or _checks_input_problems(repo_root, number, live, applied)
                 or _reviewer_dispatch_problems(config, repo_root, number)
             )
@@ -1363,7 +1388,83 @@ def _start_refusal(state: str, touches: list[str]) -> str:
     return ""
 
 
+def _claim_paths(repo_root: Path) -> tuple[Path, Path]:
+    common = Path(run_cmd(["git", "rev-parse", "--git-common-dir"], cwd=repo_root).stdout.strip())
+    if not common.is_absolute():
+        common = repo_root / common
+    return common / "bong-start.lock", common / "bong-start-claims.json"
+
+
+def _read_claims(path: Path) -> dict[str, Any]:
+    if not path.exists():
+        return {}
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("invalid start claims file")
+    return data
+
+
+def _claim_start(
+    config: dict[str, Any], repo_root: Path, issue: dict[str, Any], ticket: int, from_wave: bool = False
+) -> str:
+    """Reserve capacity and paths while holding the repository-wide start lock."""
+    _, path = _claim_paths(repo_root)
+    claims = _read_claims(path)
+    if from_wave and (str(ticket) in claims or _workflow_state(bong_tracker._extract_labels(issue)) != "ready-for-agent"):
+        return f"ticket #{ticket} is already claimed or no longer ready; use resume or release to recover"
+    issues = bong_tracker.list_issues(config, repo_root, state="open")
+    by_num = {bong_tracker._issue_num(item): item for item in issues}
+    by_num[ticket] = issue
+    if not _blockers_closed(issue, by_num, config, repo_root):
+        return "ticket has open or unresolved blockers"
+    # A claim survives a failed tracker update or a process interruption. Explicit release clears it.
+    for key in list(claims):
+        current = by_num.get(int(key))
+        if current is None:
+            current = bong_tracker.ticket_view(config, repo_root, key)
+        state = _workflow_state(bong_tracker._extract_labels(current))
+        if bong_tracker._issue_state(current) == "closed" or state not in START_STATES | {"blocked"}:
+            del claims[key]
+    active = {}
+    for number, current in by_num.items():
+        state = _workflow_state(bong_tracker._extract_labels(current))
+        if bong_tracker._issue_state(current) != "closed" and state in {"in-progress", "in-review", "blocked"}:
+            active[str(number)] = {"touches": bong_tracker._extract_touches_from_issue(current), "state": state}
+    for key, claim in claims.items():
+        if key not in active:
+            active[key] = {"touches": claim["touches"], "state": "in-progress"}
+        else:
+            active[key]["touches"] = list(set(active[key]["touches"] + claim["touches"]))
+    existing = active.pop(str(ticket), None)
+    touches = bong_tracker._extract_touches_from_issue(issue)
+    for key, item in active.items():
+        if bong_common.paths_conflict(touches, item["touches"]):
+            return f"Touches conflict with active ticket #{key}"
+    limit = int(config.get("runtime", {}).get("max_parallel_workers", 3))
+    if (existing is None or existing["state"] != "in-progress") and sum(
+        item["state"] == "in-progress" for item in active.values()
+    ) >= limit:
+        return f"worker capacity reached ({limit})"
+    previous = claims.get(str(ticket), {}).get("touches", [])
+    claims[str(ticket)] = {"touches": list(dict.fromkeys(previous + touches))}
+    save_json_atomic(path, claims)
+    return ""
+
+
 def start_ticket(
+    config: dict[str, Any], repo_root: Path, parent: int, ticket: int, config_path: str,
+    state_path: str = DEFAULT_STATE_PATH, refresh: bool = False, from_wave: bool = False,
+) -> dict[str, Any]:
+    # A separate lock avoids nesting the state lock used by brief recording and decisions.
+    try:
+        lock, _ = _claim_paths(repo_root)
+        with bong_common.operation_lock(lock):
+            return _start_ticket_locked(config, repo_root, parent, ticket, config_path, state_path, refresh, from_wave)
+    except (RuntimeError, ValueError, OSError) as exc:
+        return {"status": "fail", "ticket": ticket, "parent": parent, "reason": _one_line(exc)}
+
+
+def _start_ticket_locked(
     config: dict[str, Any],
     repo_root: Path,
     parent: int,
@@ -1371,6 +1472,7 @@ def start_ticket(
     config_path: str,
     state_path: str = DEFAULT_STATE_PATH,
     refresh: bool = False,
+    from_wave: bool = False,
 ) -> dict[str, Any]:
     """Create the ticket worktree, record its brief, set in-progress and return the brief.
 
@@ -1404,11 +1506,18 @@ def start_ticket(
     if escalation is not None:
         return {**escalation, "parent": parent}
 
-    bong_worktree.prepare_spec(str(parent), None, config_path, repo_root)
+    refusal = _claim_start(config, repo_root, issue, ticket, from_wave)
+    if refusal:
+        return {"status": "fail", "ticket": ticket, "parent": parent, "reason": refusal}
+
+    recovery = f"reservation retained; rerun start-ticket or release-ticket {ticket} --to blocked"
     try:
+        bong_worktree.prepare_spec(str(parent), None, config_path, repo_root)
         wt = bong_worktree.create_ticket_worktree(str(parent), str(ticket), repo_root)
     except bong_worktree.WorktreeError as err:
-        return {"status": err.status, "ticket": ticket, "parent": parent, "error": str(err)}
+        return {"status": err.status, "ticket": ticket, "parent": parent, "error": f"{err}; {recovery}"}
+    except (RuntimeError, ValueError, OSError) as err:
+        return {"status": "fail", "ticket": ticket, "parent": parent, "reason": f"{_one_line(err)}; {recovery}"}
     base = {
         "ticket": ticket,
         "parent": parent,
@@ -1426,7 +1535,7 @@ def start_ticket(
             bong_tracker.ticket_label(config, repo_root, str(ticket), [], lowered)
         bong_tracker.ticket_state(config, repo_root, str(ticket), "in-progress")
     except (RuntimeError, ValueError, OSError) as exc:
-        return {"status": "fail", "stage": "label", "error": _one_line(exc), **base}
+        return {"status": "fail", "stage": "label", "error": f"{_one_line(exc)}; {recovery}", **base}
 
     handoff = worker_handoff_path(repo_root, ticket)
     handoff.parent.mkdir(parents=True, exist_ok=True)
@@ -1445,6 +1554,11 @@ def start_ticket(
     }
     if lesson_warnings:
         out["learnings_warnings"] = lesson_warnings
+    if refresh:
+        _, path = _claim_paths(repo_root)
+        claims = _read_claims(path)
+        claims[str(ticket)] = {"touches": touches}
+        save_json_atomic(path, claims)
     return out
 
 
@@ -1716,9 +1830,21 @@ def land_ticket(
     problems = _checks_input_problems(repo_root, ticket, live, applied) + _ticket_evidence_problems(
         repo_root, ticket, head, parsed, applied, _gate_fields(ticket, live, applied)["review_context"],
         _review_lenses(live),
-    ) + _reviewer_dispatch_problems(config, repo_root, ticket)
+    ) + _new_review_criteria_problems(repo_root, ticket) + _reviewer_dispatch_problems(config, repo_root, ticket)
     if problems:
         return {"status": "refused", "ticket": ticket, "problems": problems}
+    # Re-read immediately before merge: evidence does not authorize landing a closed or moved ticket.
+    try:
+        latest = bong_tracker.ticket_view(config, repo_root, str(ticket))
+    except (RuntimeError, ValueError, OSError) as exc:
+        return {"status": "refused", "ticket": ticket, "problems": [f"cannot read ticket #{ticket}: {_one_line(exc)}"]}
+    if bong_tracker._issue_state(latest) == "closed":
+        return {"status": "refused", "ticket": ticket, "problems": [f"ticket #{ticket} is closed"]}
+    labels = bong_tracker._extract_labels(latest)
+    states = labels.intersection(bong_tracker.TICKET_STATE_LABELS)
+    if states != {"in-review"}:
+        state = ", ".join(sorted(states)) or "none"
+        return {"status": "refused", "ticket": ticket, "problems": [f"ticket #{ticket} state is {state}; land-ticket needs in-review alone"]}
     try:
         return bong_worktree.merge_ticket(
             str(parent), str(ticket), repo_root, config_path=config_path, expected_head=head
@@ -1862,7 +1988,7 @@ def close_wave(
         extra_cmds=extra_cmds,
     )
     if spec["dirty"]:
-        return _spec_dirty(spec_wt, after_checks=False)
+        return _spec_dirty(spec_wt, after_checks=True)
     if spec["status"] != "pass":
         failed = _failed_results(spec)
         reason = _checks_reason(spec, failed, CLOSE_NO_RUN_REASON)
@@ -1920,6 +2046,20 @@ IN_FLIGHT_RELEASE_STATES = frozenset({"in-progress", "in-review"})
 
 
 def release_ticket(
+    config: dict[str, Any], repo_root: Path, ticket: int, to: str, reason: str | None,
+    state_path: str = DEFAULT_STATE_PATH,
+) -> dict[str, Any]:
+    lock, path = _claim_paths(repo_root)
+    with bong_common.operation_lock(lock):
+        result = _release_ticket_locked(config, repo_root, ticket, to, reason, state_path)
+        if result.get("status") == "ok":
+            claims = _read_claims(path)
+            claims.pop(str(ticket), None)
+            save_json_atomic(path, claims)
+        return result
+
+
+def _release_ticket_locked(
     config: dict[str, Any],
     repo_root: Path,
     ticket: int,
@@ -2235,7 +2375,9 @@ def build_parser() -> argparse.ArgumentParser:
         p_ticket.add_argument("parent", help="Parent spec issue number")
         p_ticket.add_argument("ticket", help="Child ticket issue number")
         if name == "start-ticket":
-            p_ticket.add_argument(
+            start_mode = p_ticket.add_mutually_exclusive_group()
+            start_mode.add_argument("--from-wave", action="store_true", help="Claim a ready wave ticket for a new worker")
+            start_mode.add_argument(
                 "--refresh",
                 action="store_true",
                 help=(
@@ -2295,7 +2437,10 @@ def _run(args: argparse.Namespace, repo_root: Path) -> dict[str, Any]:
         return close_wave(config, repo_root, parent, tickets, args.config, args.state, extra_cmds=args.cmd)
     ticket = _num(args.ticket)
     if args.command == "start-ticket":
-        return start_ticket(config, repo_root, parent, ticket, args.config, state_path=args.state, refresh=args.refresh)
+        return start_ticket(
+            config, repo_root, parent, ticket, args.config, state_path=args.state, refresh=args.refresh,
+            from_wave=args.from_wave,
+        )
     if args.command == "gate-ticket":
         return gate_ticket(config, repo_root, parent, ticket, args.config, args.state)
     return land_ticket(config, repo_root, parent, ticket, args.config, state_path=args.state)

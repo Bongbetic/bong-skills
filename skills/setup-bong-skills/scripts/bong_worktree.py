@@ -12,6 +12,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+SCRIPT_VERSION = 5
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
@@ -628,8 +629,13 @@ def run_checks(
     dirty = bool(run_cmd(["git", "status", "--porcelain"], cwd=cwd).stdout.strip())
     timeout = _check_timeout_s(config)
     results = [_run_one(name, cmd, cwd, timeout) for name, cmd in selected]
+    if spec:
+        end_head = run_cmd(["git", "rev-parse", "HEAD"], cwd=cwd).stdout.strip()
+        dirty = dirty or bool(run_cmd(["git", "status", "--porcelain"], cwd=cwd).stdout.strip()) or end_head != head_sha
     record = _checks_record(label, head_sha, results, dirty, gate)
     record.update(record_fields or {})
+    if spec and not only and not exclude:
+        record["kind"] = "final"
     evidence_path = repo_root / ".bong" / "handoffs" / f"{stem}-checks.json"
     save_json_atomic(evidence_path, record)
     return {**record, "evidence_path": str(evidence_path)}

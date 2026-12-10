@@ -28,6 +28,9 @@ SAMPLE_PLAN = """# Build Auth & Billing
 ## Goal
 Ship auth and billing vertical slices.
 
+## End-to-End Verification
+pytest
+
 ## Tickets
 
 ### Ticket T1: Shared Error Types
@@ -38,6 +41,9 @@ Ship auth and billing vertical slices.
 
 **Scope**
 - Shared error classes
+
+**Out of Scope**
+- Unrelated changes
 
 **Acceptance Criteria**
 - [ ] Errors carry cause and ID
@@ -51,6 +57,9 @@ Ship auth and billing vertical slices.
 **Scope**
 - Auth login flow
 
+**Out of Scope**
+- Unrelated changes
+
 **Acceptance Criteria**
 - [ ] Login validates input
 
@@ -63,12 +72,18 @@ Ship auth and billing vertical slices.
 **Scope**
 - Billing invoices
 
+**Out of Scope**
+- Unrelated changes
+
 **Acceptance Criteria**
 - [ ] Invoice totals exact
 """
 
 
 SPACED_HEADINGS_PLAN = """# Spaced Plan
+
+## End-to-End Verification
+pytest
 
 ## Tickets
 
@@ -77,6 +92,12 @@ SPACED_HEADINGS_PLAN = """# Spaced Plan
 - Blocked by: none
 - Touches: src/a.py
 - Verification: pytest tests/test_a.py
+
+**Scope**
+- Implement work
+
+**Out of Scope**
+- Unrelated changes
 
 **Acceptance Criteria**
 - [ ] Works
@@ -223,6 +244,8 @@ class TestTrackerLogic(unittest.TestCase):
             def fake_run(cmd, cwd=None, input_text=None, check=True):
                 if cmd[:3] == ["git", "remote", "get-url"]:
                     return subprocess.CompletedProcess(cmd, 0, stdout="https://github.com/Bongbetic/demo.git\n", stderr="")
+                if cmd[1:3] == ["issue", "list"]:
+                    return subprocess.CompletedProcess(cmd, 0, stdout="[]", stderr="")
                 created_counter["n"] += 1
                 num = created_counter["n"]
                 return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"number": num, "url": f"http://x/{num}"}), stderr="")
@@ -399,6 +422,9 @@ def run_tracker(config: dict, fake: FakeTracker, argv: list[str]):
         path = Path(tmp) / "config.json"
         path.write_text(json.dumps(config), encoding="utf-8")
         with mock.patch.object(bong_tracker, "run_cmd", new=fake):
+            if argv and argv[0] == "publish-plan":
+                with mock.patch.object(bong_tracker, "find_repo_root", return_value=Path(tmp)):
+                    return run_cli(bong_tracker, ["--config", str(path), *argv])
             return run_cli(bong_tracker, ["--config", str(path), *argv])
 
 
@@ -793,7 +819,7 @@ class TestTrackerCommands(unittest.TestCase):
 
 
 def plan_with(*blocks: str, title: str = "Lint Plan") -> str:
-    return f"# {title}\n\n## Tickets\n\n" + "\n".join(blocks)
+    return f"# {title}\n\n## End-to-End Verification\npytest\n\n## Tickets\n\n" + "\n".join(blocks)
 
 
 def ticket_block(
@@ -809,7 +835,7 @@ def ticket_block(
     for key, value in (("Labels", labels), ("Blocked by", blocked_by), ("Touches", touches), ("Verification", verification)):
         if value is not None:
             lines.append(f"- {key}: {value}")
-    lines.append("")
+    lines += ["", "**Scope**", "- Implement work", "", "**Out of Scope**", "- Unrelated changes", ""]
     if acceptance is not None:
         lines += ["**Acceptance Criteria**", acceptance, ""]
     return "\n".join(lines) + "\n"
@@ -875,7 +901,7 @@ class TestPlanLint(unittest.TestCase):
     def test_near_miss_heading_above_the_first_ticket_is_still_reported(self) -> None:
         for heading in NEAR_MISS_FORMS:
             with self.subTest(heading=heading):
-                text = f"# Lint Plan\n\n{heading}\n\n## Tickets\n\n" + ticket_block("T2")
+                text = f"# Lint Plan\n\n## End-to-End Verification\npytest\n\n{heading}\n\n## Tickets\n\n" + ticket_block("T2")
                 result = bong_tracker.lint_plan(text)
                 self.assertEqual(_codes(result["errors"]), ["near-miss-heading"])
                 self.assertEqual(result["errors"][0]["line"], text.splitlines().index(heading) + 1)
@@ -883,7 +909,7 @@ class TestPlanLint(unittest.TestCase):
 
     def test_id_less_spec_heading_above_the_first_ticket_is_not_reported(self) -> None:
         text = (
-            "# Lint Plan\n\n## Architecture\n\n### Ticket state (one workflow label at a time)\nText.\n\n"
+            "# Lint Plan\n\n## End-to-End Verification\npytest\n\n## Architecture\n\n### Ticket state (one workflow label at a time)\nText.\n\n"
             "## Tickets\n\n" + ticket_block("T1")
         )
         self.assertEqual(bong_tracker.lint_plan(text), {"status": "ok", "tickets": 1, "errors": [], "warnings": []})
@@ -919,7 +945,7 @@ class TestPlanLint(unittest.TestCase):
 
     def test_ticket_like_titles_headings_and_marker_comments_are_not_defects(self) -> None:
         text = (
-            "# Ticket Lifecycle\n\n## Goal\nText.\n\n## Tickets\n\n"
+            "# Ticket Lifecycle\n\n## End-to-End Verification\npytest\n\n## Goal\nText.\n\n## Tickets\n\n"
             + ticket_block("T1", blocked_by="#12")
             + ticket_block("T2", blocked_by="T1")
             + "<!-- bong-parent: #4 -->\n"
@@ -955,7 +981,7 @@ class TestPlanLint(unittest.TestCase):
 
     def test_real_ticket_keeps_its_fenced_block_in_the_body(self) -> None:
         text = (
-            "# Lint Plan\n\n## Tickets\n\n"
+            "# Lint Plan\n\n## End-to-End Verification\npytest\n\n## Tickets\n\n"
             "### Ticket T1: Title T1\n"
             "- Labels: ticket, ready-for-agent\n"
             "- Blocked by: none\n"
@@ -968,6 +994,7 @@ class TestPlanLint(unittest.TestCase):
             "- Touches: example/only.py\n"
             "<!-- bong-issue: #9 -->\n"
             "```\n\n"
+            "**Out of Scope**\n- Unrelated changes\n\n"
             "**Acceptance Criteria**\n"
             "- [ ] Works\n"
         )
@@ -981,6 +1008,7 @@ class TestPlanLint(unittest.TestCase):
             "Parent: #1\nBlocked by: none\nTouches: src/a.py\n\n- Verification: pytest tests/test_a.py\n\n"
             "**Scope**\n- Example of a plan entry:\n```markdown\n### Ticket T9: Example\n"
             "- Touches: example/only.py\n<!-- bong-issue: #9 -->\n```\n\n"
+            "**Out of Scope**\n- Unrelated changes\n\n"
             "**Acceptance Criteria**\n- [ ] Works\n",
         )
 
@@ -1148,7 +1176,7 @@ def _git(repo: Path, *args: str) -> None:
 
 
 PR_URL = "https://git.example.test/pulls/7"
-PARENT_VIEWS = {1: {"number": 1, "title": "Auth spec", "state": "OPEN", "labels": [{"name": "spec"}], "body": ""}}
+PARENT_VIEWS = {1: {"number": 1, "title": "Auth spec", "state": "OPEN", "labels": [{"name": "spec"}], "body": "## End-to-End Verification\npytest"}}
 CLOSED_CHILDREN = make_spec(
     [make_issue(2, ["ticket"], "src/a/**", state="CLOSED"), make_issue(3, ["ticket"], "src/b/**", state="CLOSED")]
 )
@@ -1277,6 +1305,32 @@ class TestBuildPrCreateCmd(unittest.TestCase):
 
 
 class TestFinishSpec(unittest.TestCase):
+    def test_final_checks_must_cover_current_clean_head_and_parent_command(self) -> None:
+        repo = self._repo()
+        path = repo / ".bong" / "handoffs" / "spec-1-checks.json"
+        valid = json.loads(path.read_text())
+        path.unlink()
+        self.assertEqual(self._finish(FinishFake(CLOSED_CHILDREN, PARENT_VIEWS), repo=repo, no_approval=True)["status"], "refused")
+        for change in ({"kind": "wave"}, {"head_sha": "stale"}, {"dirty": True},
+                       {"results": []}, {"results": None}, {"results": [{"cmd": "pytest", "exit": 1}]}):
+            with self.subTest(change=change):
+                path.write_text(json.dumps({**valid, **change}))
+                fake = FinishFake(CLOSED_CHILDREN, PARENT_VIEWS)
+                self.assertEqual(self._finish(fake, repo=repo, no_approval=True)["status"], "refused")
+                self.assertEqual(_writes(fake.calls), [])
+        path.write_text(json.dumps(valid))
+        (repo / "dirty.txt").write_text("dirty")
+        self.assertEqual(self._finish(FinishFake(CLOSED_CHILDREN, PARENT_VIEWS), repo=repo, no_approval=True)["status"], "refused")
+
+    def test_final_checks_must_include_every_configured_command(self) -> None:
+        repo = self._repo()
+        config = tracker_config("github")
+        config["checks"] = {"unit": "pytest", "e2e": "npm test"}
+        fake = FinishFake(CLOSED_CHILDREN, PARENT_VIEWS)
+        with mock.patch.object(bong_tracker, "run_cmd", new=fake):
+            self.assertEqual(bong_tracker.finish_spec(config, repo, 1, no_approval=True)["status"], "refused")
+        self.assertEqual(_writes(fake.calls), [])
+
     def _repo(self, ahead: int = 1) -> Path:
         """Temporary repository with bong/spec-1 holding `ahead` commits on top of main."""
         repo = make_repo()
@@ -1287,6 +1341,11 @@ class TestFinishSpec(unittest.TestCase):
             (repo / f"ticket-{n}.txt").write_text("done\n", encoding="utf-8")
             _git(repo, "add", f"ticket-{n}.txt")
             _git(repo, "commit", "-q", "-m", f"ticket {n}")
+        (repo / ".git" / "info" / "exclude").write_text(".bong/\n", encoding="utf-8")
+        handoffs = repo / ".bong" / "handoffs"
+        handoffs.mkdir(parents=True, exist_ok=True)
+        head = REAL_RUN_CMD(["git", "rev-parse", "HEAD"], cwd=repo).stdout.strip()
+        (handoffs / "spec-1-checks.json").write_text(json.dumps({"kind": "final", "status": "pass", "head_sha": head, "dirty": False, "results": [{"cmd": "pytest", "exit": 0}]}), encoding="utf-8")
         return repo
 
     def _finish(
@@ -1705,7 +1764,7 @@ class TestFinishSpec(unittest.TestCase):
         # The label is read before the label step adds it, or the first run would look already labelled.
         self.assertEqual(
             [cmd[1:3] for cmd in first.calls if cmd[0] != "git"],
-            [["issue", "list"], ["issue", "view"], ["issue", "edit"], ["issue", "comment"]],
+            [["issue", "list"], ["issue", "view"], ["issue", "view"], ["issue", "edit"], ["issue", "comment"]],
         )
 
 
@@ -2721,7 +2780,7 @@ GITLAB_LINK_COMMAND = [
     "glab", "api", "--method", "POST", "projects/Bongbetic%2Fdemo/issues/102/links",
     "-f", "target_project_id=Bongbetic/demo", "-f", "target_issue_iid=101", "-f", "link_type=is_blocked_by",
 ]
-LINKED_PLAN = "# Linked Plan\n<!-- bong-parent: #1 -->\n\n## Tickets\n\n" + ticket_block("T1") + ticket_block("T2", blocked_by="T1")
+LINKED_PLAN = "# Linked Plan\n<!-- bong-parent: #1 -->\n\n## End-to-End Verification\npytest\n\n## Tickets\n\n" + ticket_block("T1") + ticket_block("T2", blocked_by="T1")
 
 
 def _tracker_calls(fake: CloseFake, sub: list[str]) -> list[list[str]]:
@@ -3509,7 +3568,7 @@ class TestDryRunPlaceholders(CliTestCase):
 
     def test_marked_plan_dry_run_keeps_the_real_parent_and_ticket_numbers(self) -> None:
         plan_text = (
-            "# Lint Plan\n<!-- bong-parent: #1 -->\n\n## Tickets\n\n"
+            "# Lint Plan\n<!-- bong-parent: #1 -->\n\n## End-to-End Verification\npytest\n\n## Tickets\n\n"
             + ticket_block("T1").replace("### Ticket T1: Title T1\n", "### Ticket T1: Title T1\n<!-- bong-issue: #50 -->\n")
             + ticket_block("T2", blocked_by="T1")
         )
@@ -3597,7 +3656,7 @@ class TestHardenedLintAndExtractors(unittest.TestCase):
                 errors = bong_tracker.lint_plan(text)["errors"]
                 self.assertEqual(_codes(errors), ["bad-review-depth"])
                 self.assertIn(fragment, errors[0]["message"])
-                self.assertEqual(errors[0]["line"], 14)
+                self.assertEqual(errors[0]["line"], text.splitlines().index(f"- Review depth: {value}") + 1)
 
     def test_published_body_keeps_the_review_depth_line(self) -> None:
         text = plan_with(ticket_block("T1") + "- Review depth: deep (api)\n")
@@ -3608,7 +3667,7 @@ class TestHardenedLintAndExtractors(unittest.TestCase):
 
 
 DEPTH_PLAN = (
-    "# Depth Plan\n<!-- bong-parent: #1 -->\n\n## Tickets\n\n"
+    "# Depth Plan\n<!-- bong-parent: #1 -->\n\n## End-to-End Verification\npytest\n\n## Tickets\n\n"
     + ticket_block("T1") + "- Review depth: standard\n\n"
     + ticket_block("T2") + "- Review depth: deep (data, security)\n\n"
 )
@@ -3725,6 +3784,10 @@ class TestTicketEditAndFinishDrift(CliTestCase):
         main_sha = subprocess.run(["git", "rev-parse", "main"], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
         _git(repo, "update-ref", "refs/remotes/origin/main", main_sha)
 
+        handoffs = repo / ".bong" / "handoffs"
+        handoffs.mkdir(parents=True, exist_ok=True)
+        head = subprocess.run(["git", "rev-parse", "bong/spec-1"], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
+        (handoffs / "spec-1-checks.json").write_text(json.dumps({"kind": "final", "status": "pass", "head_sha": head, "dirty": False, "results": [{"cmd": "pytest", "exit": 0}]}), encoding="utf-8")
         fake = FinishFake(CLOSED_CHILDREN, PARENT_VIEWS)
         with mock.patch.object(bong_tracker, "run_cmd", new=fake):
             dry = bong_tracker.finish_spec(tracker_config("github"), repo, "1", dry_run=True)
@@ -3918,6 +3981,125 @@ class TestUserApprovedTransitions(CliTestCase):
         self.assertTrue(creates)
         self.assertTrue(all("ready-for-agent" in cmd for cmd in creates))
         self.assertFalse((self.repo / ".bong" / "state.json").exists())
+
+
+class TestPublicationRecoveryAndPlanRequirements(unittest.TestCase):
+    def test_end_to_end_verification_rejects_template_placeholders(self) -> None:
+        for command in ("<one exact command>", "...", "pytest ...", "pytest <tests>"):
+            with self.subTest(command=command):
+                text = plan_with(ticket_block()).replace("## End-to-End Verification\npytest", f"## End-to-End Verification\n{command}")
+                self.assertIn("missing-e2e", _codes(bong_tracker.lint_plan(text)["errors"]))
+        text = plan_with(ticket_block()).replace("## End-to-End Verification\npytest", "## End-to-End Verification\npytest -q tests/integration")
+        self.assertEqual(bong_tracker.lint_plan(text)["status"], "ok")
+
+    def test_fenced_publication_metadata_is_ignored_and_preserved(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plan = root / "plan.md"
+            example = ("```markdown\n<!-- bong-publication-id: " + "a" * 32 + " -->\n"
+                       "<!-- bong-pending: parent -->\n<!-- bong-pending: T1 -->\n```\n")
+            plan.write_text(plan_with(ticket_block()) + example, encoding="utf-8")
+            fake = FakeTracker()
+            with mock.patch.object(bong_tracker, "run_cmd", new=fake):
+                result = bong_tracker.publish_plan(plan, tracker_config("gitea"), root)
+            self.assertEqual(result["parent_issue"], 101)
+            text = plan.read_text(encoding="utf-8")
+            self.assertIn(example, text)
+            visible = "\n".join(bong_tracker._masked_lines(text.splitlines()))
+            self.assertNotIn("<!-- bong-publication-id: " + "a" * 32 + " -->", visible)
+            self.assertRegex(visible, r"<!-- bong-publication-id: [0-9a-f]{32} -->")
+
+    def test_parent_identity_does_not_change_end_to_end_command(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plan = root / "plan.md"
+            plan.write_text("# Spec\n\n## End-to-End Verification\npytest\n\n" + ticket_block(), encoding="utf-8")
+            bodies = []
+            fake = FakeTracker()
+            def record(cmd, cwd=None, input_text=None, check=True):
+                if cmd[1:3] == ["issue", "create"]:
+                    bodies.append(input_text)
+                return fake(cmd, cwd=cwd, input_text=input_text, check=check)
+            with mock.patch.object(bong_tracker, "run_cmd", new=record):
+                bong_tracker.publish_plan(plan, tracker_config("gitea"), root)
+            self.assertEqual(bong_tracker.plan_e2e_command(bodies[0]), "pytest")
+
+    def test_lost_child_create_with_invisible_result_never_creates_again(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plan = root / "plan.md"
+            plan.write_text(plan_with(ticket_block()), encoding="utf-8")
+            fake = FakeTracker()
+            def lost_child(cmd, cwd=None, input_text=None, check=True):
+                if cmd[1:3] == ["issue", "create"] and fake.created == 1:
+                    fake.created += 1
+                    raise RuntimeError("response lost")
+                return fake(cmd, cwd=cwd, input_text=input_text, check=check)
+            with mock.patch.object(bong_tracker, "run_cmd", new=lost_child):
+                with self.assertRaisesRegex(RuntimeError, "response lost"):
+                    bong_tracker.publish_plan(plan, tracker_config("gitea"), root)
+                with self.assertRaisesRegex(RuntimeError, "not visible"):
+                    bong_tracker.publish_plan(plan, tracker_config("gitea"), root)
+            self.assertEqual(fake.created, 2)
+
+    def test_lost_create_response_with_invisible_result_never_creates_again(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plan = root / "plan.md"
+            plan.write_text(plan_with(ticket_block()), encoding="utf-8")
+            fake = FakeTracker()
+            def lost(cmd, cwd=None, input_text=None, check=True):
+                if cmd[1:3] == ["issue", "create"]:
+                    fake.created += 1
+                    raise RuntimeError("response lost")
+                return fake(cmd, cwd=cwd, input_text=input_text, check=check)
+            with mock.patch.object(bong_tracker, "run_cmd", new=lost):
+                with self.assertRaisesRegex(RuntimeError, "response lost"):
+                    bong_tracker.publish_plan(plan, tracker_config("gitea"), root)
+                with self.assertRaisesRegex(RuntimeError, "not visible"):
+                    bong_tracker.publish_plan(plan, tracker_config("gitea"), root)
+            self.assertEqual(fake.created, 1)
+
+    def test_lint_requires_complete_sections_and_nonblank_criteria(self) -> None:
+        good = plan_with(ticket_block())
+        changes = [
+            ("## End-to-End Verification\npytest", "## End-to-End Verification\n", "missing-e2e"),
+            ("- Blocked by: none\n", "", "missing-blockers"),
+            ("**Scope**\n- Implement work", "**Scope**\n", "missing-scope"),
+            ("**Out of Scope**\n- Unrelated changes", "**Out of Scope**\n", "missing-out-of-scope"),
+            ("- [ ] Works", "- [ ] \n- [ ] Works", "missing-acceptance"),
+        ]
+        for before, after, code in changes:
+            with self.subTest(code=code):
+                self.assertIn(code, _codes(bong_tracker.lint_plan(good.replace(before, after))["errors"]))
+
+    def test_retry_recovers_parent_and_child_after_ambiguous_create(self) -> None:
+        class Remote(FakeTracker):
+            def __init__(self):
+                super().__init__()
+                self.fail = True
+            def __call__(self, cmd, cwd=None, input_text=None, check=True):
+                if cmd[1:3] == ["issue", "create"]:
+                    self.created += 1
+                    num = 100 + self.created
+                    self.issues.append({"number": num, "title": _flag(cmd, "--title"), "body": input_text or ""})
+                    if self.fail:
+                        self.fail = False
+                        raise RuntimeError("response lost")
+                    return _done(cmd, json.dumps({"number": num}))
+                return super().__call__(cmd, cwd=cwd, input_text=input_text, check=check)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plan = root / "plan.md"
+            plan.write_text(plan_with(ticket_block()), encoding="utf-8")
+            fake = Remote()
+            with mock.patch.object(bong_tracker, "run_cmd", new=fake):
+                with self.assertRaisesRegex(RuntimeError, "response lost"):
+                    bong_tracker.publish_plan(plan, tracker_config("gitea"), root)
+                out = bong_tracker.publish_plan(plan, tracker_config("gitea"), root)
+            self.assertEqual(out["parent_issue"], 101)
+            self.assertEqual(fake.created, 2)
+            self.assertEqual(out["tickets"][0]["issue_number"], 102)
 
 
 if __name__ == "__main__":

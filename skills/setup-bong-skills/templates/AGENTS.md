@@ -2,7 +2,7 @@
 
 ## Setup and Context
 
-- Setup gate: without `.bong/config.json`, or when `python3 .bong/scripts/bong_flow.py preflight --need 4` fails, run `setup-bong-skills` first.
+- Setup gate: without `.bong/config.json`, or when `python3 .bong/scripts/bong_flow.py preflight --need 5` fails, run `setup-bong-skills` first.
 - Read `docs/context.md` before non-trivial work. Update it when architecture, layout, active focus or decisions change. Keep it under about 100 lines. It is context, not a rule source.
 - Re-read target files, callers and tests right before editing.
 - Context7: when `.bong/config.json` enables it, check current library APIs before coding (`.bong/refs/context7.md`).
