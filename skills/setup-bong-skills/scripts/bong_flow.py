@@ -21,7 +21,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-SCRIPT_VERSION = 7
+SCRIPT_VERSION = 8
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
@@ -1429,6 +1429,29 @@ def _depth_lowering(
     }
 
 
+def _verification_refusal(
+    config: dict[str, Any], state_path: str, repo_root: Path, parent: int, key: str,
+    commands: list[str],
+) -> dict[str, Any] | None:
+    """Treat tracker-supplied verification as data until the exact commands are authorized locally."""
+    configured = {cmd for _, cmd in bong_worktree._check_entries(config) if cmd}
+    proposed = [cmd for cmd in commands if cmd and cmd not in configured]
+    if not proposed:
+        return None
+    payload = json.dumps([config.get("remote", {}), parent, key, proposed], ensure_ascii=True, sort_keys=True)
+    revision = hashlib.sha256(payload.encode("ascii")).hexdigest()
+    question = f"Approve running these exact verification commands for spec #{parent} ({key})? {proposed!r}"
+    decision = current_decision(load_state(state_path, repo_root), parent, key)
+    if decision and (decision["revision"], decision["question"], decision["answer"]) == (revision, question, "approve"):
+        return None
+    return {
+        "status": "fail",
+        "stage": "verification-approval",
+        "reason": "Verification is not a configured check. Ask the user before running or dispatching it.",
+        "decision": {"key": key, "revision": revision, "question": question},
+    }
+
+
 def _human_decision_refusal(
     config: dict[str, Any], state_path: str, repo_root: Path, ticket: int, before: str, command: str
 ) -> dict[str, Any] | None:
@@ -1581,6 +1604,11 @@ def _start_ticket_locked(
     if escalation is not None:
         return {**escalation, "parent": parent}
 
+    verification_refusal = _verification_refusal(
+        config, state_path, repo_root, parent, f"verification-{ticket}", [live["verification"]],
+    )
+    if verification_refusal is not None:
+        return {**verification_refusal, "parent": parent, "ticket": ticket}
     refusal = _claim_start(config, repo_root, issue, ticket, from_wave)
     if refusal:
         return {"status": "fail", "ticket": ticket, "parent": parent, "reason": refusal}
@@ -1754,6 +1782,11 @@ def gate_ticket(
     depth_error = _review_depth_error(live)
     if depth_error:
         return {"status": "fail", "ticket": ticket, "stage": "review-depth", "reason": depth_error}
+    verification_refusal = _verification_refusal(
+        config, state_path, repo_root, parent, f"verification-{ticket}", [verification],
+    )
+    if verification_refusal is not None:
+        return {**verification_refusal, "parent": parent, "ticket": ticket}
     if not wt.is_dir():
         reason = f"ticket worktree {wt} does not exist; run start-ticket first"
         return {"status": "fail", "ticket": ticket, "stage": "worktree", "reason": _one_line(reason)}
@@ -2071,6 +2104,25 @@ def _spec_rule_check_cmds(
     return _rule_check_cmds(applying)
 
 
+def spec_checks(
+    config: dict[str, Any], repo_root: Path, parent: int, config_path: str, state_path: str,
+) -> dict[str, Any]:
+    """Run all final checks using the approved current parent verification command."""
+    issue = bong_tracker.ticket_view(config, repo_root, str(parent))
+    command = bong_tracker.plan_e2e_command(str(issue.get("body") or issue.get("description") or ""))
+    if not command:
+        return {"status": "fail", "stage": "spec-verification", "reason": "Parent needs one End-to-End Verification command."}
+    refusal = _verification_refusal(config, state_path, repo_root, parent, "verification-spec", [command])
+    if refusal is not None:
+        return refusal
+    record = bong_worktree.run_checks(
+        parent, None, repo_root, config_path=config_path, spec=True, extra_unless_configured=command,
+    )
+    if record["dirty"]:
+        return _spec_dirty(bong_worktree._spec_worktree(repo_root, str(parent)), after_checks=True)
+    return record
+
+
 def close_wave(
     config: dict[str, Any],
     repo_root: Path,
@@ -2081,6 +2133,9 @@ def close_wave(
     extra_cmds: list[str] | None = None,
 ) -> dict[str, Any]:
     """Run the spec checks once; on pass close each merged ticket with valid evidence, clean up and reset."""
+    refusal = _verification_refusal(config, state_path, repo_root, parent, "verification-wave", extra_cmds or [])
+    if refusal is not None:
+        return refusal
     parsed = load_rules(repo_root)
     if parsed["errors"]:
         return {"status": "fail", "stage": "rules", "reason": _first_rules_error(parsed)}
@@ -2498,6 +2553,8 @@ def build_parser() -> argparse.ArgumentParser:
                 ),
             )
 
+    p_spec_checks = sub.add_parser("spec-checks", help="Run all final checks with approved parent verification")
+    p_spec_checks.add_argument("parent", help="Parent spec issue number")
     p_close = sub.add_parser("close-wave", help="Run the spec checks, then close the merged tickets")
     p_close.add_argument("parent", help="Parent spec issue number")
     p_close.add_argument("tickets", nargs="+", help="Child ticket issue numbers of the wave")
@@ -2548,6 +2605,8 @@ def _run(args: argparse.Namespace, repo_root: Path) -> dict[str, Any]:
     parent = _num(args.parent)
     if args.command == "resume":
         return resume(config, repo_root, parent, args.state)
+    if args.command == "spec-checks":
+        return spec_checks(config, repo_root, parent, args.config, args.state)
     if args.command == "close-wave":
         tickets = [_num(item) for item in args.tickets]
         return close_wave(config, repo_root, parent, tickets, args.config, args.state, extra_cmds=args.cmd)

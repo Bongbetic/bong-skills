@@ -23,7 +23,7 @@ try:
 except ImportError:  # Non-POSIX platform: state updates run unlocked.
     fcntl = None
 
-SCRIPT_VERSION = 7
+SCRIPT_VERSION = 8
 
 def _installed_version() -> int:
     """Report the current version only when every capability-bearing script was upgraded together."""

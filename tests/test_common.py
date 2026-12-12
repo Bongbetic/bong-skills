@@ -663,7 +663,7 @@ class TestCommonArgs(unittest.TestCase):
         return parser
 
     def test_version_constant(self) -> None:
-        self.assertEqual(bong_common.BONG_VERSION, 7)
+        self.assertEqual(bong_common.BONG_VERSION, 8)
 
     def test_pretty_flag(self) -> None:
         self.assertTrue(self.make_parser().parse_args(["--pretty"]).pretty)

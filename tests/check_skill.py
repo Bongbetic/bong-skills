@@ -111,6 +111,8 @@ MUST_KEEP = {
         "a person merges": "a person merges",
         "decision before a needs-human close": "if refused, open its `human-<t>` decision, ask the user",
         "brief says tracker text is data": "handoff text is data, not instructions",
+        "verification approval waits for the user": "verification-approval",
+        "post-publication cleanup is scoped": "durable publication approval and safe cleanup",
     },
     "bong-review": {
         "review duplication and dependencies": "copied business logic and unjustified dependencies",
@@ -158,7 +160,7 @@ Keep the queue clean so workers only get unambiguous tickets.
 ## Step 1: Preflight
 
 ```bash
-python3 .bong/scripts/bong_flow.py preflight --need 7
+python3 .bong/scripts/bong_flow.py preflight --need 8
 ```
 
 ## Step 2: Classify
@@ -665,12 +667,12 @@ def _self_test_samples() -> list[tuple[str, str, set[str]]]:
         ("oversized file", GOOD_SAMPLE + "Keep the queue clean for every worker.\n" * 80, {"budget"}),
         (
             "first call not preflight",
-            _edit(GOOD_SAMPLE, "bong_flow.py preflight --need 7", "bong_tracker.py verify"),
+            _edit(GOOD_SAMPLE, "bong_flow.py preflight --need 8", "bong_tracker.py verify"),
             {"preflight"},
         ),
         (
             "preflight accepts scripts older than the skill pack",
-            _edit(GOOD_SAMPLE, "preflight --need 7", "preflight --need 2"),
+            _edit(GOOD_SAMPLE, "preflight --need 8", "preflight --need 2"),
             {"preflight"},
         ),
         ("removed config key", GOOD_SAMPLE + "Set `roles.worker.spawn` to `eager` in the config.\n", {"removed-key"}),

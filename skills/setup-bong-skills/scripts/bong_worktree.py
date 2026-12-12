@@ -12,7 +12,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-SCRIPT_VERSION = 7
+SCRIPT_VERSION = 8
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
@@ -439,12 +439,22 @@ def cleanup_ticket(
     }
 
 
-def cleanup_spec(parent_id: str, repo_root: Path, force: bool = False) -> dict[str, Any]:
-    """Remove temporary spec worktree (keeps bong/spec-<parent> branch for final PR)."""
+def cleanup_spec(
+    parent_id: str, repo_root: Path, force: bool = False, expected_head: str | None = None,
+) -> dict[str, Any]:
+    """Remove the temporary spec worktree, optionally matching the exact published commit."""
     pid = validate_id(parent_id)
+    if force and expected_head is not None:
+        raise ValueError("Cannot combine --force with --expected-head.")
     spec_wt = _spec_worktree(repo_root, pid)
     removed = False
     if spec_wt.exists():
+        if expected_head is not None:
+            checkouts = _checked_out_worktrees(repo_root)
+            if (not _checked_out_on(checkouts, spec_wt, _spec_branch(pid))
+                    or run_cmd(["git", "rev-parse", "HEAD"], cwd=spec_wt).stdout.strip() != expected_head):
+                raise WorktreeError("Spec worktree no longer matches the published branch and head; kept it.",
+                                    status="head_moved")
         cmd = ["git", "worktree", "remove"]
         if force:
             cmd.append("--force")
@@ -625,6 +635,7 @@ def run_checks(
     exclude: list[str] | None = None,
     gate: bool = False,
     record_fields: dict[str, Any] | None = None,
+    extra_unless_configured: str | None = None,
 ) -> dict[str, Any]:
     """Run the configured checks, then named_cmds, then extra_cmds, in a ticket or spec worktree.
 
@@ -633,7 +644,8 @@ def run_checks(
     .bong/worktrees/spec-<parent_id>, created when missing. The evidence object is written under
     <repo_root>/.bong/handoffs and returned with its path in "evidence_path". gate=True marks the record
     as written by gate-ticket; only bong_flow.gate_ticket passes it. record_fields are keys added to the
-    evidence object, such as the brief and rule ids gate-ticket records.
+    evidence object, such as the brief and rule ids gate-ticket records. extra_unless_configured
+    adds one previously approved command only if it is not already selected from project configuration.
     """
     pid = validate_id(parent_id)
     if spec and ticket_id is not None:
@@ -670,6 +682,8 @@ def run_checks(
                 seen.add(entry)
         configured = unique
         selected = configured + list(named_cmds or []) + extras
+    if extra_unless_configured and not any(cmd == extra_unless_configured for _, cmd in configured):
+        selected.append((_extra_check_name(len(extras)), extra_unless_configured))
     dirty = bool(run_cmd(["git", "status", "--porcelain"], cwd=cwd).stdout.strip())
     timeout = _check_timeout_s(config)
     results = [_run_one(name, cmd, cwd, timeout) for name, cmd in selected]
@@ -718,7 +732,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_clns = sub.add_parser("cleanup-spec", help="Remove temporary spec worktree")
     p_clns.add_argument("parent_id", help="Parent spec issue number")
-    p_clns.add_argument("--force", action="store_true", help="Force removal")
+    removal = p_clns.add_mutually_exclusive_group()
+    removal.add_argument("--force", action="store_true", help="Force removal (manual use only)")
+    removal.add_argument("--expected-head", help="Remove only the spec worktree at the just-published commit")
 
     p_chk = sub.add_parser("run-checks", help="Run configured checks and --cmd, write the checks evidence file")
     p_chk.add_argument("parent_id", help="Parent spec issue number")
@@ -771,7 +787,7 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "cleanup":
             out = cleanup_ticket(args.ticket_id, repo_root, parent_id=args.parent, force=args.force)
         elif args.command == "cleanup-spec":
-            out = cleanup_spec(args.parent_id, repo_root, force=args.force)
+            out = cleanup_spec(args.parent_id, repo_root, force=args.force, expected_head=args.expected_head)
         elif args.command == "run-checks":
             out = run_checks(
                 args.parent_id,

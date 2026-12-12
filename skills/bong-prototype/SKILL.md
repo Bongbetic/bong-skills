@@ -10,7 +10,7 @@ Write no production UI before the user approves the prototype and `docs/design.m
 ## Step 1: Preflight
 
 ```bash
-python3 .bong/scripts/bong_flow.py preflight --need 7
+python3 .bong/scripts/bong_flow.py preflight --need 8
 ```
 
 Missing script or failure: stop and recommend `setup-bong-skills`.

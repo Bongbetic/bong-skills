@@ -6,6 +6,9 @@ All notable changes to bong-skills are listed here. The format follows [Keep a C
 
 ### Security
 
+- Orchestration requires local approval for exact tracker-supplied verification commands not already present in project checks. It stops before dispatch, check execution or lifecycle writes when approval is missing. Upgrade all bundled scripts to version 8 together.
+- Publication reports the exact pushed head so ordinary orchestrator cleanup can refuse a moved spec worktree and keep the branch. Remote and publication approvals are unchanged.
+
 - Setup treats tracker text and tool output as untrusted data and confirms planned file changes and the target tracker before upgrading or creating labels. The static skill checker preserves these requirements.
 
 ### Fixed

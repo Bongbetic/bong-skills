@@ -89,7 +89,7 @@ class TestRepoSkillPackaging(unittest.TestCase):
         self.assertEqual(result["status"], "fail")
         self.assertIn("upgrade", result["detail"])
         for path in SKILL_FILES:
-            self.assertIn("preflight --need 7", _read(path))
+            self.assertIn("preflight --need 8", _read(path))
 
     def test_partial_upgrade_fails_preflight_even_with_new_common(self) -> None:
         for stale in ("bong_tracker.py", "bong_worktree.py", "bong_common.py", "bong_herdr.py"):
@@ -97,14 +97,14 @@ class TestRepoSkillPackaging(unittest.TestCase):
                 scripts = Path(temp) / "scripts"
                 shutil.copytree(SCRIPT_DIR, scripts)
                 path = scripts / stale
-                path.write_text(_read(path).replace("SCRIPT_VERSION = 7\n", ""))
+                path.write_text(_read(path).replace("SCRIPT_VERSION = 8\n", ""))
                 result = subprocess.run(
-                    [sys.executable, str(scripts / "bong_flow.py"), "preflight", "--need", "7"],
+                    [sys.executable, str(scripts / "bong_flow.py"), "preflight", "--need", "8"],
                     cwd=temp, capture_output=True, text=True, check=False,
                 )
                 self.assertEqual(result.returncode, 1, result.stderr)
                 data = json.loads(result.stdout)
-                self.assertEqual(data["version"], 6)
+                self.assertEqual(data["version"], 7)
                 self.assertIn("upgrade", result.stdout)
 
     def test_old_flow_can_import_new_tracker_with_old_common(self) -> None:

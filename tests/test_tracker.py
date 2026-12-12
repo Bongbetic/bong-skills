@@ -1356,6 +1356,41 @@ class TestFinishSpec(unittest.TestCase):
             result = bong_tracker.finish_spec(cfg, repo, 1, dry_run=True, config_path=str(external))
         self.assertEqual(result["status"], "dry-run")
 
+    def test_guarded_spec_checks_feed_approved_publication_with_both_configs(self) -> None:
+        import bong_flow
+        import bong_worktree
+
+        repo = self._repo()
+        committed = repo / ".bong/config.json"
+        cfg = json.loads(committed.read_text())
+        cfg["checks"] = {"committed": "echo committed", "e2e": "true"}
+        committed.write_text(json.dumps(cfg))
+        _git(repo, "add", "-f", ".bong/config.json")
+        _git(repo, "commit", "-q", "-m", "configure test checks")
+        cfg = tracker_config("github")
+        cfg["checks"] = {"local": "echo local"}
+        external = repo.parent / (repo.name + "-override.json")
+        self.addCleanup(external.unlink, missing_ok=True)
+        external.write_text(json.dumps(cfg))
+        state_path = bong_flow.DEFAULT_STATE_PATH
+        fake = FinishFake(CLOSED_CHILDREN, {1: {**PARENT_VIEWS[1], "body": "## End-to-End Verification\ntrue"}})
+        with mock.patch.object(bong_tracker, "run_cmd", new=fake), mock.patch.object(
+            bong_worktree, "_ensure_spec_worktree", return_value=repo
+        ):
+            decision = bong_flow.spec_checks(cfg, repo, 1, str(external), state_path)["decision"]
+            opened = bong_flow.decision_open(repo, state_path, 1, **decision)["decision"]
+            bong_flow.decision_answer(repo, state_path, 1, decision["key"], decision["revision"], opened["id"], "approve")
+            evidence = bong_flow.spec_checks(cfg, repo, 1, str(external), state_path)
+            self.assertEqual([row["cmd"] for row in evidence["results"]], ["echo local", "echo committed", "true"])
+            preview = bong_tracker.finish_spec(cfg, repo, 1, dry_run=True, config_path=str(external))
+            self.assertEqual(_writes(fake.calls), [])
+            public = preview["approval"]
+            opened = bong_flow.decision_open(repo, state_path, 1, public["key"], public["revision"], public["question"])["decision"]
+            bong_flow.decision_answer(repo, state_path, 1, public["key"], public["revision"], opened["id"], "approve")
+            result = bong_tracker.finish_spec(cfg, repo, 1, approval=public["revision"], config_path=str(external))
+        self.assertEqual(result["head_sha"], evidence["head_sha"])
+        self.assertEqual(_writes(fake.calls)[0], pinned_push(evidence["head_sha"]))
+
     def test_committed_config_must_exist_and_be_valid(self) -> None:
         import bong_worktree
         repo = self._repo()
@@ -1705,6 +1740,7 @@ class TestFinishSpec(unittest.TestCase):
                 "branch": "bong/spec-1",
                 "base": "main",
                 "pushed": True,
+                "head_sha": head,
                 "pr": PR_URL,
                 "label": "awaiting-merge",
                 "comment": "posted",
@@ -1770,7 +1806,7 @@ class TestFinishSpec(unittest.TestCase):
             result,
             {
                 "status": "ok", "parent": "1", "branch": "bong/spec-1", "base": "main", "pushed": True,
-                "pr": "skipped", "label": "awaiting-merge", "comment": "posted",
+                "head_sha": head, "pr": "skipped", "label": "awaiting-merge", "comment": "posted",
             },
         )
         self.assertEqual(

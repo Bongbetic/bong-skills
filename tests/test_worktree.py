@@ -1037,6 +1037,24 @@ class TestWorktreeSubcommands(_RepoTestCase):
         self.assertFalse(self._spec_wt().exists())
         self.assertTrue(self._branch_exists("bong/spec-42"))
 
+    def test_published_cleanup_keeps_a_moved_worktree_then_accepts_exact_head(self) -> None:
+        self._ticket("101")
+        bong_worktree.merge_ticket("42", "101", self.repo)
+        wt = self._spec_wt()
+        published = self._git(wt, "rev-parse", "HEAD").strip()
+        self._git(wt, "commit", "--allow-empty", "-m", "later local change")
+        newer = self._git(wt, "rev-parse", "HEAD").strip()
+        refused = self._cli(["cleanup-spec", "42", "--expected-head", published])
+        self.assertEqual(json.loads(refused.stderr)["status"], "head_moved")
+        self.assertTrue(wt.is_dir())
+        result = self._cli(["cleanup-spec", "42", "--expected-head", newer])
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        self.assertTrue(self._branch_exists("bong/spec-42"))
+        self.assertFalse(wt.exists())
+
+    def test_published_cleanup_cannot_force_removal(self) -> None:
+        self.assertNotEqual(self._cli(["cleanup-spec", "42", "--expected-head", "HEAD", "--force"]).exit_code, 0)
+
     def test_cleanup_spec_without_force_keeps_a_dirty_worktree_and_force_removes_it(self) -> None:
         self._git(self.repo, "worktree", "add", str(self._spec_wt()), "bong/spec-42")
         (self._spec_wt() / "scratch.txt").write_text("wip\n", encoding="utf-8")

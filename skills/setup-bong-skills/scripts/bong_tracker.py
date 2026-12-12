@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-SCRIPT_VERSION = 7
+SCRIPT_VERSION = 8
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
@@ -2515,6 +2515,7 @@ def finish_spec(
         "branch": branch,
         "base": base,
         "pushed": True,
+        "head_sha": head,
         "pr": pr,
         "label": FINISH_SPEC_LABEL,
         "comment": "posted" if announce else "skipped",
