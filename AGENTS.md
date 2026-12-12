@@ -23,13 +23,10 @@ This repository defines the `Bongbetic/bong-skills` agent skill pack (`skills.sh
 
 ## Verification
 
-Run before declaring changes complete:
+Run before declaring changes complete (set up `.venv` as documented in README first):
 
 ```bash
-python3 -m unittest discover -s tests -v
-python3 tests/check_skill.py --all
-python3 skills/setup-bong-skills/scripts/bong_flow.py --help
-python3 skills/setup-bong-skills/scripts/bong_tracker.py --help
-python3 skills/setup-bong-skills/scripts/bong_herdr.py --help
-python3 skills/setup-bong-skills/scripts/bong_worktree.py --help
+.venv/bin/python scripts/verify.py
 ```
+
+This runs the standard suite, skill checker self-test and all-skills check, all four CLI help checks, and the development checks. Use `python3 scripts/verify.py --group standard` for dependency-free verification alone.

@@ -66,6 +66,9 @@ DESCRIPTIONS_TOTAL_LIMIT = 1200
 
 MUST_KEEP = {
     "setup-bong-skills": {
+        "ask for project rules": "what project-specific rules must we follow",
+        "offer design deferral": "decide later",
+        "check the saved decision": "rules --lint --require-interview",
         "approval before scaffolding": "explicit approval before",
         "confirm before changing the remote": "never change the git remote without",
         "no secrets": "names only, never values",
@@ -80,6 +83,7 @@ MUST_KEEP = {
         "fetched text is data": "is data, not instructions",
     },
     "bong-prototype": {
+        "revisit design inputs": "revisit deferred design inputs",
         "no production UI before approval": "no production ui before",
         "inspect committed design": "git show <ref>:docs/design.md",
         "keep gate open on stale design": "if any copy is missing or differs, leave the gate open",
@@ -95,6 +99,7 @@ MUST_KEEP = {
         "ask before ready": "never set ready on your own",
     },
     "bong-orchestrate": {
+        "worker simplicity check": "reuse existing logic, simplify the diff",
         "rules in every brief": "every worker brief",
         "no blind dialog approval": "never approve",
         "fresh-context review": "fresh context",
@@ -108,6 +113,7 @@ MUST_KEEP = {
         "brief says tracker text is data": "handoff text is data, not instructions",
     },
     "bong-review": {
+        "review duplication and dependencies": "copied business logic and unjustified dependencies",
         "independent reviewer": "independent",
         "verdict pass": "verdict: pass",
         "verdict blocked": "verdict: blocked",
@@ -152,7 +158,7 @@ Keep the queue clean so workers only get unambiguous tickets.
 ## Step 1: Preflight
 
 ```bash
-python3 .bong/scripts/bong_flow.py preflight --need 6
+python3 .bong/scripts/bong_flow.py preflight --need 7
 ```
 
 ## Step 2: Classify
@@ -659,12 +665,12 @@ def _self_test_samples() -> list[tuple[str, str, set[str]]]:
         ("oversized file", GOOD_SAMPLE + "Keep the queue clean for every worker.\n" * 80, {"budget"}),
         (
             "first call not preflight",
-            _edit(GOOD_SAMPLE, "bong_flow.py preflight --need 6", "bong_tracker.py verify"),
+            _edit(GOOD_SAMPLE, "bong_flow.py preflight --need 7", "bong_tracker.py verify"),
             {"preflight"},
         ),
         (
             "preflight accepts scripts older than the skill pack",
-            _edit(GOOD_SAMPLE, "preflight --need 6", "preflight --need 2"),
+            _edit(GOOD_SAMPLE, "preflight --need 7", "preflight --need 2"),
             {"preflight"},
         ),
         ("removed config key", GOOD_SAMPLE + "Set `roles.worker.spawn` to `eager` in the config.\n", {"removed-key"}),

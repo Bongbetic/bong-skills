@@ -22,21 +22,21 @@ Priority order: Security; Correctness and data integrity; Change discipline and 
 
 ## Change discipline and agent conduct
 
-- **P11 Change discipline:** Follow the requested task and target, including during review and triage. Touch only what the change needs and remove only orphans you made.
+- **P11 YAGNI:** Implement only the requested behavior. Remove unused code you introduce. Skip speculative options, extension points and unrelated cleanup.
 - **P12 Agent conduct:** Resolve routine, reversible choices from evidence. Seek user approval for consequential ambiguity or destructive or irreversible actions. Workers escalate through the Orchestrator and never ask the user directly.
 
 ## Simplicity and design
 
-- **P13 Dependencies:** Reuse existing modules and standard library first. A new dependency needs a stated reason and a pinned version; prefer what the project uses.
-- **P14 DRY knowledge:** One definition per constant, schema, rule and error contract. Tolerate small duplication until a third use.
+- **P13 Dependencies:** Look for a native framework feature, existing project code or standard library solution first. For a new dependency, name the unmet need, explain why existing options fall short and pin its version.
+- **P14 DRY:** Search for an existing implementation before adding a function. Keep each business rule, validation and calculation in one place. Reuse or extend its owner. Keep unrelated rules separate even when they look alike.
 - **P15 Pure core:** Keep business rules free of I/O and hidden globals. Push databases, network, files and UI to thin shells.
-- **P16 Deep modules:** Hide logic behind small, stable interfaces, not pass-through wrappers. Prefer guard clauses.
-- **P17 Reversible slices:** Keep vendors and storage behind narrow adapters. Ship working end-to-end slices, not stubs or TODOs.
-- **P18 Resource and memory efficiency:** Minimize memory and compute in every language: avoid unnecessary allocations, copies and N+1 work; stream or bound large data; choose efficient data structures and algorithms without sacrificing security or correctness.
+- **P16 KISS and cohesion:** Choose the simplest design that meets the requirements. Give each function one clear job and a name that describes it. Prefer direct calls, guard clauses and readable steps. Remove needless wrappers, flags and nesting.
+- **P17 Working changes:** Deliver complete, tested behavior. Add a layer only when it isolates a real source of complexity. No placeholder code or TODOs in place of required behavior.
+- **P18 Efficiency:** Bound large reads and avoid repeated queries or copies. Measure before adding caches, concurrency or other performance complexity.
 
 ## Debuggability and robustness
 
-- **P19 Deterministic logic:** Inject clocks, randomness and clients at boundaries so bugs reproduce.
+- **P19 Reproducible failures:** Keep the path from input to failure easy to trace. Control time, randomness and external calls in tests where they affect behavior. Preserve the original cause when adding error context.
 - **P20 Boundary observability:** Log structured context (operation, ID, duration, outcome) at external calls and failures. No debug prints.
 - **P21 Evidence-first debugging:** Reproduce with a failing check, find root cause, fix it at its owner, keep the regression test, drop debug code.
 - **P22 Edge cases:** Handle empty collections, nulls, zero and negative numbers, limits, encodings, timezones.

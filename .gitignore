@@ -6,3 +6,7 @@ ref/
 __pycache__/
 *.pyc
 .bong/state.lock
+
+.venv/
+.ruff_cache/
+.hypothesis/

@@ -3,10 +3,9 @@ import copy
 import unittest
 from unittest import mock
 
-import helpers
+from tests.test_flow import FlowRepoTestCase, make_issue, issue_body, PASS_CMD
 import bong_flow
 import bong_tracker
-from tests.test_flow import FlowRepoTestCase, make_issue, issue_body, PASS_CMD
 
 
 class DispatchRaceTests(FlowRepoTestCase):

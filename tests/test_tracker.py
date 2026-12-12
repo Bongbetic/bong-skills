@@ -1390,7 +1390,10 @@ class TestFinishSpec(unittest.TestCase):
     def test_publication_manifest_blocks_missing_duplicate_and_foreign_children(self) -> None:
         key = "a" * 32
         parent = {"body": f'<!-- bong-publication: {key}:parent -->\n<!-- bong-expected-tickets: ["T1","T2"] -->'}
-        child = lambda tid, k=key: {"body": f"<!-- bong-publication: {k}:{tid} -->"}
+
+        def child(tid, k=key):
+            return {"body": f"<!-- bong-publication: {k}:{tid} -->"}
+
         for children in ([], [child("T1")], [child("T1"), child("T1")], [child("T1"), child("T2", "b" * 32)]):
             self.assertTrue(bong_tracker._publication_problem(parent, children))
         self.assertFalse(bong_tracker._publication_problem(parent, [child("T1"), child("T2")]))
@@ -2076,7 +2079,6 @@ class TestPrototypeCloseApproval(unittest.TestCase):
         record_decision(self.repo, {"parent": 1, "key": "prototype-7", "revision": revision, "question": "Approve?"})
         self._write(self.repo, f"Status: active\n## Approved Prototype\nPreview: src/preview.html\nPreview commit: {revision}\n")
         bong_tracker._require_prototype_approval(self.repo, ".bong/state.json", "7", self.prototype, None, "a" * 40)
-        ignored = self.repo / ".bong/prototypes/login.html"
         self._write(self.repo, f"Status: active\n## Approved Prototype\nPreview: .bong/prototypes/login.html\nPreview commit: {revision}\n")
         with self.assertRaisesRegex(bong_tracker.EvidenceError, "entry point"):
             bong_tracker._require_prototype_approval(self.repo, ".bong/state.json", "7", self.prototype, None, "a" * 40)

@@ -37,7 +37,7 @@ The scripts use only the Python standard library, so there is nothing to `pip in
   - Context7 (on by default in the config template): Node.js 22.13 or newer (https://nodejs.org, or `brew install node`), because `context7.cmd` defaults to `npx ctx7@latest`. Check: `npx --version`. Without Node.js, answer no to Context7 at setup; if it stays on, `preflight` warns and agents read the installed sources instead.
   - Herdr, only for `runtime.mode` `herdr` (https://herdr.dev). Install: `curl -fsSL https://herdr.dev/install.sh | sh` (Linux, macOS), or `brew install herdr`, or on Windows `powershell -ExecutionPolicy Bypass -c "irm https://herdr.dev/install.ps1 | iex"`. Start it with `herdr` and run your agent inside a pane; panes have `HERDR_ENV=1`. Without Herdr the pack runs in `subagents` or `single` mode.
 
-In an initialized project, `python3 .bong/scripts/bong_flow.py preflight --need 6` requires bundled scripts at version 6 or later. Projects with version 5 or older scripts, or preflight that crashes or returns invalid JSON, must rerun `setup-bong-skills` to copy all scripts and references. The `tools` row reports missing Python 3.10 or later, git, the tracker CLI and, in `herdr` mode, Herdr. The `auth` row checks tracker sign-in, and a missing Context7 command produces a warning.
+In an initialized project, `python3 .bong/scripts/bong_flow.py preflight --need 7` requires bundled scripts at version 7 or later. Projects with version 6 or older scripts, or preflight that crashes or returns invalid JSON, must rerun `setup-bong-skills` to copy all scripts and references. The `tools` row reports missing Python 3.10 or later, git, the tracker CLI and, in `herdr` mode, Herdr. The `auth` row checks tracker sign-in, and a missing Context7 command produces a warning.
 
 `preflight` also prints a `runtime` block (`null` when the config is not valid): `mode`, whether `HERDR_ENV` is `1`, and for each role the requested `agent`, `model`, `effort` and `extra_args` and whether they are `applied`. Only `herdr` mode applies them: there each role shows the exact `flags` passed to its harness, any `dropped` setting the harness has no flag for (`model` and `effort` on `opencode`, whose interactive command has neither flag; pass a flag it needs through `extra_args`) and `binary_on_path`. In `subagents` and `single` mode every role runs on the host agent's own model, so the role settings are not applied, and roles that name different harnesses or models produce a warning. `bong_herdr.py check` shows the same block. The `reviewer` role is optional. In `herdr` mode a set `roles.reviewer` always reviews in its own pane (`bong_herdr.py spawn reviewer --name reviewer-T`), so the configured harness really runs. The scripts hold to that: `record-host-run --role reviewer` refuses there, and `land-ticket` refuses a review unless `spawn` wrote a dispatch record for the ticket's reviewer pane, with the `roles.reviewer` settings, no later than the review file's last write. That proves a configured reviewer pane was started for the ticket (or its start was issued and left unconfirmed) before the review was last written, not that this pane wrote the file. The upgrade path does not add `roles.reviewer`, so an upgraded project keeps the inherited reviewer until the user adds it. Without it the review runs in a host reviewer subagent on the host model; its entry says so with `"inherited": true`, `"settings_from": "roles.worker"`, `"applied": false` and `"runs_on": "host"`, and `fallback_pane` lists the worker's settings, which a reviewer pane uses only when the host has no subagents. In `herdr` mode the orchestrator's entry carries a `note`: its settings apply only to an orchestrator started with `bong_herdr.py spawn orchestrator`, and the running session keeps its own model.
 
@@ -133,6 +133,10 @@ npx -y skills@latest remove setup-bong-skills bong-plan bong-prototype bong-tria
 
 ## Project rules
 
+Setup always asks which rules the project must follow, even in an empty repository. For example, a Frappe team can require reuse of native DocTypes. Confirm the scope, level and optional check for each rule. You can also keep existing rules or explicitly choose none.
+
+Under the Rules heading, setup records `Rules decision: confirmed` for an approved nonempty list or `Rules decision: none` for an explicitly empty list. Setup runs `python3 .bong/scripts/bong_flow.py rules --lint --require-interview` and compares the saved list with your answer. The command checks that one visible decision matches whether rules exist. Ordinary lint and preflight still accept older documents without this line.
+
 Rules are the `## Rules` section of `docs/rules.md`, one per line:
 
 ```
@@ -144,6 +148,12 @@ Rules are the `## Rules` section of `docs/rules.md`, one per line:
 - **Deliver:** `start-ticket` returns each applying `must` rule; the Orchestrator pastes it into every worker brief.
 - **Verify:** `gate-ticket` runs each applying `must` rule's `check` and records it as `rule:R7`. A `check` on a `should` rule produces a warning. The reviewer marks each applying `must` rule `ok` or `fail` on the `Rules:` line. `land-ticket` and `ticket-close --verified` refuse a `fail` or a missing rule. For spec integration, `close-wave` runs the current check commands from the main checkout against the merged spec for rule IDs bound at the gate that still apply. An edited check for a bound ID can fail integration. A new ID applies to tickets gated after it is added.
 - **Change:** only the user changes rules. A ticket may not edit the protected files (rules, principles, `AGENTS.md`, `CLAUDE.md`, `.bong/config.json`, `.bong/scripts/`, `.bong/refs/`) unless its Touches names the exact file. A ticket that cannot be done without breaking a rule goes to `needs-grilling`.
+
+## Design and code quality
+
+For a UI project, share design references, colors, typography, layout, components and accessibility needs at setup, even if incomplete. Choose **Decide later** to leave `docs/design.md` pending and continue setup. `bong-prototype` reopens those questions before building a preview. Only an approved preview makes the design active. Projects without UI skip these questions.
+
+The principles in `docs/principles.md` call for the simplest working solution (KISS), only what is needed now (YAGNI), and one owner for each business rule (DRY). Workers look for native features and existing functions first. Reviewers block copied business logic and unjustified dependencies and recommend simpler alternatives when the code is hard to follow. During upgrades, setup offers changes for approval and preserves custom guidance.
 
 ## Lessons
 
@@ -196,7 +206,7 @@ Setup copies five scripts into `.bong/scripts/`. Commands print compact JSON; pu
 
 `bong-orchestrate` runs one parent spec, `#N`:
 
-1. `bong_flow.py preflight --need 6`, then `bong_flow.py resume --parent N` for one suggested action per child.
+1. `bong_flow.py preflight --need 7`, then `bong_flow.py resume --parent N` for one suggested action per child.
 2. `bong_tracker.py ready-wave --parent N`: the next wave of unblocked tickets with disjoint Touches.
 3. `bong_flow.py start-ticket N T --from-wave` claims a fresh wave ticket, creates the spec branch and ticket worktree, sets `in-progress` and returns the worker brief (with up to 3 matching lessons) and handoff path. A new spec branch starts from the configured local base branch, with its `origin` tracking ref as a fallback. A configured base missing at both refs is an error. Legacy configs without `remote.branch` use the current checkout.
 4. A worker implements the ticket in its worktree and commits.
@@ -274,16 +284,17 @@ Skills ask through the host's question tool and mirror their steps in its task l
 
 ## Development & Tests
 
+The standard suite needs only Python 3.10 or newer. Set up the repository-only development tools with Python 3.13, then run both groups with one command:
+
 ```bash
-python3 -m unittest discover -s tests
-python3 tests/check_skill.py --all
-python3 skills/setup-bong-skills/scripts/bong_flow.py --help
-python3 skills/setup-bong-skills/scripts/bong_tracker.py --help
-python3 skills/setup-bong-skills/scripts/bong_herdr.py --help
-python3 skills/setup-bong-skills/scripts/bong_worktree.py --help
+python3.13 -m venv .venv
+.venv/bin/python -m pip install -r requirements-dev.txt
+.venv/bin/python scripts/verify.py
 ```
 
-`tests/check_skill.py` checks each `SKILL.md`; `tests/test_packaging.py` checks the documents against the scripts. CI (`.github/workflows/test.yml`) runs these checks on Python 3.10 and the newest Python 3. Trigger prompts: `tests/evals/triggers.md`. The tests mock Herdr; `tests/evals/smoke.md` is the manual checklist for a real Herdr run with the worker and reviewer on different harnesses.
+`--group standard` runs only the dependency-free checks; `--group dev` runs Ruff and Hypothesis. GitHub Actions, Gitea Actions (with an `ubuntu-latest` runner supporting Node and the checkout and setup-python actions), and GitLab CI invoke the same script. Standard CI uses Python 3.10 and the latest stable Python; development checks use Python 3.13. Gitea has its own workflow to avoid relying on its GitHub workflow fallback. If CI is disabled, run the same command locally before completing changes.
+
+`tests/check_skill.py` checks each `SKILL.md`; `tests/test_packaging.py` checks the documents against the scripts. Trigger prompts: `tests/evals/triggers.md`. The tests mock Herdr; `tests/evals/smoke.md` is the manual checklist for a real Herdr run with the worker and reviewer on different harnesses.
 
 ## License
 

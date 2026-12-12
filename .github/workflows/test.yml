@@ -1,48 +1,31 @@
 name: test
-
-on:
-  push:
-  pull_request:
-
+on: [push, pull_request]
 permissions:
   contents: read
-
 jobs:
-  test:
-    name: Python ${{ matrix.python-version }}
+  standard:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.10", "3.x"]
+        python: ['3.10', '3.x']
     steps:
-      - name: Check out the repository
-        uses: actions/checkout@v7
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-
-      - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v7
+      - uses: actions/setup-python@v7
         with:
-          python-version: ${{ matrix.python-version }}
-
-      - name: Run the unit tests
-        run: python3 -m unittest discover -s tests -v
-
-      - name: Check the tracker CLI help
-        run: python3 skills/setup-bong-skills/scripts/bong_tracker.py --help
-
-      - name: Check the Herdr CLI help
-        run: python3 skills/setup-bong-skills/scripts/bong_herdr.py --help
-
-      - name: Check the worktree CLI help
-        run: python3 skills/setup-bong-skills/scripts/bong_worktree.py --help
-
-      - name: Check the flow CLI help
-        run: python3 skills/setup-bong-skills/scripts/bong_flow.py --help
-
-      - name: Run the skill checker self-test
-        run: python3 tests/check_skill.py --self-test
-
-      - name: Check all bundled skills
-        run: python3 tests/check_skill.py --all
+          python-version: ${{ matrix.python }}
+      - run: python scripts/verify.py --group standard
+  development:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+      - run: python -m venv .venv
+      - run: .venv/bin/python -m pip install -r requirements-dev.txt
+      - run: .venv/bin/python scripts/verify.py --group dev

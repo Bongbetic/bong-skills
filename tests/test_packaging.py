@@ -84,12 +84,12 @@ def _read_by_script(name: str, scripts: str) -> bool:
 
 class TestRepoSkillPackaging(unittest.TestCase):
     def test_prior_version_is_rejected_by_current_skill_preflight(self) -> None:
-        with mock.patch.object(bong_flow, "BONG_VERSION", 5):
-            result = bong_flow._version_check(6)
+        with mock.patch.object(bong_flow, "BONG_VERSION", 6):
+            result = bong_flow._version_check(7)
         self.assertEqual(result["status"], "fail")
         self.assertIn("upgrade", result["detail"])
         for path in SKILL_FILES:
-            self.assertIn("preflight --need 6", _read(path))
+            self.assertIn("preflight --need 7", _read(path))
 
     def test_partial_upgrade_fails_preflight_even_with_new_common(self) -> None:
         for stale in ("bong_tracker.py", "bong_worktree.py", "bong_common.py", "bong_herdr.py"):
@@ -97,14 +97,14 @@ class TestRepoSkillPackaging(unittest.TestCase):
                 scripts = Path(temp) / "scripts"
                 shutil.copytree(SCRIPT_DIR, scripts)
                 path = scripts / stale
-                path.write_text(_read(path).replace("SCRIPT_VERSION = 6\n", ""))
+                path.write_text(_read(path).replace("SCRIPT_VERSION = 7\n", ""))
                 result = subprocess.run(
-                    [sys.executable, str(scripts / "bong_flow.py"), "preflight", "--need", "6"],
+                    [sys.executable, str(scripts / "bong_flow.py"), "preflight", "--need", "7"],
                     cwd=temp, capture_output=True, text=True, check=False,
                 )
                 self.assertEqual(result.returncode, 1, result.stderr)
                 data = json.loads(result.stdout)
-                self.assertEqual(data["version"], 5)
+                self.assertEqual(data["version"], 6)
                 self.assertIn("upgrade", result.stdout)
 
     def test_old_flow_can_import_new_tracker_with_old_common(self) -> None:
@@ -188,6 +188,25 @@ class TestRepoSkillPackaging(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertIn(text, section)
 
+    def test_setup_and_prototype_share_the_design_handoff(self) -> None:
+        setup = SKILLS_DIR / "setup-bong-skills"
+        interview = _read(setup / "references/interview.md")
+        design = _read(TEMPLATES_DIR / "design.md")
+        self.assertIn("## Design inputs", design)
+        self.assertEqual(re.findall(r"^Status: .+$", design, re.MULTILINE), ["Status: pending"])
+        for text in (design, interview):
+            self.assertIn("Discuss before prototyping", text)
+        self.assertIn("Status: none", interview)
+        self.assertIn("Status: active", _read(SKILLS_DIR / "bong-review/SKILL.md"))
+        self.assertIn("bong-prototype", _read(TEMPLATES_DIR / "AGENTS.md"))
+
+    def test_principles_keep_stable_ids_and_cover_simple_design(self) -> None:
+        principles = _read(TEMPLATES_DIR / "principles.md")
+        ids = re.findall(r"^- [*][*]P(\d+) ", principles, re.MULTILINE)
+        self.assertEqual(sorted(map(int, ids)), list(range(1, 28)))
+        for label in ("P11 YAGNI", "P13 Dependencies", "P14 DRY", "P16 KISS"):
+            self.assertIn(label, principles)
+
     def test_interview_advisor_question_offers_no_advisor(self) -> None:
         interview = _read(SKILLS_DIR / "setup-bong-skills" / "references" / "interview.md")
         bullet = next((line for line in interview.splitlines() if line.startswith("- `advisor`")), "")
@@ -196,8 +215,13 @@ class TestRepoSkillPackaging(unittest.TestCase):
         self.assertIn("roles.advisor.enabled", bullet)
 
     def test_ci_checks_all_skills_and_readme_documents_ticket_edit_and_platform_note(self) -> None:
-        workflow = _read(REPO_ROOT / ".github" / "workflows" / "test.yml")
-        self.assertIn("python3 tests/check_skill.py --all", workflow)
+        for path in (".github/workflows/test.yml", ".gitea/workflows/test.yml", ".gitlab-ci.yml"):
+            with self.subTest(path=path):
+                workflow = _read(REPO_ROOT / path)
+                self.assertIn("python scripts/verify.py --group standard", workflow)
+                self.assertIn("python -m venv .venv", workflow)
+                self.assertIn(".venv/bin/python -m pip install -r requirements-dev.txt", workflow)
+                self.assertIn(".venv/bin/python scripts/verify.py --group dev", workflow)
         readme = _read(REPO_ROOT / "README.md")
         self.assertIn("ticket-edit", readme)
         self.assertIn("Platform note:", readme)

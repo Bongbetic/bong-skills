@@ -14,7 +14,12 @@ All notable changes to bong-skills are listed here. The format follows [Keep a C
 
 ### Added
 
-- Prototype closure validates the saved preview approval and requires a design-bound manual approval for dynamic previews. UI review evidence binds the spec design blob, and partial script upgrades report actionable preflight JSON. Upgrade existing installations to script version 6 with `setup-bong-skills`.
+- Setup asks for project rules on first setup, repeat setup and upgrades. The setup-only `rules --lint --require-interview` check verifies a recorded choice, including an explicit empty list. Upgrade all scripts to version 7 together.
+- UI projects can supply design guidance during setup or defer it until the prototype discussion. Approved designs stay intact.
+- Workers check for reusable code and explain new dependencies. Reviews flag needless complexity and block copied business logic or unjustified dependencies.
+- A shared verification command runs the standard suite and repository-only Ruff and Hypothesis checks locally and in GitHub, Gitea and GitLab CI.
+
+- Prototype closure validates the saved preview approval and requires a design-bound manual approval for dynamic previews. UI review evidence binds the spec design blob, and partial script upgrades report actionable preflight JSON.
 
 - `bong_flow.py`, a composite script with `preflight`, `resume`, `start-ticket`, `gate-ticket`, `land-ticket`, `close-wave`, `release-ticket` and `rules`.
 - `bong_tracker.py ticket-edit`: edits an issue's title and/or body (`gh`, `gt`, `glab`) under the remote lock, so `bong-triage` and `bong-orchestrate` no longer shell out directly to the tracker CLI.

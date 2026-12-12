@@ -11,7 +11,7 @@ Record pass or fail for each step, with the Herdr version and the version line o
 ## 1. Runtime block
 
 ```bash
-python3 .bong/scripts/bong_flow.py preflight --need 6
+python3 .bong/scripts/bong_flow.py preflight --need 7
 ```
 
 - `runtime.mode` is `herdr`, `herdr_env` is `true`, `role_settings_applied` is `true`.
@@ -83,3 +83,15 @@ python3 .bong/scripts/bong_herdr.py stop --all
 ```
 
 - Both panes close and `bong_herdr.py status` lists no panes. The dispatch records stay in `.bong/handoffs/`.
+
+## Setup and design checks independent of Herdr
+
+Use scratch repositories. Repeat each setup with and without a question tool.
+
+- Start with no instructions. Check that setup asks for project rules and waits. Answer “Reuse native Frappe DocTypes where possible” and confirm a mandatory rule. Check the wording in the approval preview, saved rules and worker brief. A missing answer must never become “none”.
+- Choose no rules explicitly. Check that the visible decision is `Rules decision: none` and `python3 .bong/scripts/bong_flow.py rules --lint --require-interview` succeeds. Remove the decision in the scratch copy and expect failure.
+- Choose no UI. Expect `Status: none` and no visual questions.
+- Provide a color, an existing component and a sample screen only. Check that setup preserves those inputs without inventing the rest or approving a design. Verify the preview uses them.
+- Choose “Decide later”. Finish setup with `Status: pending`. Start the first UI change. Expect a design discussion before prototyping and no production UI until the exact preview has approval.
+- Upgrade a project with custom rules, principles and an approved screen. Keep the rules and defer new visual guidance. Verify existing IDs, custom text and the approved screen remain intact.
+- Review a change that copies a business rule and adds an unnecessary package. Expect blockers identifying the existing implementation and a simpler fix. Unrelated functions that happen to look similar should remain separate.

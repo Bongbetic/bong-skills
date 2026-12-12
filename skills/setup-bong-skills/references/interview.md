@@ -1,6 +1,6 @@
 # First-run interview
 
-First run only (SKILL.md step 3). Settle each item, or mark it `none`, then stop.
+First setup covers all sections. Repeat setup and upgrades cover 4.6 and 5.
 Q: host question tool, detected value first. C: chat.
 
 ## 1. Remote and tracker lock (`.bong/config.json`: `remote`, `context7`)
@@ -32,7 +32,17 @@ Mostly C. `none` if a domain does not apply.
 3. Architecture and boundaries: module boundaries, dependency direction, external service adapters. Section 3.
 4. Data and domain invariants: schemas, migrations, units, rounding, timezones, idempotency, edge cases. Section 7.
 5. Toolchain and environment: dev start and seed commands (section 5); environment variable names only, never values. Check commands for `format`, `lint`, `typecheck`, `test`, `build`, `e2e` go to `checks` in `.bong/config.json`; `none` where absent. Checks run without a shell: wrap shell syntax in `sh -c '...'`.
-6. GUI and prototype gate (`docs/design.md`): Q, does the project have UI? If no, `Status: none`. If yes, C for breakpoints and Q for the accessibility standard (default `WCAG 2.2 AA`). `bong-prototype` must approve a prototype before production UI tickets run.
+6. UI and design (`docs/design.md`). Ask once in setup step 4.
+   - Confirm whether there is a UI. For no UI, use `Status: none` and skip design questions.
+   - For UI, show any existing guidance and ask “Do you have design guidelines or examples to share now, or should we decide later?” Accept partial answers. Keep approved screens intact and record new requests separately.
+   - If available, ask for brand assets or links, colors, type, layout, navigation, components to reuse or avoid, important screens and states, device sizes and accessibility needs. Record supplied details in the matching sections and list open items under Design inputs.
+   - If deferred or unavailable, write “Discuss before prototyping” under Design inputs and continue setup. Leave new designs `Status: pending`. Never invent customer preferences. Only `bong-prototype` can mark a design active after the user approves the preview.
 7. Human-in-the-loop boundaries (section 8): C. Work that a person must do, marked `needs-human`: secrets, API keys, DNS, OAuth apps, billing, production deploys.
 
-Then go to SKILL.md step 4.
+## 5. Project rules (SKILL.md step 4)
+
+- Start with the current Rules section and candidates from repository instructions. Ask permission before using private global instructions. Always ask the open question in step 4. Detection cannot answer it.
+- Prompt for native framework features, forbidden shortcuts or dependency limits when helpful. For example, a Frappe user might require `- R1 [must] Reuse native Frappe DocTypes where they cover the requirement`. Never adopt an example by default.
+- Confirm each rule's wording, `must` or `should`, optional paths and optional check command per `references/protocol.md`. Only mandatory checks run. Preserve existing IDs. Clarify whether “none” means no additions or removing existing rules.
+- Show the final list and decision for explicit approval before writing. Under `## Rules` or `## 9. Rules` in `docs/rules.md`, keep exactly one plain line, `Rules decision: confirmed` for a nonempty approved list or `Rules decision: none` for an explicitly empty list. Replace any previous decision. Never infer consent from missing instructions or an unattended run.
+- Return to setup. Step 7 checks the saved decision and the approved list.

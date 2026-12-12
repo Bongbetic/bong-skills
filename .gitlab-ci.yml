@@ -1,0 +1,19 @@
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_PIPELINE_SOURCE == "push"
+
+standard:
+  image: python:$PYTHON_VERSION
+  parallel:
+    matrix:
+      - PYTHON_VERSION: ['3.10', '3']
+  script:
+    - python scripts/verify.py --group standard
+
+development:
+  image: python:3.13
+  script:
+    - python -m venv .venv
+    - .venv/bin/python -m pip install -r requirements-dev.txt
+    - .venv/bin/python scripts/verify.py --group dev

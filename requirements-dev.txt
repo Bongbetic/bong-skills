@@ -1,0 +1,3 @@
+# Repository checks only. These packages never ship with a skill.
+hypothesis==6.173.2
+ruff==0.17.7

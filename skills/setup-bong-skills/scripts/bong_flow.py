@@ -21,7 +21,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-SCRIPT_VERSION = 6
+SCRIPT_VERSION = 7
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
@@ -56,7 +56,7 @@ if __name__ == "__main__" and "preflight" in sys.argv[1:]:
             _need = int(sys.argv[sys.argv.index("--need") + 1])
         except (ValueError, IndexError):
             _need = SCRIPT_VERSION
-        print(json.dumps({"status": "fail", "version": 5, "need": _need, "checks": [{"name": "version", "status": "fail", "detail": "Incomplete script upgrade (" + ", ".join(incomplete) + "); run setup-bong-skills to upgrade all scripts and references."}], "warnings": [], "runtime": None}))
+        print(json.dumps({"status": "fail", "version": SCRIPT_VERSION - 1, "need": _need, "checks": [{"name": "version", "status": "fail", "detail": "Incomplete script upgrade (" + ", ".join(incomplete) + "); run setup-bong-skills to upgrade all scripts and references."}], "warnings": [], "runtime": None}))
         sys.exit(1)
 
 import bong_common
@@ -315,19 +315,28 @@ def _duplicate_errors(rules: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return found
 
 
-def parse_rules(text: str) -> dict[str, Any]:
+def parse_rules(text: str, *, require_interview: bool = False) -> dict[str, Any]:
     """Rules of every '## Rules' section, with the errors and warnings found. HTML comments are ignored."""
     rules: list[dict[str, Any]] = []
     errors: list[dict[str, Any]] = []
+    decisions: list[tuple[int, str]] = []
     in_rules = False
     for line_no, line in enumerate(_visible_lines(text), start=1):
         stripped = line.strip()
         if stripped.startswith("## "):
             in_rules = _RULES_HEADING_RE.match(stripped) is not None
+        elif in_rules and stripped.startswith("Rules decision:"):
+            decisions.append((line_no, stripped))
         elif in_rules and stripped.startswith("- "):
             rule = _parse_rule_line(stripped[2:], line_no, errors)
             if rule is not None:
                 rules.append(rule)
+    if require_interview:
+        expected = "Rules decision: confirmed" if rules else "Rules decision: none"
+        if len(decisions) != 1 or decisions[0][1] != expected:
+            line = decisions[-1][0] if decisions else 1
+            message = f"Ask the user about project rules. After approval, record exactly one '{expected}' under Rules."
+            errors.append(_error(line, "rules-decision", message))
     errors.extend(_duplicate_errors(rules))
     if len(rules) > RULE_LIMIT:
         message = f"{len(rules)} rules; the limit is {RULE_LIMIT}"
@@ -349,12 +358,11 @@ def parse_rules(text: str) -> dict[str, Any]:
     return {"rules": rules, "errors": errors, "warnings": warnings}
 
 
-def load_rules(repo_root: Path) -> dict[str, Any]:
+def load_rules(repo_root: Path, *, require_interview: bool = False) -> dict[str, Any]:
     """Parsed <repo_root>/docs/rules.md, the main checkout's file. Without the file there are no rules."""
     path = repo_root / RULES_RELPATH
-    if not path.is_file():
-        return parse_rules("")
-    return parse_rules(path.read_text(encoding="utf-8", errors="replace"))
+    text = path.read_text(encoding="utf-8", errors="replace") if path.is_file() else ""
+    return parse_rules(text, require_interview=require_interview)
 
 
 def _rule_globs_cover(applies: list[str], touches: list[str]) -> bool:
@@ -2194,10 +2202,12 @@ def _public_rule(rule: dict[str, Any]) -> dict[str, Any]:
     return {key: rule[key] for key in ("id", "level", "text", "applies", "check")}
 
 
-def rules_listing(repo_root: Path, touches: list[str] | None, lint: bool) -> dict[str, Any]:
+def rules_listing(
+    repo_root: Path, touches: list[str] | None, lint: bool, require_interview: bool = False
+) -> dict[str, Any]:
     """The rules of docs/rules.md, only those that apply to touches when given; lint reports errors instead."""
-    parsed = load_rules(repo_root)
-    if lint:
+    parsed = load_rules(repo_root, require_interview=require_interview)
+    if lint or require_interview:
         status = "fail" if parsed["errors"] else "ok"
         return {
             "status": status,
@@ -2507,6 +2517,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_rules.add_argument("--lint", action="store_true", help="Report rule errors and warnings; fails on any error")
 
+    p_rules.add_argument(
+        "--require-interview", action="store_true", help="Lint and require an explicit setup decision on project rules"
+    )
+
     p_learn = sub.add_parser("learnings", help="List the lessons in docs/learnings/, or lint them")
     p_learn.add_argument(
         "--touches", nargs="+", default=None, metavar="PATTERN", help="Only the lessons whose applies globs overlap"
@@ -2520,7 +2534,7 @@ def _run(args: argparse.Namespace, repo_root: Path) -> dict[str, Any]:
     if args.command == "preflight":
         return preflight(args.need, args.config, repo_root)
     if args.command == "rules":
-        return rules_listing(repo_root, args.touches, args.lint)
+        return rules_listing(repo_root, args.touches, args.lint, args.require_interview)
     if args.command == "learnings":
         parent = None if args.parent is None else _num(args.parent)
         return learnings_listing(repo_root, parent, args.touches, args.lint)

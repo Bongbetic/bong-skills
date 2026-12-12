@@ -2292,6 +2292,26 @@ class TestRulesCommand(FlowRepoTestCase):
         self.assertEqual(result.exit_code, 0)
         self.assertEqual(self._json(result), {"status": "ok", "count": 1, "errors": [], "warnings": []})
 
+    def test_setup_requires_a_visible_decision_consistent_with_the_rules(self) -> None:
+        command = ["rules", "--lint", "--require-interview"]
+        self.assertEqual(self._cli(command).exit_code, 1)
+        rule = "- R1 [must] Reuse native Frappe DocTypes"
+        for lines in (
+            (), (rule,), ("<!-- Rules decision: none -->",), ("## Other", "Rules decision: none"),
+            ("Rules decision: confirmed",), ("Rules decision: none", rule),
+            ("Rules decision: none", "Rules decision: none"), ("Rules decision: pending",),
+        ):
+            with self.subTest(lines=lines):
+                self._write_rules(rules_doc(*lines))
+                result = self._cli(command)
+                self.assertEqual(result.exit_code, 1)
+                self.assertEqual(self._json(result)["errors"][0]["code"], "rules-decision")
+        for lines in (("Rules decision: none",), ("Rules decision: confirmed", rule)):
+            self._write_rules(rules_doc(*lines, heading="## 9. Rules"))
+            self.assertEqual(self._cli(command).exit_code, 0)
+        self._write_rules(rules_doc("Rules decision: confirmed", rule, rule))
+        self.assertEqual(self._json(self._cli(command))["errors"][0]["code"], "duplicate-id")
+
     def test_no_rules_file_lists_nothing_and_lints_clean(self) -> None:
         self.assertEqual(self._json(self._cli(["rules"])), {"count": 0, "rules": []})
         self.assertEqual(self._cli(["rules", "--lint"]).exit_code, 0)
@@ -3583,7 +3603,6 @@ class TestReviewDepth(FlowRepoTestCase):
         gate = self._json(self._cli(["gate-ticket", "42", "701"]))
         self.assertEqual((gate["review_depth"], gate["review_lenses"]), ("standard", []))
         issue = self.tracker.issues[701]
-        old_brief = {"title": issue["title"], "body": issue["body"], "touches": ["src/**"], "verification": PASS_CMD}
         self.assertEqual(gate["review_context"], bong_flow._gate_fields(701, bong_flow._issue_brief(issue, json.loads((self.repo / ".bong/config.json").read_text())), [], self.repo)["review_context"])
         self._write_review(701, "PASS", self._head(wt))
         self.assertEqual(self._land(701)["status"], "merged")

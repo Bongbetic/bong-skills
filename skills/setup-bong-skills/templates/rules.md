@@ -41,6 +41,9 @@ Check commands live only in `.bong/config.json` under `checks`.
 
 ## 9. Rules
 
+<!-- After asking the user, add one visible line here. Use "Rules decision: confirmed"
+for approved rules or "Rules decision: none" only for an explicitly empty list. -->
+
 One rule per line: `- R<n> [must|should] <rule text> | applies: <glob>[, <glob>] | check: <command>`.
 Optional: `applies` (none = every ticket), `check` (passes on exit 0). Max 30 rules, 160 characters each. Only the user changes this file; agents propose, the user decides.
 
