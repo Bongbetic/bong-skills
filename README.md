@@ -68,7 +68,7 @@ npx -y skills@latest add Bongbetic/bong-skills -g -s '*' -y
 
 ### Interactive & Custom Options
 
-For a reviewed release, set `REVIEWED_COMMIT` to its full reviewed commit SHA and use the pinned, interactive command below. Leave the audit enabled, choose symlinks, and inspect any warnings. Stop for explicit approval before confirming.
+For a reviewed release, set `REVIEWED_COMMIT` to its full reviewed commit SHA. Run the pinned command below in an interactive human terminal outside agent and CI sessions, because agent detection can skip confirmation even without `-y`. Leave the audit enabled, choose symlinks, and stop to review and explicitly approve any warnings before confirming.
 
 ```bash
 npx skills@latest add "Bongbetic/bong-skills@${REVIEWED_COMMIT:?set the full reviewed commit SHA}" -g -s '*'
