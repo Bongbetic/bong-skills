@@ -12,6 +12,7 @@
   },
   "runtime": {
     "mode": "herdr",
+    "native_subagents": {"enabled": false, "roles": {}},
     "max_parallel_workers": 3,
     "worker_timeout_ms": 1800000,
     "check_timeout_s": 1800

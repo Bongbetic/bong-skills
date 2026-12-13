@@ -590,7 +590,7 @@ class TestResolveRuntime(unittest.TestCase):
                 self.assertEqual(
                     runtime["warnings"],
                     [
-                        f"runtime.mode is '{mode}': every role runs on the host agent's model, so the roles' "
+                        f"runtime.mode is '{mode}': Herdr role settings are not applied, so the roles' "
                         "different harnesses (claude, codex) are not applied; use herdr mode to run them, "
                         "or make the roles match"
                     ],
@@ -663,7 +663,7 @@ class TestCommonArgs(unittest.TestCase):
         return parser
 
     def test_version_constant(self) -> None:
-        self.assertEqual(bong_common.BONG_VERSION, 8)
+        self.assertEqual(bong_common.BONG_VERSION, 9)
 
     def test_pretty_flag(self) -> None:
         self.assertTrue(self.make_parser().parse_args(["--pretty"]).pretty)

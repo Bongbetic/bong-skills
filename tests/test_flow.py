@@ -624,7 +624,7 @@ class TestPreflightTools(FlowRepoTestCase):
             self.assertEqual((runtime["roles"][name]["applied"], runtime["roles"][name]["runs_on"]), (False, "host"))
         self.assertFalse(runtime["roles"]["advisor"]["enabled"])
         warning = (
-            "runtime.mode is 'subagents': every role runs on the host agent's model, so the roles' different "
+            "runtime.mode is 'subagents': Herdr role settings are not applied, so the roles' different "
             "harnesses (claude, codex) are not applied; use herdr mode to run them, or make the roles match"
         )
         self.assertEqual(runtime["warnings"], [warning])

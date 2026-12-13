@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-SCRIPT_VERSION = 8
+SCRIPT_VERSION = 9
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
@@ -826,7 +826,97 @@ def _cycle_errors(tickets: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return out
 
 
-def lint_plan(source: Path | str) -> dict[str, Any]:
+PLAN_DOMAINS = ("product", "scope", "stakeholders", "workflows", "invariants", "ux", "architecture", "data",
+                "apis", "security", "privacy", "performance", "reliability", "infrastructure", "testing",
+                "observability", "delivery", "operations", "constraints", "extensions")
+
+
+def plan_revision(text: str) -> str:
+    """Hash approved content; only publication bookkeeping outside code fences is excluded."""
+    lines = text.splitlines(keepends=True)
+    masked = _masked_lines(text.splitlines())
+    marker = re.compile(r"^<!-- bong-(?:publication-id: [0-9a-f]{32}|parent: #?\d+|issue: #?\d+|pending: [A-Za-z0-9._-]+) -->$")
+    content = "".join(line for line, visible in zip(lines, masked) if not marker.fullmatch(visible.strip()))
+    return hashlib.sha256((content.rstrip("\n") + "\n").encode("utf-8")).hexdigest()
+
+
+def _plan_placeholder(value: str) -> bool:
+    return value.strip().lower() in {"", "...", "tbd", "todo", "none", "n/a"} or bool(re.fullmatch(r"<[^>]+>", value.strip()))
+
+
+def _current_plan_errors(visible: str, domains: list[tuple[str, str, str]], tickets: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Validate traceability and deferred gates using one criteria scan per ticket."""
+    errors: list[dict[str, Any]] = []
+    requirements = re.findall(r"(?m)^- Requirement (REQ-[0-9]+): (.+) \| Tickets: (.+)$", visible)
+    if len(re.findall(r"(?m)^- Requirement .*$", visible)) != len(requirements):
+        errors.append(_finding(None, None, "requirement-format", "malformed requirement row"))
+    if not requirements:
+        errors.append(_finding(None, None, "requirements", "add requirement IDs and their ticket mapping"))
+    by_id = {ticket["id"]: ticket for ticket in tickets}
+    mapped: dict[str, set[str]] = {tid: set() for tid in by_id}
+    seen: set[str] = set()
+    for req, detail, targets_text in requirements:
+        targets = [part.strip() for part in targets_text.split(",")]
+        if req in seen or _plan_placeholder(detail) or not targets or any(t not in by_id for t in targets):
+            errors.append(_finding(None, None, "requirement-mapping", f"{req} needs a unique ID, description and existing ticket IDs"))
+        seen.add(req)
+        for tid in targets:
+            if tid in mapped:
+                mapped[tid].add(req)
+    for tid, ticket in by_id.items():
+        criteria = "\n".join(_masked_lines(_section(ticket["raw_body"], "Acceptance Criteria").splitlines()))
+        checklist = re.findall(r"(?m)^- \[ \] (.*)$", criteria)
+        refs = {req for line in checklist for req in re.findall(r"\bREQ-[0-9]+\b", line)}
+        if not mapped[tid]:
+            errors.append(_finding(tid, None, "unmapped-ticket", "ticket must map to a requirement"))
+        for req in sorted(mapped[tid] - refs):
+            errors.append(_finding(tid, None, "requirement-acceptance", f"acceptance criteria must reference {req}"))
+        if refs - mapped[tid]:
+            errors.append(_finding(tid, None, "unknown-requirement", f"criteria reference unmapped requirements: {', '.join(sorted(refs - mapped[tid]))}"))
+        for line in checklist:
+            outcome = re.sub(r"\bREQ-[0-9]+\b", "", line).strip(" :,-;| ")
+            if _plan_placeholder(outcome):
+                errors.append(_finding(tid, None, "acceptance-placeholder", "acceptance needs an observable outcome"))
+        if _plan_placeholder(ticket["verification"]):
+            errors.append(_finding(tid, None, "verification-placeholder", "verification must be an exact command"))
+    for name, state, detail in domains:
+        if state != "deferred":
+            continue
+        for field in ("owner", "gate", "impacts"):
+            if len(re.findall(rf"\b{field}=\S+", detail)) != 1:
+                errors.append(_finding(None, None, "domain-fields", f"deferred domain {name} needs exactly one {field}"))
+        rationale = re.sub(r"\b(?:owner|gate|impacts)=\S+", "", detail).strip(" ;,|")
+        if _plan_placeholder(rationale):
+            errors.append(_finding(None, None, "domain-rationale", f"deferred domain {name} needs a decision or rationale"))
+        gate = re.search(r"\bgate=(\S+)", detail)
+        owner = re.search(r"\bowner=(\S+)", detail)
+        if not owner or _plan_placeholder(owner.group(1)):
+            errors.append(_finding(None, None, "domain-owner", f"deferred domain {name} needs a named owner"))
+        gate_id = gate.group(1) if gate else ""
+        gate_ticket = by_id.get(gate_id)
+        if not gate_ticket or not ({"needs-human", "needs-grilling"} & set(gate_ticket["labels"])):
+            errors.append(_finding(None, None, "domain-gate", f"deferred domain {name} needs a human or grilling gate ticket"))
+        impacted = re.search(r"\bimpacts=(\S+)", detail)
+        affected = impacted.group(1).split(",") if impacted else []
+        def blocked_by_gate(tid: str) -> bool:
+            visited: set[str] = set()
+            pending = [tid]
+            while pending:
+                item = pending.pop()
+                if item in visited or item not in by_id:
+                    continue
+                visited.add(item)
+                dependencies = by_id[item]["blocked_by"]
+                if gate_id in dependencies:
+                    return True
+                pending.extend(dependencies)
+            return False
+        if not affected or any(not blocked_by_gate(tid) for tid in affected):
+            errors.append(_finding(None, None, "domain-impact", f"deferred domain {name} needs impacts= ticket IDs blocked by its gate"))
+    return errors
+
+
+def lint_plan(source: Path | str, strict: bool = False) -> dict[str, Any]:
     """Check a plan before publishing. A Path is read from disk; a str is the plan text.
 
     Returns {"status": "ok" | "fail", "tickets": count, "errors": [...], "warnings": [...]}.
@@ -837,6 +927,30 @@ def lint_plan(source: Path | str) -> dict[str, Any]:
     errors: list[dict[str, Any]] = []
     warnings: list[dict[str, Any]] = []
 
+    masked_lines = _masked_lines(lines)
+    first_ticket = next((i for i, line in enumerate(masked_lines) if TICKET_HEADING_RE.match(line)), len(lines))
+    visible = "\n".join(masked_lines[:first_ticket])
+    format_lines = re.findall(r"(?m)^Bong plan format: (\S+)\s*$", visible)
+    format_headers = re.findall(r"(?m)^Bong plan format:.*$", visible)
+    current = format_lines == ["2"]
+    if strict or format_headers:
+        if not current or len(format_headers) != 1:
+            errors.append(_finding(None, None, "plan-format", "exactly one Bong plan format: 2 line is required"))
+        if current:
+            domains = re.findall(r"(?m)^- Domain ([a-z]+): (resolved|n/a|deferred) \| (.+)$", visible)
+            raw_domains = re.findall(r"(?m)^- Domain .*$", visible)
+            if len(raw_domains) != len(domains):
+                errors.append(_finding(None, None, "domain-format", "malformed domain row"))
+            for domain in PLAN_DOMAINS:
+                rows = [(state, detail) for name, state, detail in domains if name == domain]
+                if len(rows) != 1 or _plan_placeholder(rows[0][1]):
+                    errors.append(_finding(None, None, "domain", f"domain {domain} needs exactly one disposition and rationale"))
+                elif rows[0][0] == "deferred" and not re.search(r"owner=\S+.*gate=\S+", rows[0][1]):
+                    errors.append(_finding(None, None, "domain-deferred", f"domain {domain} needs owner and gate"))
+            extra = [name for name, _, _ in domains if name not in PLAN_DOMAINS]
+            if extra:
+                errors.append(_finding(None, None, "domain-unknown", f"unknown domains: {', '.join(extra)}"))
+
     has_title = _plan_has_title(lines)
     if not has_title:
         errors.append(_finding(None, None, "no-title", "plan has no '# <Title>' heading"))
@@ -846,6 +960,8 @@ def lint_plan(source: Path | str) -> dict[str, Any]:
         tickets = parsed["tickets"]
         if not plan_e2e_command(parsed["spec_body"]):
             errors.append(_finding(None, None, "missing-e2e", "plan needs one End-to-End Verification command"))
+        elif current and _plan_placeholder(plan_e2e_command(parsed["spec_body"])):
+            errors.append(_finding(None, None, "e2e-placeholder", "End-to-End Verification must be an exact command"))
     elif has_title:
         errors.append(_finding(None, None, "no-tickets", "plan has no '### Ticket <ID>: <Title>' section"))
 
@@ -855,6 +971,8 @@ def lint_plan(source: Path | str) -> dict[str, Any]:
     for ticket in tickets:
         errors.extend(_ticket_errors(ticket, ids))
         warnings.extend(_ticket_warnings(ticket))
+    if current:
+        errors.extend(_current_plan_errors(visible, domains, tickets))
     if not duplicates:
         # With a repeated id the blocker graph is ambiguous; the duplicate-id error is the one to fix first.
         errors.extend(_cycle_errors(tickets))
@@ -868,12 +986,15 @@ def lint_plan(source: Path | str) -> dict[str, Any]:
                 "'### Ticket <ID>: <Title>', so the ticket would be skipped",
             )
         )
-    return {
+    out = {
         "status": "fail" if errors else "ok",
         "tickets": len(tickets),
         "errors": errors,
         "warnings": warnings,
     }
+    if current or strict:
+        out["revision"] = plan_revision(text)
+    return out
 
 
 class PlanLintError(ValueError):
@@ -894,16 +1015,17 @@ def approved_lens_labels(ticket: dict[str, Any], config: dict[str, Any]) -> list
 
 def publish_plan(
     plan_path: Path, config: dict[str, Any], repo_root: Path, dry_run: bool = False, lint: bool = True,
+    approved_revision: str | None = None,
 ) -> dict[str, Any]:
     if dry_run:
-        return _publish_plan(plan_path, config, repo_root, dry_run, lint)
+        return _publish_plan(plan_path, config, repo_root, dry_run, lint, approved_revision)
     lock_dir = repo_root / ".bong" / "handoffs"
     lock_dir.mkdir(parents=True, exist_ok=True)
     lock_name = hashlib.sha256(str(plan_path.resolve()).encode()).hexdigest()
     from bong_common import operation_lock
 
     with operation_lock(lock_dir / f"publish-{lock_name}.lock"):
-        return _publish_plan(plan_path, config, repo_root, dry_run, lint)
+        return _publish_plan(plan_path, config, repo_root, dry_run, lint, approved_revision)
 
 
 def _publish_plan(
@@ -912,6 +1034,7 @@ def _publish_plan(
     repo_root: Path,
     dry_run: bool = False,
     lint: bool = True,
+    approved_revision: str | None = None,
 ) -> dict[str, Any]:
     """Publish a structured plan markdown file as parent spec + child tickets.
 
@@ -919,18 +1042,22 @@ def _publish_plan(
     With dry_run, no command runs: a parent without a marker is shown as "<parent>" with its creation command
     first (parent_cmd), and a blocker without an issue number yet is shown as "<T1>".
     """
-    if lint:
-        result = lint_plan(plan_path)
+    plan_text = plan_path.read_text(encoding="utf-8")
+    visible = "\n".join(_masked_lines(plan_text.splitlines()))
+    current = bool(re.search(r"(?m)^Bong plan format:", visible))
+    if lint or current or approved_revision is not None:
+        result = lint_plan(plan_text, strict=current or approved_revision is not None)
         if result["status"] == "fail":
             raise PlanLintError(result)
+        if (current and not dry_run or approved_revision is not None) and approved_revision != result["revision"]:
+            raise ValueError("Explicit approval of the current plan revision is required; lint and approve it before publishing.")
     verify_remote_lock(config, repo_root)
     platform, cli, repo, _ = get_remote_spec(config)
-    parsed = parse_plan_markdown(plan_path.read_text(encoding="utf-8"))
+    parsed = parse_plan_markdown(plan_text)
     ordered_tickets = topological_sort_tickets(parsed["tickets"])
     if any(t["id"] == "parent" for t in ordered_tickets):
         raise ValueError("Ticket ID 'parent' is reserved for the publication identity; rename it before publishing.")
 
-    plan_text = plan_path.read_text(encoding="utf-8")
     key_match = re.search(r"(?m)^<!-- bong-publication-id: ([0-9a-f]{32}) -->$", "\n".join(_masked_lines(plan_text.splitlines())))
     plan_key = key_match.group(1) if key_match else uuid.uuid4().hex
     if not key_match and not dry_run:
@@ -939,6 +1066,10 @@ def _publish_plan(
         return f"<!-- bong-publication: {plan_key}:{key} -->"
 
     remote_issues = [] if dry_run else list_issues(config, repo_root, state="all")
+    if not current and any("<!-- bong-approved-revision:" in _masked_issue_body(issue)
+                           and f"<!-- bong-publication: {plan_key}:parent -->" in _masked_issue_body(issue)
+                           for issue in remote_issues):
+        raise ValueError("This publication was approved as format 2; restore the format and approve the current revision.")
     def validate_reference(number: int, key: str, title: str, parent: int | str | None = None) -> None:
         issue = next((i for i in remote_issues if _issue_num(i) == number), None)
         if issue is None:
@@ -997,7 +1128,7 @@ def _publish_plan(
             repo=repo,
             title=parsed["title"],
             labels=[PARENT_SPEC_LABEL],
-            body_text=identity("parent") + "\n<!-- bong-expected-tickets: " + json.dumps([t["id"] for t in ordered_tickets], separators=(",", ":")) + " -->\n\n" + parsed["spec_body"],
+            body_text=identity("parent") + (f"\n<!-- bong-approved-revision: {plan_revision(plan_text)} -->" if current else "") + "\n<!-- bong-expected-tickets: " + json.dumps([t["id"] for t in ordered_tickets], separators=(",", ":")) + " -->\n\n" + parsed["spec_body"],
         )
         if dry_run:
             parent_num = "<parent>"
@@ -1018,6 +1149,8 @@ def _publish_plan(
         parent_issue = next((i for i in remote_issues if _issue_num(i) == int(parent_num)), None)
         if parent_issue is not None:
             body = _masked_issue_body(parent_issue)
+            if current and f"<!-- bong-approved-revision: {plan_revision(plan_text)} -->" not in body.splitlines():
+                raise RuntimeError("Published parent has a different approved revision; reconcile changed scope explicitly before resuming.")
             manifests = re.findall(r"(?m)^<!-- bong-expected-tickets: (.*?) -->$", body)
             if manifests:
                 try:
@@ -1214,14 +1347,21 @@ def _blocker_issue(
 def _publication_problem(parent_issue: dict[str, Any] | None, children: list[dict[str, Any]]) -> str:
     """Reconcile a published parent's durable ticket identities; unmarked parents are legacy."""
     if parent_issue is None:
+        if any("<!-- bong-publication:" in _masked_issue_body(child) for child in children):
+            return "Published children exist but their parent is missing; inspect the tracker before dispatch."
         return ""
     body = _masked_issue_body(parent_issue)
     if not body.strip():
         return "Parent issue has an empty body; inspect and restore the approved spec before completion."
     identities = re.findall(r"(?m)^<!-- bong-publication: ([0-9a-f]{32}):parent -->$", body)
     manifests = re.findall(r"(?m)^<!-- bong-expected-tickets: (.*?) -->$", body)
+    is_v2 = bool(re.search(r"(?m)^Bong plan format:\s*2\s*$", body) or "<!-- bong-approved-revision:" in body)
+    revisions = re.findall(r"(?m)^<!-- bong-approved-revision: ([0-9a-f]{64}) -->$", body)
+    if is_v2 and (len(revisions) != 1 or body.count("<!-- bong-approved-revision:") != 1):
+        return "Invalid or missing approved revision on format 2 parent; restore managed metadata before dispatch."
     if not identities and not manifests and "<!-- bong-publication:" not in body and "<!-- bong-expected-tickets:" not in body:
-        return ""  # Legacy parents cannot be reconciled against a publication manifest.
+        if not is_v2:
+            return ""  # Existing unversioned parents may have marked children from a legacy resume.
     recovery = "Inspect the parent and tracker; restore its approved manifest and resume publish-plan with the original plan."
     if len(identities) != 1 or len(manifests) != 1:
         return f"Invalid or missing parent publication identity or ticket manifest. {recovery}"
@@ -1734,8 +1874,8 @@ def ticket_edit(
     platform, cli, repo, _ = get_remote_spec(config)
     if body_text is not None:
         old = _masked_issue_body(ticket_view(config, repo_root, tid))
-        managed = re.findall(r"(?m)^<!-- bong-(?:publication|expected-tickets): .*? -->$", old)
-        incoming = re.findall(r"(?m)^<!-- bong-(?:publication|expected-tickets): .*? -->$", "\n".join(_masked_lines(body_text.splitlines())))
+        managed = re.findall(r"(?m)^<!-- bong-(?:publication|expected-tickets|approved-revision): .*? -->$", old)
+        incoming = re.findall(r"(?m)^<!-- bong-(?:publication|expected-tickets|approved-revision): .*? -->$", "\n".join(_masked_lines(body_text.splitlines())))
         restored = (len(managed) == 1 and re.fullmatch(r"<!-- bong-publication: [0-9a-f]{32}:parent -->", managed[0])
                     and len(incoming) == 2 and incoming[0] == managed[0]
                     and incoming[1].startswith("<!-- bong-expected-tickets: "))
@@ -2550,9 +2690,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_pub.add_argument("plan_path", help="Path to docs/plans/YYYY-MM-DD-topic.md")
     p_pub.add_argument("--dry-run", action="store_true", help="Print commands without creating issues")
     p_pub.add_argument("--no-lint", action="store_true", help="Skip the plan lint that stops publishing on errors")
+    p_pub.add_argument("--approved-revision", help="Exact revision explicitly approved for a format 2 plan")
 
     p_lint = sub.add_parser("lint-plan", help="Check a spec plan markdown file for publish errors; runs no tracker command")
     p_lint.add_argument("plan_path", help="Path to docs/plans/YYYY-MM-DD-topic.md")
+    p_lint.add_argument("--strict", action="store_true", help="Require the current plan format")
 
     p_wave = sub.add_parser("ready-wave", help="Compute next conflict-free parallel ticket wave for a parent spec")
     p_wave.add_argument("--parent", type=int, required=True, help="Parent spec issue number")
@@ -2649,7 +2791,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == "lint-plan":
             # Local check only: no config and no tracker command are needed.
-            result = lint_plan(_plan_file_arg(args.plan_path, repo_root))
+            result = lint_plan(_plan_file_arg(args.plan_path, repo_root), strict=args.strict)
             emit(result, pretty=args.pretty)
             return 0 if result["status"] == "ok" else 1
         config = load_config(args.config, repo_root=repo_root)
@@ -2666,6 +2808,7 @@ def main(argv: list[str] | None = None) -> int:
                     repo_root,
                     dry_run=args.dry_run,
                     lint=not args.no_lint,
+                    approved_revision=args.approved_revision,
                 )
             except PlanLintError as exc:
                 emit(exc.result, pretty=args.pretty)

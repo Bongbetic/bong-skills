@@ -118,3 +118,9 @@ Must not trigger:
 - "review this colleague's pull request for style issues" → no skill: ordinary code review, no ticket.
 - "run the test suite on this branch" → no skill: run the tests directly.
 - "why did the gate fail for ticket 14?" → no skill: read the gate output and explain it.
+
+## Planning scope and resume
+
+- “Only plan this locally; do not set up a tracker.” -> `bong-plan`: local strict lint, stop without preflight or publishing.
+- “Publish the saved approved plan and stop.” -> `bong-plan`: inspect handoff, validate revision, publish once, stop.
+- “Execute the published parent from the handoff.” -> `bong-orchestrate`: reconcile parent and children before dispatch; no new interview or issues.

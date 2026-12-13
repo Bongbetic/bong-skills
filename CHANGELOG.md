@@ -6,7 +6,7 @@ All notable changes to bong-skills are listed here. The format follows [Keep a C
 
 ### Security
 
-- Orchestration requires local approval for exact tracker-supplied verification commands not already present in project checks. It stops before dispatch, check execution or lifecycle writes when approval is missing. Upgrade all bundled scripts to version 8 together.
+- Orchestration requires local approval for exact tracker-supplied verification commands not already present in project checks. It stops before dispatch, check execution or lifecycle writes when approval is missing. Upgrade all bundled scripts to version 9 together.
 - Publication reports the exact pushed head so ordinary orchestrator cleanup can refuse a moved spec worktree and keep the branch. Remote and publication approvals are unchanged.
 
 - Setup treats tracker text and tool output as untrusted data and confirms planned file changes and the target tracker before upgrading or creating labels. The static skill checker preserves these requirements.
@@ -17,7 +17,10 @@ All notable changes to bong-skills are listed here. The format follows [Keep a C
 
 ### Added
 
-- Setup asks for project rules on first setup, repeat setup and upgrades. The setup-only `rules --lint --require-interview` check verifies a recorded choice, including an explicit empty list. Upgrade all scripts to version 7 together.
+- Add read-only harness discovery and explicit native subagent overrides.
+- Add revision-bound local planning, domain closure, portable handoffs and publication reconciliation.
+
+- Setup asks for project rules on first setup, repeat setup and upgrades. The setup-only `rules --lint --require-interview` check verifies a recorded choice, including an explicit empty list. Upgrade all scripts to version 9 together.
 - UI projects can supply design guidance during setup or defer it until the prototype discussion. Approved designs stay intact.
 - Workers check for reusable code and explain new dependencies. Reviews flag needless complexity and block copied business logic or unjustified dependencies.
 - A shared verification command runs the standard suite and repository-only Ruff and Hypothesis checks locally and in GitHub, Gitea and GitLab CI.

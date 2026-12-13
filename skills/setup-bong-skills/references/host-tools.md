@@ -22,3 +22,7 @@ Limits are per host. Do not copy one host's limit into another host's text.
 - No question tool, or a non-interactive run: ask a numbered question in chat. Taking a stated default (recorded in `docs/context.md`) applies only to non-approval setup/grilling preferences, never to approval gates (silence never approves).
 - No task-list tool: keep a checklist in `.bong/handoffs/tasks.md`.
 - Tracker labels are the source of truth. The task list is a mirror of them.
+
+## Native subagent model overrides
+
+For worker, reviewer, researcher and enabled advisor dispatches in `subagents` mode only, when `runtime.native_subagents.enabled` is explicitly true, use the selected role's separate `runtime.native_subagents.roles.<role>.model` and `.effort` in the host's documented spawn arguments if supported. Never infer these from Herdr role fields. If any requested argument cannot be applied, ask before using the host default. Record the requested values and any host response; the effective model and effort are unverified unless the host independently reports them. With no opt-in, use the host defaults. The running orchestrator and single mode remain in the current session.

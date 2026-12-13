@@ -16,12 +16,13 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-SCRIPT_VERSION = 8
+SCRIPT_VERSION = 9
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from bong_common import (
+    native_subagent_request,
     DEFAULT_CONFIG_PATH,
     DEFAULT_STATE_PATH,
     DEFAULT_WORKER_TIMEOUT_MS,
@@ -508,7 +509,7 @@ def spawn_agent_pane(
 ) -> dict[str, Any]:
     """Spawn (or reuse) a Herdr sibling pane running the configured role agent.
 
-    Only in runtime.mode herdr: other modes run on the host model and never launch a harness. An unavailable
+    Only in runtime.mode herdr: other modes never launch a Herdr harness. An unavailable
     route (unknown harness with model/effort, harness binary not on PATH) raises RouteUnavailableError before
     any pane is split or state is written; no other harness or model is substituted. A reviewer without
     roles.reviewer runs with roles.worker settings.
@@ -1363,8 +1364,8 @@ def record_host_run(
 ) -> dict[str, Any]:
     """Write the durable dispatch record of a host subagent run (any mode; no Herdr pane).
 
-    A host subagent runs on the host agent's model, so the role settings are listed as requested and not
-    applied. effective.model stays "unverified"; a model the subagent reported about itself is kept apart in
+    Herdr role settings are listed as requested and not applied to a host subagent. Native requests
+    are separately recorded when explicitly enabled. effective.model stays "unverified"; a model the subagent reported about itself is kept apart in
     effective.reported_model and is not verified.
 
     Refused, with nothing written: a reviewer in runtime.mode herdr with roles.reviewer set (that review runs
@@ -1416,6 +1417,9 @@ def record_host_run(
             "reported_by": "subagent" if reported else None,
         },
     }
+    native_request = native_subagent_request(config, role)
+    if native_request is not None:
+        record["native_request"] = native_request
     path = write_dispatch_record(root, record)
     return {"status": "recorded", "ticket_id": key, "run_id": run_id, "dispatch_record": str(path)}
 

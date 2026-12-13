@@ -21,7 +21,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-SCRIPT_VERSION = 8
+SCRIPT_VERSION = 9
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
@@ -1326,6 +1326,10 @@ def resume(config: dict[str, Any], repo_root: Path, parent: int, state_path: str
     """One row per open child of parent with its state, worktree facts, failure count and action."""
     issues = bong_tracker.list_issues(config, repo_root)
     by_num = {bong_tracker._issue_num(issue): issue for issue in issues}
+    all_children = [issue for issue in issues if bong_tracker._extract_parent_from_issue(issue) == parent]
+    publication_problem = bong_tracker._publication_problem(by_num.get(parent), all_children)
+    if publication_problem:
+        return {"status": "fail", "parent": parent, "stage": "publication_problem", "reason": publication_problem}
     children = [
         issue
         for issue in issues
@@ -1570,6 +1574,12 @@ def _start_ticket_locked(
     The record is what gate-ticket and land-ticket compare the live issue with. refresh replaces it.
     A closed issue is refused first, before any write, refresh included.
     """
+    issues = bong_tracker.list_issues(config, repo_root, state="all")
+    parent_issue = next((item for item in issues if bong_tracker._issue_num(item) == parent), None)
+    children = [item for item in issues if bong_tracker._extract_parent_from_issue(item) == parent]
+    problem = bong_tracker._publication_problem(parent_issue, children)
+    if problem:
+        return {"status": "fail", "ticket": ticket, "parent": parent, "stage": "publication_problem", "reason": problem}
     issue = bong_tracker.ticket_view(config, repo_root, str(ticket))
     closed = _closed_reason(issue, ticket)
     if closed:
@@ -2507,12 +2517,43 @@ def learnings_listing(repo_root: Path, parent: int | None, touches: list[str] | 
     return out
 
 
+def capabilities() -> dict[str, Any]:
+    """Inspect Herdr help only; no config, authentication or agent session is needed."""
+    executable = shutil.which("herdr")
+    kinds: list[str] | None = None
+    reason = "herdr_not_found" if not executable else "help_unavailable"
+    if executable:
+        try:
+            result = subprocess.run([executable, "agent", "start", "--help"], capture_output=True,
+                                    stdin=subprocess.DEVNULL, text=True, timeout=3, check=False)
+            if result.returncode == 0:
+                match = re.search(r"(?ms)^\s*--kind(?:[ =][^\n]*)?\n((?:(?!\s*--[\w-]+\b).)*?)"
+                                  r"\[possible values:\s*([^\]]+)\]", result.stdout, re.I)
+                if match:
+                    values = [v.strip() for v in match.group(2).split(",")]
+                    if values and all(re.fullmatch(r"[A-Za-z0-9_-]+", v) for v in values):
+                        kinds = values
+                        reason = "help"
+                else:
+                    reason = "values_not_found"
+        except (OSError, subprocess.TimeoutExpired, UnicodeError):
+            pass
+    return {"status": "ok", "herdr": {"on_path": bool(executable), "kinds": kinds, "source": reason},
+            "agents": [{"kind": kind, "on_path": bong_common.harness_on_path(kind),
+                        "adapter": kind.lower() in bong_common.HARNESS_ADAPTERS,
+                        "mapped_settings": sorted(bong_common.HARNESS_ADAPTERS.get(kind.lower(), {}))}
+                       for kind in kinds or []],
+            "models": {"status": "unknown", "note": "Use the selected host or harness's own reliable model listing; no cross-harness catalog is assumed."}}
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="bong-skills composite workflow commands")
     add_common_args(parser)
     parser.add_argument("--config", default=DEFAULT_CONFIG_PATH, help="Path to .bong/config.json")
     parser.add_argument("--state", default=DEFAULT_STATE_PATH, help="Path to .bong/state.json")
     sub = parser.add_subparsers(dest="command", required=True)
+
+    sub.add_parser("capabilities", help="Read-only discovery of installed Herdr agent kinds and adapters")
 
     p_pre = sub.add_parser(
         "preflight", help="Check scripts version, external tools, config, remote, tracker auth and Herdr"
@@ -2588,6 +2629,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _run(args: argparse.Namespace, repo_root: Path) -> dict[str, Any]:
+    if args.command == "capabilities":
+        return capabilities()
     if args.command == "preflight":
         return preflight(args.need, args.config, repo_root)
     if args.command == "rules":

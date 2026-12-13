@@ -2,7 +2,7 @@
 
 ## Setup and Context
 
-- Setup gate: without `.bong/config.json`, or when `python3 .bong/scripts/bong_flow.py preflight --need 8` fails, run `setup-bong-skills` first.
+- Plan-only needs no setup. For tracker or execution work, run `setup-bong-skills` if `preflight --need 9` fails.
 - Read `docs/context.md` before non-trivial work. Keep architecture, layout, decisions and focus current (<100 lines).
 - Before editing, read `docs/rules.md`, `docs/principles.md`, target files, callers and tests.
 - Context7: when `.bong/config.json` enables it, check current library APIs before coding (`.bong/refs/context7.md`).
@@ -12,9 +12,9 @@
 
 For UI without an approved design, run `bong-prototype` before production edits at any scale.
 
-- Trivial: one file, obvious small fix. Edit directly, run the relevant checks, report briefly. No ticket.
+- Trivial: one file, obvious fix. Edit, check, report. No ticket.
 - Focused: a few files, no design decision. Write a failing test first, implement, run the configured checks (`checks` in `.bong/config.json`), report. No ticket.
-- Epic: a feature or multi-file refactor. Run `bong-plan`, then `bong-orchestrate`.
+- Epic: run `bong-plan`; execute only for Full workflow. Respect both plan-only stop points.
 
 ## Project Rules
 

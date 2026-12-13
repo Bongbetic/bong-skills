@@ -10,7 +10,7 @@ python3 .bong/scripts/bong_herdr.py ask worker-<T> --cwd <worktree_path> --promp
 `<handoff_path>` is the `handoff_path` that `start-ticket` returned; it is absolute, so the worker's own working directory does not matter.
 
 What gates a launch. `spawn` starts a harness only when all of these hold; otherwise it exits `1` before any pane is split or recorded:
-- `runtime.mode` is `herdr`. In `subagents` and `single` mode `spawn` is refused: the work runs on the host model and no harness is launched.
+- `runtime.mode` is `herdr`. In `subagents` and `single` mode `spawn` is refused: no Herdr harness is launched; native subagent overrides follow `.bong/refs/host-tools.md`.
 - `HERDR_ENV` is `1`, and the role is configured (the Advisor only when `roles.advisor.enabled` is `true`).
 - The role's `agent` has a verified flag mapping for any `model` or `effort` it sets: `claude`, `codex`, `pi`. `opencode` is known but has neither flag on the command Herdr starts, so its `model` and `effort` are `dropped`; pass a flag it needs through `extra_args`. Any other harness may set only `extra_args` (config validation refuses the rest in `herdr` mode).
 - The `agent` binary is on PATH (`herdr agent start --kind` runs the executable of that name).

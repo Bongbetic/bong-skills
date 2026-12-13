@@ -23,7 +23,7 @@ try:
 except ImportError:  # Non-POSIX platform: state updates run unlocked.
     fcntl = None
 
-SCRIPT_VERSION = 8
+SCRIPT_VERSION = 9
 
 def _installed_version() -> int:
     """Report the current version only when every capability-bearing script was upgraded together."""
@@ -794,11 +794,23 @@ def _advisor_off(name: str, role: dict[str, Any]) -> bool:
     return name == "advisor" and role.get("enabled") is not True
 
 
+def native_subagent_request(config: dict[str, Any], role: str) -> dict[str, str] | None:
+    runtime = config.get("runtime") or {}
+    native = runtime.get("native_subagents") or {}
+    if runtime_mode(config) != "subagents" or not isinstance(native, dict) or native.get("enabled") is not True:
+        return None
+    if role == "advisor" and (config.get("roles") or {}).get("advisor", {}).get("enabled") is not True:
+        return None
+    roles = native.get("roles") or {}
+    request = roles.get(role) if isinstance(roles, dict) else None
+    return {key: request.get(key, "") for key in ("model", "effort")} if isinstance(request, dict) else None
+
+
 def resolve_runtime(config: dict[str, Any]) -> dict[str, Any]:
     """What each configured role requests and what takes effect in the configured runtime mode.
 
     Only herdr mode launches a harness and applies agent/model/effort/extra_args. In subagents and single
-    mode every role runs on the host agent's own model. A reviewer without roles.reviewer is listed with
+    mode Herdr settings are not applied; opt-in native requests are separate. A reviewer without roles.reviewer is listed with
     inherited true and settings_from roles.worker; its warnings are the worker's and are not repeated. In
     herdr mode such a reviewer is a host subagent (applied false, runs_on host), and the worker-settings pane
     used only when the host has no subagents is under fallback_pane. A configured reviewer always reviews in
@@ -889,6 +901,13 @@ def resolve_runtime(config: dict[str, Any]) -> dict[str, Any]:
             )
         if route["route"] == "unavailable":
             warnings.append(route["error"])
+    for name in ("worker", "reviewer", "researcher", "advisor"):
+        request = native_subagent_request(config, name)
+        if request is not None:
+            entry = out.setdefault(name, {"applied": False, "runs_on": "host"})
+            entry["native_request"] = request
+            entry["note"] = "Native override requested; host support and effective model and effort are unverified."
+            entry["effective"] = {"model": "unverified", "effort": "unverified"}
     for name in INHERITED_ROLES:
         if isinstance(out.get(name), dict) and "inherited" not in out[name]:
             out[name].update(inherited=False, settings_from=f"roles.{name}")
@@ -900,7 +919,7 @@ def resolve_runtime(config: dict[str, Any]) -> dict[str, Any]:
         ]
         if differ:
             warnings.append(
-                f"runtime.mode is {mode!r}: every role runs on the host agent's model, so the roles' different "
+                f"runtime.mode is {mode!r}: Herdr role settings are not applied, so the roles' different "
                 f"{' and '.join(differ)} are not applied; use herdr mode to run them, or make the roles match"
             )
     return {
@@ -1057,6 +1076,22 @@ def validate_config(config: Any) -> None:
             problems.append(f"checks.{check_name} must be a command string or null (got {check_cmd!r})")
 
     runtime = _optional_object(config, "runtime", problems)
+    native = runtime.get("native_subagents")
+    if native is not None:
+        if not isinstance(native, dict):
+            problems.append("runtime.native_subagents must be an object")
+        else:
+            if not isinstance(native.get("enabled", False), bool):
+                problems.append("runtime.native_subagents.enabled must be a boolean")
+            native_roles = native.get("roles", {})
+            if not isinstance(native_roles, dict):
+                problems.append("runtime.native_subagents.roles must be an object")
+            else:
+                for name, request in native_roles.items():
+                    if name not in {"worker", "reviewer", "researcher", "advisor"}:
+                        problems.append(f"unsupported native subagent role {name!r}")
+                    if not isinstance(request, dict) or any(k not in {"model", "effort"} or not isinstance(v, str) for k, v in request.items()):
+                        problems.append(f"runtime.native_subagents.roles.{name} must contain only string model and effort")
     # Unknown-harness model/effort is refused only in herdr mode; elsewhere it has no effect and
     # resolve_runtime warns instead.
     herdr_mode = isinstance(runtime.get("mode"), str) and runtime["mode"].lower() == "herdr"

@@ -11,7 +11,7 @@ Record pass or fail for each step, with the Herdr version and the version line o
 ## 1. Runtime block
 
 ```bash
-python3 .bong/scripts/bong_flow.py preflight --need 8
+python3 .bong/scripts/bong_flow.py preflight --need 9
 ```
 
 - `runtime.mode` is `herdr`, `herdr_env` is `true`, `role_settings_applied` is `true`.
@@ -95,3 +95,10 @@ Use scratch repositories. Repeat each setup with and without a question tool.
 - Choose “Decide later”. Finish setup with `Status: pending`. Start the first UI change. Expect a design discussion before prototyping and no production UI until the exact preview has approval.
 - Upgrade a project with custom rules, principles and an approved screen. Keep the rules and defer new visual guidance. Verify existing IDs, custom text and the approved screen remain intact.
 - Review a change that copies a business rule and adds an unnecessary package. Expect blockers identifying the existing implementation and a simpler fix. Unrelated functions that happen to look similar should remain separate.
+
+## Local planning and recovery
+
+- In a clean repository without `.bong`, select Plan only. Verify discovery and tracker authentication are not invoked, all twenty domain dispositions and requirement mappings are present, bundled `lint-plan --strict` succeeds, and a sibling handoff describes the next action. Confirm there is no execution or publication.
+- Approve a revision, edit a criterion, and verify publication with the old revision fails before contacting the tracker, even with `--no-lint`. Reapprove the current revision and publish to a disposable tracker. Interrupt and resume; verify existing parent and children are recovered without duplicates.
+- Remove one child from a marked parent and confirm `resume`, `ready-wave` and `start-ticket` refuse dispatch. Restore it, including a closed child, and verify reconciliation succeeds. Select Plan and publish and confirm no worker starts.
+- In subagents mode opt in to a separate native worker model only with a host that supports it. Confirm the spawn request and receipt, and that the effective model remains unverified unless independently established. Repeat with opt-in disabled and confirm Herdr fields do not alter the host spawn.

@@ -1,6 +1,6 @@
 # First-run interview
 
-First setup covers all sections. Repeat setup and upgrades cover 4.6 and 5.
+First setup covers all sections. Repeat setup and upgrades repeat sections 2 and 3, 4.6 and 5; preserve choices unless explicitly changed.
 Q: host question tool, detected value first. C: chat.
 
 ## 1. Remote and tracker lock (`.bong/config.json`: `remote`, `context7`)
@@ -13,17 +13,20 @@ Q: host question tool, detected value first. C: chat.
 ## 2. Runtime (`.bong/config.json`: `runtime`)
 
 - Q: `runtime.mode`: `herdr` (needs `HERDR_ENV=1`), `subagents` or `single`. `herdr` first when `HERDR_ENV` is `1`. Write the chosen mode: the template says `herdr`, but a config without `runtime.mode` runs as `subagents`.
-- Tell the user: only `herdr` launches each role's harness with its model and effort. In `subagents` and `single` every role runs on the host agent's own model and the role settings are not applied; `preflight` shows this in its `runtime` block.
+- Run `python3 <skill_dir>/scripts/bong_flow.py capabilities` before scaffolding. Show its actual Herdr kinds, PATH and adapter mappings; unknown help is unknown, not a guessed list. Herdr absence does not prevent other modes.
+- Ask separately: “Which agent, model and reasoning effort should the orchestrator use?” and “Which agent, model and reasoning effort should workers use?” Present discovered options first, split questions to fit the host tool, or use chat. For Herdr write answers to `roles.orchestrator.agent|model|effort` and `roles.worker.agent|model|effort`; show and explicitly confirm both. A running orchestrator cannot be switched by config: explain how to start a new session if needed. Ask whether to configure reviewer and researcher separately; retain Advisor opt-in below.
+- Discover choices only from the selected host or harness: use the host model capability tool if available (for example Codex `list_agent_models`, including its supported efforts); for Pi use its verified noninteractive `pi --list-models` if installed. These listings describe that host or harness only, not Herdr dispatch support. If no reliable listing exists, offer its default and an explicit custom ID with the caveat that availability and effective model are unverified. Never invent IDs or effort choices. Confirm the selection, including on repeat and upgrade.
+- In `herdr`, use only kinds returned by discovery and mapped settings shown by the adapter. When unknown, ask the user to verify compatibility; never guess flags. Empty model uses the harness default. The running orchestrator remains on its current model. `opencode` has no mapped model or effort; ask before using explicit `extra_args`.
+- In `subagents`, independently offer native per-role overrides only when the host exposes model/effort arguments. Explicit opt-in writes `runtime.native_subagents.enabled: true` and `runtime.native_subagents.roles.<role>` with `model` and `effort`; it never copies dormant Herdr role settings. If the host cannot apply a requested override, ask before falling back. Requests do not prove effective settings. In `single`, roles execute in the host session. Existing configs without this opt-in retain their behavior.
 - Q: `runtime.max_parallel_workers`. Default 3.
 
 ## 3. Roles (`.bong/config.json`: `roles`)
 
-Q for each agent and effort (`roles.<role>.agent|effort`), template value first. Model (`roles.<role>.model`): C, free text in chat, no preset; empty writes `""`, the agent's own default. Agents with model and effort flags: `claude`, `codex`, `pi` (effort becomes `--thinking`). `opencode` has neither flag on the command Herdr starts: its model and effort are reported as dropped, so suggest leaving them empty; a user who needs a flag passes it through `roles.<role>.extra_args`. Any other Herdr agent kind must leave model and effort empty; in `herdr` mode config validation refuses a model or effort for it, and in other modes `preflight` warns. Outside `herdr` mode still ask and write them (they apply once the mode is `herdr`), and say that until then they take no effect.
 - `orchestrator`: plans, schedules waves, verifies, coordinates review and closes tickets.
 - `worker`: implements one isolated ticket at a time, in its worktree.
 - `reviewer`: reviews a gated ticket in a fresh context. Offer a harness other than the worker's (template `claude`), so the review is independent of the author. To keep the worker's settings, leave `roles.reviewer` out: the reviewer then inherits `roles.worker`, and the `runtime` block shows `"inherited": true`. Say what each choice does in `herdr` mode: a set `roles.reviewer` always reviews in its own pane on that harness; without it the review runs in a host subagent on the host model, and a pane with the worker's settings is used only when the host has no subagents.
 - `researcher`: read-only; gathers code paths and Context7 docs before specs, triage or unfamiliar tickets.
-- `advisor`: opt-in. Q: "No Advisor" (default) or "Use one". No Advisor writes `roles.advisor.enabled` `false` and asks nothing more. Use one writes `true`, then Q for `roles.advisor.agent`: `claude` (template) first, then `codex`, `opencode`, `pi`; effort (Q); model (C, as above); `trigger_after_failures` (default 3, so it is consulted on failure 4); `max_post_advisor_retries` (default 2). Outside `herdr` a host subagent runs it on the host model; `agent`, model and effort are unused.
+- `advisor`: opt-in. Q: "No Advisor" (default) or "Use one". No Advisor writes `roles.advisor.enabled` `false` and asks nothing more. Use one writes `true`, then ask for `roles.advisor.agent`, model and effort using the discovered choices and caveats above; `trigger_after_failures` (default 3, so it is consulted on failure 4); `max_post_advisor_retries` (default 2). Outside `herdr`, only explicitly opted-in native overrides apply where the host supports them; Herdr role fields are unused.
 ## 4. Seven domains (`docs/rules.md`, one line each)
 
 Mostly C. `none` if a domain does not apply.
