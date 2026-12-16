@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import hashlib
+import math
 import os
 import re
 import stat
@@ -172,7 +173,8 @@ def _unique_tokens(value, *, maximum=128, item_limit=512):
 
 
 def _validated_request(request):
-    if not isinstance(request, dict) or set(request) != _REQUEST_KEYS or request.get("version") != 1:
+    if (not isinstance(request, dict) or set(request) != _REQUEST_KEYS
+            or type(request.get("version")) is not int or request["version"] != 1):
         raise ValueError("unsupported or non-minimal host request")
     if not isinstance(request.get("direction"), str) or request["direction"] not in _DIRECTIONS:
         raise ValueError("unsupported direction")
@@ -226,11 +228,11 @@ def host_request_digest(request):
     return hashlib.sha256(_validated_request(request)).hexdigest()
 
 
-def _unique_config_keys(pairs):
+def _unique_json_keys(pairs):
     result = {}
     for key, value in pairs:
         if key in result:
-            raise ValueError("duplicate configuration key")
+            raise ValueError("duplicate JSON key")
         result[key] = value
     return result
 
@@ -248,7 +250,7 @@ def _launch_config(authority):
             raise ValueError("authoritative config is not a regular file")
         with os.fdopen(config_fd, "r", encoding="utf-8") as stream:
             config_fd = None
-            config = json.load(stream, object_pairs_hook=_unique_config_keys)
+            config = json.load(stream, object_pairs_hook=_unique_json_keys)
         validate_config(config)
         return config
     except (OSError, ValueError, UnicodeError, TypeError, NotImplementedError) as exc:
@@ -345,7 +347,9 @@ def _check_report(request, snapshot, owner, *, automatic, phase="test"):
     if not isinstance(snapshot, Mapping) or not isinstance(snapshot.get("report"), Mapping):
         raise ValueError("host report missing")
     report = snapshot["report"]
-    if (snapshot.get("selection") != request["selection"] or report.get("scope") != _scope(request, phase=phase)
+    scope = report.get("scope")
+    if (not isinstance(scope, Mapping) or type(scope.get("owner_generation")) is not int
+            or snapshot.get("selection") != request["selection"] or scope != _scope(request, phase=phase)
             or report.get("coordinator_actor") != owner["owner"] or report.get("account") != request["account"]
             or report.get("policy_revision") != request["policy_revision"]
             or report.get("effective_model") != request["effective_identity"]["model"]
@@ -539,6 +543,16 @@ def launch_worker(authority, adapter, witness, request, reservation, selected, s
         if (set(acknowledgement) != {"status", "attempt_key", "handle"} or acknowledgement["status"] != "accepted"
                 or acknowledgement["attempt_key"] != submitted["attempt_key"] or not _token(acknowledgement["handle"])):
             raise ValueError("invalid acknowledgement")
+        handle = acknowledgement["handle"]
+        if not authority.mark_launch_progress(project, parent, operation, generation, digest, "accepted", handle=handle):
+            # A concurrent reconciliation may already have independently
+            # verified the same run. Anything else remains ambiguous.
+            recorded = _recovery_context(authority, submitted, reservation)
+            proof = recorded.get("proof")
+            if (not isinstance(proof, dict) or proof.get("handle") != handle
+                    or not (recorded["state"] == "pending" and proof.get("stage") == "accepted"
+                            or recorded["state"] == "completed" and recorded.get("outcome") == "completed")):
+                raise ValueError("accepted handle conflicts with protected history")
     except Exception:
         # Timeout, malformed output, revocation and unknown submission have the
         # same conservative outcome. Recovery performs lookup only.
@@ -551,8 +565,16 @@ def launch_worker(authority, adapter, witness, request, reservation, selected, s
 def _parse_reply(raw, maximum):
     if not isinstance(raw, bytes) or len(raw) > maximum:
         raise ValueError("structured output missing or too large")
+    def reject_constant(_value):
+        raise ValueError("non-JSON number")
+    def finite_float(value):
+        number = float(value)
+        if not math.isfinite(number):
+            raise ValueError("non-finite number")
+        return number
     try:
-        reply = json.loads(raw.decode("utf-8"))
+        reply = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_json_keys,
+                           parse_constant=reject_constant, parse_float=finite_float)
     except (UnicodeError, ValueError) as exc:
         raise ValueError("malformed structured output") from exc
     if not isinstance(reply, dict):
@@ -586,7 +608,9 @@ def _observation(witness, request, handle, *, phase="test"):
     _wire(observation)
     binding = {**_scope(request, phase=phase), "account": request["account"], "effective_identity": request["effective_identity"],
                "handle": handle}
-    if observation.get("source") != "independent" or observation.get("binding") != binding:
+    observed_binding = observation.get("binding")
+    if (observation.get("source") != "independent" or not isinstance(observed_binding, dict)
+            or type(observed_binding.get("owner_generation")) is not int or observed_binding != binding):
         raise ValueError("independent attempt binding is incomplete")
     return observation
 
@@ -600,7 +624,8 @@ def _result_payload(request, handle, result, observation, *, phase_request=None,
                 "recipient": request["recipient"], "handle": handle, "effective_identity": request["effective_identity"],
                 "checkout": request["checkout"], "base": request["base"], "phase": writer_phase}
     revision = result.get("revision")
-    if (any(result.get(key) != value for key, value in expected.items()) or not isinstance(revision, str)
+    if (type(result.get("version")) is not int or type(result.get("owner_generation")) is not int
+            or any(result.get(key) != value for key, value in expected.items()) or not isinstance(revision, str)
             or re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", revision) is None):
         raise ValueError("worker result identity, generation or revision differs")
     authorized_files = set(request["files"]) | set((phase_request or request)["files"])
@@ -680,6 +705,19 @@ def reconcile_worker(authority, adapter, witness, request, reservation, selected
     if operation["state"] == "prepared":
         return {"state": "hold", "reason": "launch was not submitted; reconcile the prepared reservation"}
     try:
+        proof = operation.get("proof")
+        pinned = None
+        if operation["state"] == "pending" and proof is not None:
+            if not isinstance(proof, dict) or proof.get("stage") != "accepted" or not _token(proof.get("handle")):
+                raise ValueError("automatic launch progress is unresolved")
+            pinned = proof["handle"]
+        elif operation["state"] == "completed" and operation.get("outcome") == "completed":
+            if not isinstance(proof, dict) or not _token(proof.get("handle")):
+                raise ValueError("completed launch has no verified handle")
+            pinned = proof["handle"]
+        if expected_handle is not None and (not _token(expected_handle) or pinned is not None and pinned != expected_handle):
+            raise ValueError("accepted handle conflicts with protected history")
+        expected_handle = pinned or expected_handle
         encoded = _validated_request(request)
         if hashlib.sha256(encoded).hexdigest() != operation["payload"].get("host_request_digest"):
             raise ValueError("lookup request changed since reservation")
@@ -695,6 +733,8 @@ def reconcile_worker(authority, adapter, witness, request, reservation, selected
                 raise ValueError("invalid empty lookup")
             if reply["status"] == "unknown":
                 return {"state": "hold", "reason": "attempt lookup is inconclusive"}
+            if expected_handle is not None:
+                return {"state": "hold", "reason": "lookup conflicts with the accepted acknowledgement"}
             observed = _observation(witness, phase_request, None, phase=writer_phase)
             if (observed.get("state") != "confirmed_absent" or observed.get("submission_invalidated") is not True
                     or not isinstance(observed.get("launch_proof"), dict) or not isinstance(observed.get("settlement_proof"), dict)
@@ -711,13 +751,14 @@ def reconcile_worker(authority, adapter, witness, request, reservation, selected
         if set(reply) != required or not _token(handle) or expected_handle is not None and handle != expected_handle:
             raise ValueError("lookup handle or output is inconsistent")
         observed = _observation(witness, phase_request, handle, phase=writer_phase)
-        if observed.get("state") != reply["status"] or not isinstance(observed.get("launch_proof"), dict):
+        launch_proof = observed.get("launch_proof")
+        if observed.get("state") != reply["status"] or not isinstance(launch_proof, dict) or launch_proof.get("handle") != handle:
             raise ValueError("host run is not independently observed")
         if operation["state"] == "completed" and operation.get("outcome") != "completed":
             raise ValueError("run conflicts with prior absence proof")
         if operation["state"] != "completed":
             authority.finish_operation(request["project"], request["parent"], reservation["operation_id"],
-                                       "completed", request["owner_generation"], proof=observed["launch_proof"])
+                                       "completed", request["owner_generation"], proof=launch_proof)
         if reply["status"] == "running":
             return {"state": "running", "attempt_key": request["attempt_key"], "handle": handle}
         proof = observed.get("settlement_proof")
@@ -770,6 +811,11 @@ def _handoff_record(authority, request, reservation):
             "claim_location": str(authority.authority_path), "request_digest": host_request_digest(request)}
 
 
+def _matches_handoff_record(record, expected):
+    return (isinstance(record, dict) and type(record.get("version")) is int
+            and type(record.get("owner_generation")) is int and record == expected)
+
+
 def prepare_supervised_handoff(authority, observer, request, reservation, selected, snapshot, *, tracker, launch_grant_id, work_grant_id):
     """Issue one named worker handoff while the original coordinator remains owner."""
     if request.get("transport") != "supervised":
@@ -808,7 +854,29 @@ def prepare_supervised_handoff(authority, observer, request, reservation, select
     _, frozen = _launch_request(authority, request, digest)
     record = _handoff_record(authority, frozen, reservation)
     _launch_request(authority, request, digest)
+    if not authority.mark_launch_progress(frozen["project"], frozen["parent"], operation,
+                                          frozen["owner_generation"], digest, "issued"):
+        return {"state": "hold", "reason": "handoff issuance is unresolved"}
     return {"state": "prepared", "record": record}
+
+
+def _finish_recorded_handoff_claim(authority, request, reservation, record):
+    claim = authority.load_event(request["project"], request["parent"], request["assignment"], request["attempt_key"],
+                                 "handoff-claim:" + request["attempt_key"])
+    if claim is None:
+        return False
+    event = claim.get("payload")
+    expected = {"kind": "handoff_claim", "ordinal": 1, "transfer_id": record["transfer_id"],
+                "recipient": request["recipient"], "request_digest": record["request_digest"],
+                "generation": request["owner_generation"]}
+    if (claim.get("generation") != request["owner_generation"] or not isinstance(event, dict)
+            or type(event.get("ordinal")) is not int or type(event.get("generation")) is not int
+            or set(event) != set(expected) | {"proof"} or any(event.get(key) != value for key, value in expected.items())
+            or not isinstance(event.get("proof"), dict) or not event["proof"]):
+        raise ValueError("recorded handoff claim differs from its reservation")
+    authority.finish_operation(request["project"], request["parent"], reservation["operation_id"], "completed",
+                               request["owner_generation"], proof=event["proof"])
+    return True
 
 
 def acknowledge_handoff(authority, observer, request, reservation, record, selected, snapshot, *, tracker, launch_grant_id, work_grant_id):
@@ -816,10 +884,17 @@ def acknowledge_handoff(authority, observer, request, reservation, record, selec
     if request.get("transport") != "supervised":
         raise ValueError("supervised handoff request required")
     operation = _recovery_context(authority, request, reservation)
-    if record != _handoff_record(authority, request, reservation) or operation["state"] not in ("pending", "completed"):
+    if (not _matches_handoff_record(record, _handoff_record(authority, request, reservation))
+            or operation["state"] not in ("pending", "completed")):
         raise ValueError("handoff record is stale or does not match its reservation")
     if operation["state"] == "completed":
+        if operation.get("outcome") != "completed":
+            raise ValueError("handoff was not acknowledged")
         return {"state": "already_consumed"}
+    if _finish_recorded_handoff_claim(authority, request, reservation, record):
+        return {"state": "already_consumed"}
+    if operation.get("proof") != {"stage": "issued", "handle": None}:
+        return {"state": "hold", "reason": "handoff claim is unresolved"}
     digest = reservation["launch_payload"]["host_request_digest"]
     _launch_request(authority, request, digest)
     owner = _check_context(authority, request, reservation, snapshot)
@@ -836,22 +911,30 @@ def acknowledge_handoff(authority, observer, request, reservation, record, selec
     _, frozen = _launch_request(authority, request, digest)
     expected_record = _handoff_record(authority, frozen, reservation)
     checked_record = json.loads(_wire(record).decode("utf-8"))
-    if checked_record != expected_record:
+    if not _matches_handoff_record(checked_record, expected_record):
         raise ValueError("handoff record changed before claim")
     _launch_request(authority, request, digest)
-    acknowledgement = observer.acknowledge(checked_record)
+    if not authority.mark_launch_progress(frozen["project"], frozen["parent"], reservation["operation_id"],
+                                          frozen["owner_generation"], digest, "claiming"):
+        if _finish_recorded_handoff_claim(authority, frozen, reservation, expected_record):
+            return {"state": "already_consumed"}
+        return {"state": "hold", "reason": "handoff claim is unresolved"}
+    try:
+        acknowledgement = observer.acknowledge(json.loads(_wire(checked_record).decode("utf-8")))
+    except Exception:
+        return {"state": "hold", "reason": "handoff acknowledgement is unconfirmed"}
     if (not isinstance(acknowledgement, dict) or acknowledgement.get("source") != "independent"
-            or acknowledgement.get("recipient") != request["recipient"] or acknowledgement.get("transfer_id") != record["transfer_id"]
+            or acknowledgement.get("recipient") != frozen["recipient"] or acknowledgement.get("transfer_id") != expected_record["transfer_id"]
             or not isinstance(acknowledgement.get("proof"), dict) or not acknowledgement["proof"]):
-        raise ValueError("recipient claim is unverified")
-    event = {"kind": "handoff_claim", "ordinal": 1, "transfer_id": record["transfer_id"],
-             "recipient": request["recipient"], "request_digest": record["request_digest"],
-             "generation": request["owner_generation"], "proof": acknowledgement["proof"]}
-    receipt = authority.record_event(request["project"], request["assignment"], request["attempt_key"],
-                                     "handoff-claim:" + request["attempt_key"], event, request["owner_generation"])
+        return {"state": "hold", "reason": "recipient claim is unverified"}
+    event = {"kind": "handoff_claim", "ordinal": 1, "transfer_id": expected_record["transfer_id"],
+             "recipient": frozen["recipient"], "request_digest": expected_record["request_digest"],
+             "generation": frozen["owner_generation"], "proof": acknowledgement["proof"]}
+    receipt = authority.record_event(frozen["project"], frozen["assignment"], frozen["attempt_key"],
+                                     "handoff-claim:" + frozen["attempt_key"], event, frozen["owner_generation"])
     if operation["state"] != "completed":
-        authority.finish_operation(request["project"], request["parent"], reservation["operation_id"], "completed",
-                                   request["owner_generation"], proof=acknowledgement["proof"])
+        authority.finish_operation(frozen["project"], frozen["parent"], reservation["operation_id"], "completed",
+                                   frozen["owner_generation"], proof=acknowledgement["proof"])
     return {"state": "claimed" if receipt["state"] == "recorded" else "already_consumed"}
 
 
@@ -861,7 +944,7 @@ def finish_handoff(authority, observer, request, reservation, record, selected, 
     if request.get("transport") != "supervised":
         raise ValueError("supervised handoff request required")
     operation = _recovery_context(authority, request, reservation)
-    if (record != _handoff_record(authority, request, reservation) or operation["state"] != "completed"
+    if (not _matches_handoff_record(record, _handoff_record(authority, request, reservation)) or operation["state"] != "completed"
             or operation.get("outcome") != "completed"):
         raise ValueError("acknowledged handoff required")
     claim = authority.load_event(request["project"], request["parent"], request["assignment"], request["attempt_key"],

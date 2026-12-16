@@ -768,8 +768,10 @@ def publish_approved_assignment(authority: Authority, tracker: Any, parent: str,
         try:
             def lookup(number: int) -> str | None:
                 return authority.lookup_local_ref(project, parent, str(number))
-            return (_masked_issue_body(issue).splitlines().count(marker) == 1
-                    and _masked_issue_body(issue).splitlines().count(f"<!-- bong-v10-assignment: {local_ref} -->") == 1
+            lines = _masked_issue_body(issue).splitlines()
+            return ([line for line in lines if line.startswith("<!-- bong-operation:")] == [marker]
+                    and [line for line in lines if line.startswith("<!-- bong-v10-assignment:")]
+                    == [f"<!-- bong-v10-assignment: {local_ref} -->"]
                     and _extract_parent_from_issue(issue) == int(parent) and _issue_state(issue) == "open"
                     and not compare_approved_intent(approved, issue, lookup, expected_state=state))
         except (KeyError, TypeError, ValueError):
@@ -3192,9 +3194,103 @@ def proposal_request(parent: str, proposal: dict[str, Any], acceptance: dict[str
     if (any(not isinstance(proposal[key], str) or not proposal[key].strip() for key in ("head", "base", "destination", "title", "body"))
             or type(proposal["draft"]) is not bool or not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", operation_id or "")):
         raise ValueError("invalid proposal details or operation identity")
+    if re.search(r"(?m)^<!-- bong-", "\n".join(_masked_lines(proposal["body"].splitlines()))):
+        raise ValueError("proposal contains reserved operation metadata")
     return {"parent": int(validate_id(parent)), **proposal,
-            "body": proposal["body"].rstrip() + f"\n\n<!-- bong-operation: {operation_id} -->\n",
+            "body": proposal["body"].rstrip() + f"\n\n<!-- bong-parent: {validate_id(parent)} -->\n<!-- bong-operation: {operation_id} -->\n",
             "acceptance": dict(acceptance)}
+
+
+def github_creation_readback(repo: str, kind: str, payload: dict[str, Any], operation_id: str,
+                             get_json: Callable[[str], Any]) -> dict[str, Any]:
+    """Read all GitHub creation candidates, failing closed on incomplete evidence."""
+    incomplete = {"complete": False, "matches": []}
+    if not isinstance(repo, str) or not isinstance(payload, dict) or kind not in {"create-parent", "create-proposal"}:
+        return incomplete
+    match = re.fullmatch(r"(?:https://)?github\.com/([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))/([A-Za-z0-9_.-]+)", repo)
+    if not match or match.group(2) in {".", ".."} or not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", operation_id or ""):
+        return incomplete
+    name = "/".join(match.groups())
+    root = "/repos/" + name
+    endpoint = "issues" if kind == "create-parent" else "pulls"
+    marker = f"<!-- bong-operation: {operation_id} -->"
+    try:
+        candidates = []
+        for page in range(1, 1001):
+            items = get_json(f"{root}/{endpoint}?state=all&sort=created&direction=asc&per_page=100&page={page}")
+            if not isinstance(items, list) or len(items) > 100:
+                return incomplete
+            for item in items:
+                if not isinstance(item, dict) or "body" not in item or not isinstance(item["body"], (str, type(None))):
+                    return incomplete
+                if endpoint == "issues" and "pull_request" in item:
+                    continue
+                if marker in (item.get("body") or "").splitlines():
+                    candidates.append(item)
+            if len(items) < 100:
+                break
+        else:
+            return incomplete
+        if not candidates:
+            return incomplete
+        if len(candidates) != 1:
+            return {"complete": True, "matches": [{} for _ in candidates]}
+        item = candidates[0]
+        number, ident = item.get("number"), item.get("id")
+        if type(number) is not int or number < 1 or type(ident) is not int or ident < 1:
+            return incomplete
+        detail = get_json(f"{root}/{endpoint}/{number}")
+        if (not isinstance(detail, dict) or type(detail.get("id")) is not int or type(detail.get("number")) is not int
+                or detail.get("id") != ident or detail.get("number") != number
+                or detail.get("body") != item.get("body") or detail.get("title") != item.get("title")
+                or detail.get("state") != item.get("state") or detail.get("state") != "open"
+                or detail.get("title") != payload.get("title") or detail.get("body") != payload.get("body")
+                or [line for line in (detail.get("body") or "").splitlines()
+                    if line.startswith("<!-- bong-operation:")] != [marker]):
+            return incomplete
+        if kind == "create-parent":
+            if "pull_request" in detail or detail.get("repository_url") != "https://api.github.com/repos/" + name:
+                return incomplete
+            return {"complete": True, "matches": [detail]}
+        head, base = detail.get("head"), detail.get("base")
+        if detail.get("draft") != item.get("draft"):
+            return incomplete
+        if not isinstance(head, dict) or not isinstance(base, dict):
+            return incomplete
+        for side, listed in ((head, item.get("head")), (base, item.get("base"))):
+            if (not isinstance(listed, dict) or not isinstance(side.get("repo"), dict)
+                    or not isinstance(listed.get("repo"), dict)
+                    or type(side["repo"].get("id")) is not int or side["repo"]["id"] < 1
+                    or type(listed["repo"].get("id")) is not int
+                    or side["repo"]["id"] != listed["repo"]["id"]
+                    or side["repo"].get("full_name") != name or listed["repo"].get("full_name") != name
+                    or side.get("ref") != listed.get("ref") or side.get("sha") != listed.get("sha")):
+                return incomplete
+            ref, sha = side.get("ref"), side.get("sha")
+            if (not isinstance(ref, str) or not ref or any(part in {"", ".", ".."} or part.startswith(".") or part.endswith(".") or part.endswith(".lock") for part in ref.split("/"))
+                    or ".." in ref or "@{" in ref or re.search(r"[\x00-\x20\x7f~^:?*\[\\]", ref)
+                    or not isinstance(sha, str) or not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", sha)):
+                return incomplete
+            observed_ref = get_json(f"{root}/git/ref/heads/{quote(ref, safe='/')}")
+            if (not isinstance(observed_ref, dict) or observed_ref.get("ref") != "refs/heads/" + ref
+                    or not isinstance(observed_ref.get("object"), dict)
+                    or observed_ref["object"].get("type") != "commit" or observed_ref["object"].get("sha") != sha):
+                return incomplete
+        parent = payload.get("parent")
+        if (type(parent) is not int or parent < 1
+                or [line for line in detail["body"].splitlines() if line.startswith("<!-- bong-")]
+                != [f"<!-- bong-parent: {parent} -->", marker]
+                or head.get("sha") != payload.get("head") or base.get("sha") != payload.get("base")
+                or base.get("ref") != payload.get("destination") or type(detail.get("draft")) is not bool
+                or detail.get("draft") != payload.get("draft")
+                or detail.get("html_url") != f"https://github.com/{name}/pull/{number}"):
+            return incomplete
+        return {"complete": True, "matches": [{"parent": parent, "head": head["sha"], "base": base["sha"],
+                "destination": base["ref"], "title": detail["title"], "body": detail["body"],
+                "draft": detail["draft"], "url": detail["html_url"]}]}
+    except Exception:
+        # A provider or transport failure cannot establish a complete readback.
+        return incomplete
 
 
 def publish_accepted_proposal(authority: Authority, tracker: Any, parent: str, proposal: dict[str, Any],

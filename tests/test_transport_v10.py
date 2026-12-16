@@ -18,7 +18,7 @@ import helpers  # noqa: F401
 import bong_flow
 from bong_authority import Authority, AuthorityError, effect_fingerprint, intent_set_fingerprint, policy_fingerprint, work_fingerprint
 from bong_contract import canonical_intent, fingerprint
-from bong_hosts import (_fresh_tracker, acknowledge_handoff, finish_handoff, host_request_digest, launch_worker,
+from bong_hosts import (_fresh_tracker, _parse_reply, acknowledge_handoff, finish_handoff, host_request_digest, launch_worker,
                         prepare_supervised_handoff, reconcile_worker)
 from test_decisions import role
 
@@ -317,6 +317,11 @@ class TestTransport(unittest.TestCase):
 
     def launch_state(self):
         return self.auth.load_operation("project", "1", self.reservation["operation_id"])["state"]
+
+    def reopen_authority(self):
+        self.auth = Authority.open_existing(self.repo, authority_path=self.auth.authority_path,
+            verify_boundary=lambda *args: True, verify_actor=lambda *args: True, actor_id="owner",
+            effect_marker=lambda *args: True, verify_settlement=self.ledger.verify)
 
     def test_exact_timeout_uses_authoritative_project_not_worker_checkout(self):
         self.prepare()
@@ -670,6 +675,18 @@ class TestTransport(unittest.TestCase):
             self.launch()
         self.assertEqual(self.ledger.submissions, 0)
 
+    def test_report_scope_generation_must_be_an_integer(self):
+        self.prepare()
+        for value in (True, 1.0):
+            def change(report, _count):
+                report["report"]["scope"]["owner_generation"] = value
+            self.adapter.change = change
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                self.launch()
+            self.assertEqual(self.launch_state(), "prepared")
+        self.adapter.change = None
+        self.assertEqual(self.launch()["state"], "running")
+
     def test_independent_readiness_holds_are_not_cleared_by_tracker_refresh(self):
         self.prepare()
         for field, value in (("hold", True), ("ready", False), ("dependencies_resolved", False),
@@ -708,6 +725,122 @@ class TestTransport(unittest.TestCase):
         self.assertEqual(self.launch()["state"], "hold")
         self.assertEqual(self.recover()["state"], "running")
         self.assertEqual(self.launch()["state"], "running")
+        self.assertEqual(self.ledger.submissions, 1)
+
+    def test_structured_reply_rejects_ambiguous_or_non_json_values(self):
+        for raw in (b'{"status":"rejected","status":"accepted"}',
+                    b'{"result":{"handle":"wrong","handle":"run-1"}}',
+                    b'{"value":NaN}', b'{"value":Infinity}', b'{"value":-Infinity}', b'{"value":1e999}'):
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                _parse_reply(raw, 16384)
+
+    def test_duplicate_acknowledgement_is_recovered_without_a_second_submission(self):
+        self.prepare()
+        submit = self.adapter.submit
+        def ambiguous_acknowledgement(*args, **kwargs):
+            submit(*args, **kwargs)
+            return b'{"status":"rejected","status":"accepted","attempt_key":"attempt","handle":"run-1"}'
+        self.adapter.submit = ambiguous_acknowledgement
+        self.assertEqual(self.launch()["state"], "hold")
+        self.assertEqual(self.launch_state(), "pending")
+        self.assertEqual(self.recover()["state"], "running")
+        self.assertEqual(self.ledger.submissions, 1)
+
+    def test_duplicate_nested_lookup_result_is_not_accepted(self):
+        self.prepare()
+        self.assertEqual(self.launch()["state"], "running")
+        self.stop()
+        lookup = self.adapter.lookup
+        def ambiguous_result(*args, **kwargs):
+            return lookup(*args, **kwargs).replace(
+                b'"model": "provider/worker"',
+                b'"model": "provider/other", "model": "provider/worker"',
+            )
+        self.adapter.lookup = ambiguous_result
+        self.assertEqual(self.recover()["state"], "hold")
+        self.assertIsNone(self.auth.load_event("project", "1", "2", "attempt", "host-result:attempt"))
+        self.adapter.lookup = lookup
+        self.assertEqual(self.recover()["state"], "result_recorded")
+        self.assertEqual(self.ledger.submissions, 1)
+
+    def test_accepted_acknowledgement_conflicting_with_absence_holds(self):
+        self.prepare()
+        submit = self.adapter.submit
+        def contradictory_submission(*args, **kwargs):
+            acknowledgement = submit(*args, **kwargs)
+            self.ledger.state, self.ledger.invalidated = "not_found", True
+            return acknowledgement
+        self.adapter.submit = contradictory_submission
+        self.assertEqual(self.launch()["state"], "hold")
+        self.assertEqual(self.launch_state(), "pending")
+        operation = self.auth.load_operation("project", "1", self.reservation["operation_id"])
+        self.assertEqual(operation["proof"], {"stage": "accepted", "handle": "run-1"})
+        self.reopen_authority()
+        self.assertEqual(self.recover()["state"], "hold")
+        self.assertEqual(self.launch()["state"], "hold")
+        self.ledger.state, self.ledger.invalidated = "running", False
+        self.assertEqual(self.recover()["state"], "running")
+        self.assertEqual(self.ledger.submissions, 1)
+
+    def test_recovery_rejects_handle_changes_after_acceptance_and_completion(self):
+        self.prepare()
+        lookup = self.adapter.lookup
+        self.adapter.lookup = lambda *args, **kwargs: b'{"status":"unknown","attempt_key":"attempt"}'
+        self.assertEqual(self.launch()["state"], "hold")
+        self.reopen_authority()
+        self.adapter.lookup = lookup
+        self.ledger.handle = "different-run"
+        self.assertEqual(self.recover()["state"], "hold")
+        self.ledger.handle = "run-1"
+        self.assertEqual(self.recover()["state"], "running")
+        self.reopen_authority()
+        self.ledger.handle = "different-run"
+        self.assertEqual(self.recover()["state"], "hold")
+        self.ledger.handle = "run-1"
+        self.assertEqual(self.recover()["state"], "running")
+        self.assertEqual(self.ledger.submissions, 1)
+
+    def test_completed_launch_without_verified_handle_cannot_resume(self):
+        self.prepare()
+        self.assertEqual(self.launch()["state"], "running")
+        load_operation = self.auth.load_operation
+        def legacy_completion(*args, **kwargs):
+            result = load_operation(*args, **kwargs)
+            result["proof"].pop("handle", None)
+            return result
+        with mock.patch.object(self.auth, "load_operation", side_effect=legacy_completion):
+            self.assertEqual(self.recover()["state"], "hold")
+        self.assertEqual(self.ledger.submissions, 1)
+
+    def test_independent_binding_generation_must_be_an_integer(self):
+        self.prepare()
+        self.assertEqual(self.launch()["state"], "running")
+        observe = self.witness.observe_attempt
+        for value in (True, 1.0):
+            def malformed_binding(*args, **kwargs):
+                result = observe(*args, **kwargs)
+                result["binding"]["owner_generation"] = value
+                return result
+            self.witness.observe_attempt = malformed_binding
+            with self.subTest(value=value):
+                self.assertEqual(self.recover()["state"], "hold")
+        self.witness.observe_attempt = observe
+        self.assertEqual(self.recover()["state"], "running")
+
+    def test_result_version_and_generation_must_be_integers(self):
+        self.prepare()
+        self.assertEqual(self.launch()["state"], "running")
+        self.stop()
+        result = self.ledger.result
+        assert result is not None
+        for field in ("version", "owner_generation"):
+            for value in (True, 1.0):
+                result[field] = value
+                with self.subTest(field=field, value=value):
+                    self.assertEqual(self.recover()["state"], "hold")
+                    self.assertIsNone(self.auth.load_event("project", "1", "2", "attempt", "host-result:attempt"))
+                result[field] = 1
+        self.assertEqual(self.recover()["state"], "result_recorded")
         self.assertEqual(self.ledger.submissions, 1)
 
     def test_oversized_lookup_and_out_of_scope_return_hold(self):
@@ -865,6 +998,87 @@ class TestTransport(unittest.TestCase):
         self.assertEqual(result["state"], "result_recorded")
         self.assertEqual(self.ledger.submissions, 0)
 
+    def test_interrupted_supervised_claim_recovers_recorded_proof_without_reacknowledging(self):
+        self.prepare(transport="supervised")
+        issued = prepare_supervised_handoff(self.auth, self.witness, self.request, self.reservation, self.selected,
+            self.snapshot, tracker=self.tracker, launch_grant_id="launch-grant", work_grant_id="test-grant")
+        args = (self.auth, self.witness, self.request, self.reservation, issued["record"], self.selected, self.snapshot)
+        with mock.patch.object(self.auth, "finish_operation", side_effect=OSError("interrupted after claim")):
+            with self.assertRaises(OSError):
+                acknowledge_handoff(*args, tracker=self.tracker, launch_grant_id="launch-grant", work_grant_id="test-grant")
+        self.assertEqual(self.launch_state(), "pending")
+        self.assertEqual(self.witness.acknowledgements, 1)
+        with mock.patch.object(self.witness, "acknowledge", side_effect=AssertionError("must not claim again")):
+            recovered = acknowledge_handoff(*args, tracker=self.tracker, launch_grant_id="launch-grant", work_grant_id="test-grant")
+        self.assertEqual(recovered["state"], "already_consumed")
+        self.assertEqual(self.launch_state(), "completed")
+        self.assertEqual(self.witness.acknowledgements, 1)
+
+    def test_lost_supervised_claim_response_holds_replays_after_restart(self):
+        self.prepare(transport="supervised")
+        issued = prepare_supervised_handoff(self.auth, self.witness, self.request, self.reservation, self.selected,
+            self.snapshot, tracker=self.tracker, launch_grant_id="launch-grant", work_grant_id="test-grant")
+        acknowledge = self.witness.acknowledge
+        def response_lost(record):
+            acknowledge(record)
+            raise TimeoutError("claim may have succeeded")
+        self.witness.acknowledge = response_lost
+        args = (self.auth, self.witness, self.request, self.reservation, issued["record"], self.selected, self.snapshot)
+        self.assertEqual(acknowledge_handoff(*args, tracker=self.tracker, launch_grant_id="launch-grant",
+                                             work_grant_id="test-grant")["state"], "hold")
+        operation = self.auth.load_operation("project", "1", self.reservation["operation_id"])
+        self.assertEqual(operation["proof"], {"stage": "claiming", "handle": None})
+        self.reopen_authority()
+        args = (self.auth, self.witness, self.request, self.reservation, issued["record"], self.selected, self.snapshot)
+        with mock.patch.object(self.witness, "acknowledge", side_effect=AssertionError("must not claim again")):
+            self.assertEqual(acknowledge_handoff(*args, tracker=self.tracker, launch_grant_id="launch-grant",
+                                                 work_grant_id="test-grant")["state"], "hold")
+        self.assertEqual(self.witness.acknowledgements, 1)
+
+    def test_supervised_record_version_and_generation_must_be_integers(self):
+        self.prepare(transport="supervised")
+        issued = prepare_supervised_handoff(self.auth, self.witness, self.request, self.reservation, self.selected,
+            self.snapshot, tracker=self.tracker, launch_grant_id="launch-grant", work_grant_id="test-grant")
+        for field in ("version", "owner_generation"):
+            for value in (True, 1.0):
+                record = copy.deepcopy(issued["record"])
+                record[field] = value
+                args = (self.auth, self.witness, self.request, self.reservation, record, self.selected, self.snapshot)
+                with self.subTest(field=field, value=value), self.assertRaises(ValueError):
+                    acknowledge_handoff(*args, tracker=self.tracker, launch_grant_id="launch-grant", work_grant_id="test-grant")
+                self.assertEqual(self.witness.acknowledgements, 0)
+        args = (self.auth, self.witness, self.request, self.reservation, issued["record"], self.selected, self.snapshot)
+        self.assertEqual(acknowledge_handoff(*args, tracker=self.tracker, launch_grant_id="launch-grant",
+                                             work_grant_id="test-grant")["state"], "claimed")
+
+    def test_concurrent_supervised_claims_acknowledge_only_once(self):
+        self.prepare(transport="supervised")
+        issued = prepare_supervised_handoff(self.auth, self.witness, self.request, self.reservation, self.selected,
+            self.snapshot, tracker=self.tracker, launch_grant_id="launch-grant", work_grant_id="test-grant")
+        args = (self.auth, self.witness, self.request, self.reservation, issued["record"], self.selected, self.snapshot)
+        entered, release = threading.Event(), threading.Event()
+        acknowledge = self.witness.acknowledge
+        def pause_acknowledgement(record):
+            entered.set()
+            release.wait(5)
+            return acknowledge(record)
+        self.witness.acknowledge = pause_acknowledgement
+        outcomes = []
+        def claim():
+            outcomes.append(acknowledge_handoff(*args, tracker=self.tracker, launch_grant_id="launch-grant",
+                                                work_grant_id="test-grant"))
+        first = threading.Thread(target=claim)
+        first.start()
+        self.assertTrue(entered.wait(5))
+        try:
+            claim()
+        finally:
+            release.set()
+            first.join(5)
+        self.assertFalse(first.is_alive())
+        self.assertEqual(sorted(outcome["state"] for outcome in outcomes), ["claimed", "hold"])
+        self.assertEqual(self.witness.acknowledgements, 1)
+
     def test_request_refuses_project_launcher_and_unbounded_input(self):
         self.prepare()
         for field, value in (("launcher", "/tmp/project-program"), ("environment", {"TOKEN": "secret"})):
@@ -876,3 +1090,10 @@ class TestTransport(unittest.TestCase):
         altered_timeout["limits"]["timeout_seconds"] = 100000
         with self.assertRaises(ValueError):
             host_request_digest(altered_timeout)
+
+        for field in ("version", "owner_generation"):
+            for value in (True, 1.0):
+                altered = copy.deepcopy(dict(self.request))
+                altered[field] = value
+                with self.subTest(field=field, value=value), self.assertRaises(ValueError):
+                    host_request_digest(altered)

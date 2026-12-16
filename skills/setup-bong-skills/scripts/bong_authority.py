@@ -544,11 +544,58 @@ class Authority:
                 return {"state": "new", "operation_id": operation_id}
             if kind == "launch":
                 raise AuthorityError("launch must have an atomic reservation")
+            if kind in ("create-parent", "create-assignment", "create-proposal"):
+                def identity(value):
+                    if kind == "create-parent":
+                        return parent
+                    if kind == "create-proposal":
+                        keys = ("head", "base", "destination")
+                        if not isinstance(value, dict) or any(not _text(value.get(key)) for key in keys):
+                            raise AuthorityError("canonical proposal identity is required")
+                        return tuple(value[key] for key in keys)
+                    body = value.get("body") if isinstance(value, dict) else None
+                    marker = re.search(r"(?m)^<!-- bong-v10-assignment: ([A-Za-z0-9._-]+) -->\n<!-- bong-operation: [A-Za-z0-9._-]+ -->\n?\Z", body) if isinstance(body, str) else None
+                    if marker is None:
+                        raise AuthorityError("canonical assignment marker is required")
+                    return marker.group(1)
+
+                target = identity(payload)
+                previous = db.execute("SELECT payload,state,outcome FROM operations WHERE project=? AND parent=? AND kind=?",
+                                      (project_id, parent, kind)).fetchall()
+                for prior in previous:
+                    if kind == "create-proposal" and prior["state"] == "pending":
+                        raise AuthorityError("another proposal create is pending reconciliation")
+                    if prior["state"] == "completed" and prior["outcome"] == "confirmed_absent":
+                        continue
+                    if identity(json.loads(prior["payload"])) == target:
+                        raise AuthorityError("create identity already has a protected operation")
             fingerprint = effect_fingerprint(project_id, parent, operation_id, kind, payload)
             self._grant(db, project_id, parent, grant_id, "effect", fingerprint)
             db.execute("INSERT INTO operations VALUES (?,?,?,?,?,?,?,?,?,?)", (project_id, parent, operation_id, kind,
                        encoded, payload_hash, owner_generation, "pending", None, None))
             return {"state": "new", "operation_id": operation_id}
+
+    def mark_launch_progress(self, project_id, parent, operation_id, owner_generation, request_digest, stage, *, handle=None):
+        """Atomically fence irreversible launch submission and observer claims."""
+        self._project(project_id)
+        _require_texts(parent, operation_id, request_digest)
+        with self._transaction(owner_generation) as db:
+            parent = self._parent(db, project_id, parent)
+            row = db.execute("SELECT kind,payload,generation,state,proof FROM operations WHERE project=? AND parent=? AND operation_id=?",
+                             (project_id, parent, operation_id)).fetchone()
+            if (row is None or row["kind"] != "launch" or row["state"] != "pending"
+                    or row["generation"] != owner_generation
+                    or json.loads(row["payload"]).get("host_request_digest") != request_digest):
+                return False
+            previous = json.loads(row["proof"]) if row["proof"] is not None else None
+            allowed = ((previous is None and stage == "accepted" and _text(handle))
+                       or (previous is None and stage == "issued" and handle is None)
+                       or (previous == {"stage": "issued", "handle": None} and stage == "claiming" and handle is None))
+            if not allowed:
+                return False
+            db.execute("UPDATE operations SET proof=? WHERE project=? AND parent=? AND operation_id=?",
+                       (_json({"stage": stage, "handle": handle}), project_id, parent, operation_id))
+            return True
 
     def require_effect(self, project_id, parent, operation_id, kind, payload, owner_generation, *, grant_id,
                        decision_snapshot=None, work_grant_id=None):
@@ -649,6 +696,13 @@ class Authority:
                 if row["outcome"] != outcome or row["proof"] != _json(proof):
                     raise AuthorityError("settlement conflicts with protected history")
                 return {"state": "completed", "operation_id": operation_id}
+            if row["kind"] == "launch" and row["proof"] is not None:
+                progress = json.loads(row["proof"])
+                if isinstance(progress, dict) and progress.get("stage") == "accepted":
+                    if outcome != "completed" or proof.get("handle") != progress.get("handle"):
+                        raise AuthorityError("settlement must preserve the accepted launch handle")
+                if isinstance(progress, dict) and progress.get("stage") == "issued" and outcome == "completed":
+                    raise AuthorityError("issued launch must be claimed before positive settlement")
             if not callable(self._settlement_verifier) or self._settlement_verifier(dict(row), outcome, proof) is not True:
                 raise AuthorityError("independent settlement is unverified")
             db.execute("UPDATE operations SET state='completed',outcome=?,proof=? WHERE project=? AND parent=? AND operation_id=?", (outcome, _json(proof), project_id, parent, operation_id))

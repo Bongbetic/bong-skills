@@ -229,6 +229,25 @@ class ProtectedTrackerTests(unittest.TestCase):
         self.assertEqual(out["ticket"], 101)
         self.assertEqual(len(self.tracker.effects), 1)
 
+    def test_interrupted_assignment_rejects_other_operation_marker(self):
+        item = ticket()
+        self.approve_intents("1", [item])
+        request = bong_tracker.publication_request("1", item, {}, "op1")
+        grant = self.grant("1", "op1", "create-assignment", request)
+        self.tracker.raise_after_submit = True
+        with self.assertRaises(ConnectionError):
+            bong_tracker.publish_approved_assignment(self.authority, self.tracker, "1", item, {}, "intent-approval", grant, "op1", SPEC_REVISION)
+        self.tracker.results["op1"]["matches"][0]["body"] += "\n<!-- bong-operation: other -->\n"
+        with self.assertRaises(RuntimeError):
+            bong_tracker.publish_approved_assignment(self.authority, self.tracker, "1", item, {}, "intent-approval", grant, "op1", SPEC_REVISION)
+        self.assertEqual(len(self.tracker.effects), 1)
+
+    def test_proposal_body_rejects_reserved_operation_marker(self):
+        proposal = {"head": "h", "base": "b", "destination": "d", "title": "t",
+                    "body": "Review\n<!-- bong-operation: other -->", "draft": True}
+        with self.assertRaises(ValueError):
+            bong_tracker.proposal_request("1", proposal, {}, "op1")
+
     def test_absent_or_duplicate_readback_holds_without_retry(self):
         item = ticket()
         self.approve_intents("1", [item])
@@ -758,3 +777,68 @@ class ProtectedPublicationTests(unittest.TestCase):
                 bong_tracker.publish_accepted_proposal(fixture.auth, tracker, "1", proposal, receipt,
                                                        fixture.verify, "proposal", "proposal-grant")
             self.assertEqual(tracker.effects, [])
+
+class GitHubCreationReadbackTests(unittest.TestCase):
+    def test_parent_pages_exclude_pull_requests_and_check_detail(self):
+        payload = {"title": "Spec", "body": "Scope\n\n<!-- bong-operation: op -->\n"}
+        issue = {"id": 4, "number": 7, "title": "Spec", "body": payload["body"],
+                 "state": "open", "repository_url": "https://api.github.com/repos/acme/repo"}
+        paths = {"/repos/acme/repo/issues?state=all&sort=created&direction=asc&per_page=100&page=1": [issue, {**issue, "pull_request": {}}],
+                 "/repos/acme/repo/issues/7": issue}
+        result = bong_tracker.github_creation_readback("github.com/acme/repo", "create-parent", payload, "op", paths.__getitem__)
+        self.assertTrue(result["complete"])
+        self.assertEqual(result["matches"][0]["number"], 7)
+        paths["/repos/acme/repo/issues/7"] = {**issue, "id": 5}
+        self.assertFalse(bong_tracker.github_creation_readback("github.com/acme/repo", "create-parent", payload, "op", paths.__getitem__)["complete"])
+
+    def test_proposal_checks_refs_and_duplicate_candidates(self):
+        proposal = {"head": "a" * 40, "base": "b" * 40, "destination": "main", "title": "Review", "body": "Review it", "draft": True}
+        payload = bong_tracker.proposal_request("1", proposal, {}, "op")
+        repo = {"id": 42, "full_name": "acme/repo"}
+        pr = {"id": 8, "number": 9, "html_url": "https://github.com/acme/repo/pull/9", "title": "Review", "body": payload["body"], "draft": True, "state": "open", "head": {"sha": proposal["head"], "ref": "feature", "repo": repo}, "base": {"sha": proposal["base"], "ref": "main", "repo": repo}}
+        paths = {"/repos/acme/repo/pulls?state=all&sort=created&direction=asc&per_page=100&page=1": [pr], "/repos/acme/repo/pulls/9": pr,
+                 "/repos/acme/repo/git/ref/heads/feature": {"ref": "refs/heads/feature", "object": {"type": "commit", "sha": proposal["head"]}},
+                 "/repos/acme/repo/git/ref/heads/main": {"ref": "refs/heads/main", "object": {"type": "commit", "sha": proposal["base"]}}}
+        def read():
+            return bong_tracker.github_creation_readback("https://github.com/acme/repo", "create-proposal", payload, "op", paths.__getitem__)
+        self.assertEqual(read()["matches"][0]["parent"], 1)
+        detail_path = "/repos/acme/repo/pulls/9"
+        paths[detail_path] = {**pr, "head": {**pr["head"], "repo": {**repo, "updated_at": "later"}}}
+        self.assertEqual(read()["matches"][0]["parent"], 1)
+        paths[detail_path] = pr
+        listing = "/repos/acme/repo/pulls?state=all&sort=created&direction=asc&per_page=100&page=1"
+        paths[listing] = []
+        self.assertFalse(read()["complete"])
+        paths[listing] = [pr]
+        detail = "/repos/acme/repo/pulls/9"
+        for bad_head in ({**pr["head"], "sha": ""}, {**pr["head"], "ref": "../main"},
+                         {**pr["head"], "sha": "c" * 40}):
+            paths[detail] = {**pr, "head": bad_head}
+            self.assertFalse(read()["complete"])
+        paths[detail] = pr
+        ref = "/repos/acme/repo/git/ref/heads/feature"
+        saved_ref = paths[ref]
+        paths[ref] = {"ref": "refs/heads/other", "object": {"type": "commit", "sha": proposal["head"]}}
+        self.assertFalse(read()["complete"])
+        paths[ref] = saved_ref
+        paths["/repos/acme/repo/git/ref/heads/main"] = {"object": {"sha": "c" * 40}}
+        self.assertFalse(read()["complete"])
+        paths["/repos/acme/repo/pulls?state=all&sort=created&direction=asc&per_page=100&page=1"] = [pr, {**pr, "number": 10}]
+        self.assertEqual(len(read()["matches"]), 2)
+
+    def test_parent_rejects_partial_or_conflicting_marker_evidence(self):
+        payload = {"title": "Spec", "body": "<!-- bong-operation: op -->\n"}
+        issue = {"id": 4, "number": 7, "title": "Spec", "body": payload["body"],
+                 "state": "open", "repository_url": "https://api.github.com/repos/acme/repo"}
+        listing = "/repos/acme/repo/issues?state=all&sort=created&direction=asc&per_page=100&page=1"
+        detail = "/repos/acme/repo/issues/7"
+        paths = {listing: [issue], detail: issue}
+        def read():
+            return bong_tracker.github_creation_readback("github.com/acme/repo", "create-parent", payload, "op", paths.__getitem__)
+        paths[listing] = [{k: v for k, v in issue.items() if k != "body"}]
+        self.assertFalse(read()["complete"])
+        paths[listing] = [issue]
+        paths[detail] = {**issue, "id": True}
+        self.assertFalse(read()["complete"])
+        paths[detail] = {**issue, "body": payload["body"] + "<!-- bong-operation: other -->\n"}
+        self.assertFalse(read()["complete"])

@@ -70,6 +70,84 @@ class TestProtectedAuthority(unittest.TestCase):
             self.auth.require_effect(*args, grant_id="grant-1")
         self.assertEqual(self.auth.begin_operation(*args, grant_id="grant-1")["state"], "pending")
 
+    def test_create_identity_blocks_new_ids_until_confirmed_absent(self):
+        for kind, parent, body in (("create-parent", "plan", "parent"),
+                                   ("create-assignment", "parent", "<!-- bong-v10-assignment: T1 -->\n<!-- bong-operation: first -->\n")):
+            payload = {"body": body}
+            for op in ("first", "second", "third"):
+                self.effect_grant(parent, op, kind, payload, kind + op)
+            def args(op):
+                return ("project-1", parent, op, kind, payload, self.generation)
+            self.auth.begin_operation(*args("first"), grant_id=kind + "first")
+            with self.assertRaises(AuthorityError):
+                self.auth.begin_operation(*args("second"), grant_id=kind + "second")
+            self.auth.finish_operation("project-1", parent, "first", "confirmed_absent", self.generation, proof={"absent": True})
+            self.assertEqual(self.auth.begin_operation(*args("second"), grant_id=kind + "second")["state"], "new")
+            self.auth.finish_operation("project-1", parent, "second", "completed", self.generation, proof={"created": True})
+            self.assertEqual(self.auth.begin_operation(*args("second"), grant_id=kind + "second")["state"], "completed")
+            with self.assertRaises(AuthorityError):
+                self.auth.begin_operation(*args("third"), grant_id=kind + "third")
+
+    def test_create_identity_survives_parent_binding_and_distinguishes_assignments(self):
+        parent_payload = {"body": "plan"}
+        self.effect_grant("plan", "parent-op", "create-parent", parent_payload, "parent-op")
+        self.auth.begin_operation("project-1", "plan", "parent-op", "create-parent", parent_payload,
+                                  self.generation, grant_id="parent-op")
+        self.auth.finish_operation("project-1", "plan", "parent-op", "completed", self.generation, proof={"created": True})
+        self.auth.bind_parent("project-1", "plan", "101", self.generation)
+        self.effect_grant("101", "parent-other", "create-parent", parent_payload, "parent-other")
+        with self.assertRaises(AuthorityError):
+            self.auth.begin_operation("project-1", "plan", "parent-other", "create-parent", parent_payload,
+                                      self.generation, grant_id="parent-other")
+        for ref in ("T1", "T2"):
+            payload = {"body": f"<!-- bong-v10-assignment: {ref} -->\n<!-- bong-operation: {ref} -->\n"}
+            self.effect_grant("101", ref, "create-assignment", payload, ref)
+            self.assertEqual(self.auth.begin_operation("project-1", "101", ref, "create-assignment", payload,
+                                                      self.generation, grant_id=ref)["state"], "new")
+
+    def test_proposal_identity_ignores_title_and_draft(self):
+        first = {"head": "a", "base": "b", "destination": "main", "title": "one", "draft": True}
+        second = {**first, "title": "two", "draft": False}
+        self.effect_grant("p", "one", "create-proposal", first, "one")
+        self.effect_grant("p", "two", "create-proposal", second, "two")
+        self.auth.begin_operation("project-1", "p", "one", "create-proposal", first, self.generation, grant_id="one")
+        with self.assertRaises(AuthorityError):
+            self.auth.begin_operation("project-1", "p", "two", "create-proposal", second, self.generation, grant_id="two")
+        self.auth.finish_operation("project-1", "p", "one", "confirmed_absent", self.generation, proof={})
+        self.assertEqual(self.auth.begin_operation("project-1", "p", "two", "create-proposal", second, self.generation, grant_id="two")["state"], "new")
+
+    def test_pending_proposal_blocks_changed_build_until_settled(self):
+        first = {"head": "a", "base": "b", "destination": "main"}
+        second = {**first, "head": "new-tip"}
+        self.effect_grant("p", "one", "create-proposal", first, "one")
+        self.effect_grant("p", "two", "create-proposal", second, "two")
+        self.auth.begin_operation("project-1", "p", "one", "create-proposal", first, self.generation, grant_id="one")
+        with self.assertRaises(AuthorityError):
+            self.auth.begin_operation("project-1", "p", "two", "create-proposal", second, self.generation, grant_id="two")
+        self.auth.finish_operation("project-1", "p", "one", "completed", self.generation, proof={})
+        self.assertEqual(self.auth.begin_operation("project-1", "p", "two", "create-proposal", second, self.generation, grant_id="two")["state"], "new")
+
+    def test_launch_progress_fences_reissue_and_settlement(self):
+        import json
+        digest = "d" * 64
+        with self.auth._transaction(self.generation) as db:
+            for op in ("accepted", "issued"):
+                db.execute("INSERT INTO operations VALUES (?,?,?,?,?,?,?,?,?,?)", ("project-1", "p", op, "launch", json.dumps({"host_request_digest": digest}), "hash", self.generation, "pending", None, None))
+        def mark(op, stage, handle=None):
+            return self.auth.mark_launch_progress("project-1", "p", op, self.generation, digest, stage, handle=handle)
+        self.assertTrue(mark("accepted", "accepted", "handle-1"))
+        self.assertFalse(mark("accepted", "accepted", "handle-1"))
+        for outcome, proof in (("confirmed_absent", {}), ("completed", {"handle": "other"})):
+            with self.assertRaises(AuthorityError):
+                self.auth.finish_operation("project-1", "p", "accepted", outcome, self.generation, proof=proof)
+        self.auth.finish_operation("project-1", "p", "accepted", "completed", self.generation, proof={"handle": "handle-1"})
+        self.assertTrue(mark("issued", "issued"))
+        self.assertFalse(mark("issued", "issued"))
+        with self.assertRaises(AuthorityError):
+            self.auth.finish_operation("project-1", "p", "issued", "completed", self.generation, proof={})
+        self.assertTrue(mark("issued", "claiming"))
+        self.assertFalse(mark("issued", "claiming"))
+
     def test_cross_parent_resource_claim_and_release_leave_other_reservation_intact(self):
         rules = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         self.approve("policy-reservations", "parent-a", policy_fingerprint("project-1", "policy-1", "none_approved", rules))

@@ -68,6 +68,8 @@ A live host must independently establish the current session, policy, checkout, 
 
 New worker launches and supervised claims honor `runtime.worker_timeout_ms` from the authoritative project's configuration. The requested whole-second limit must fit that value exactly, without rounding; an omitted setting defaults to 1,800,000 ms, and the host request also has a 600-second maximum. Missing or invalid configuration holds a new launch. Recovery of an already submitted attempt remains available with its original request and a separately bounded lookup, even if the configuration later changes.
 
+After a valid acknowledgement is recorded, later lookups and independent launch evidence must match its protected handle. A supervised claim with an unverified or lost acknowledgement stays on hold for independent reconciliation. It is not claimed again automatically. This requires a trusted host integration and an independent observer. A fixture or claimed report does not qualify a live host.
+
 ## Planning and verification
 
 The approved specification governs behavior. Record the user, current and desired result, boundaries, failure and recovery cases, contracts and stable acceptance conditions. Derive tasks and checks from that revision. Apply planning review by risk: inspect a wording change directly, use a short ordered plan for a bounded reversible change, and obtain independent readiness review for a shared contract, uncertain interaction or multi-component journey. Permission, money, deletion, sensitive data, migration and operational risk also need a specialist and decision owner. Consult the chosen advisor on material architecture. A changed behavior, boundary, proof or risk creates a new revision and reopens affected work.
@@ -81,6 +83,8 @@ Independently review the exact candidate and evidence in a fresh context, then v
 A trusted integration can close an individually reviewed and integrated child, or a resolved human-only child, before the whole build is accepted. Each close needs its own exact grant, fresh tracker and hold checks, and a revision-bearing readback. Record a human observation with the trusted tracker and independent observer. Unresolved blockers hold it. Release a settled integrated claim with separate authorization before assigning overlapping work. Finish and publication still require exact-build acceptance.
 
 A managed dependency is complete only when its current closed revision and hold-free tracker details match its protected completed close. An out-of-band or uncertain close requires reconciliation before dependent work can proceed.
+
+For interrupted GitHub parent issue or proposal creation, a trusted host can inject a GET-only `get_json(relative_path)` into `github_creation_readback(repo, kind, payload, operation_id, get_json)`. The reader performs no writes. It checks marker candidates, remote identities and content, and proposal refs and commit IDs. The host must supply trustworthy, complete GitHub responses. This helper does not authenticate the transport or establish approval. Missing, ambiguous or stale evidence holds reconciliation. Older proposals without the parent marker require manual reconciliation.
 
 Standard labels: `spec`, `ticket`, `prototype`, `needs-triage`, `needs-grilling`, `needs-human`, `ready-for-agent`, `in-progress`, `in-review`, `blocked`, `advisor-consulted`, `awaiting-merge`, `review-security`, `review-data`, `review-api`, `review-money`.
 
