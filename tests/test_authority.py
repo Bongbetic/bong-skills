@@ -79,7 +79,8 @@ class TestProtectedAuthority(unittest.TestCase):
             checkout.mkdir(exist_ok=True)
             selectors = ["literal:" + filename]
             criterion = {"id": "AC-1", "text": "The result works."}
-            content = {"touches": selectors, "criteria": [criterion], "spec_revision": "f" * 64, "dependencies": []}
+            content = {"touches": selectors, "criteria": [criterion], "spec_revision": "f" * 64,
+                       "dependencies": [], "initial_state": "ready-for-agent"}
             intents = {assignment: {"content": content, "fingerprint": intent_fingerprint(content)}}
             self.approve("intent-" + assignment, parent, intent_set_fingerprint(intents))
             self.auth.save_intents("project-1", parent, intents, self.generation, approval="intent-" + assignment)
@@ -181,11 +182,52 @@ class TestProtectedAuthority(unittest.TestCase):
             phase, actions, selectors, files, grant_id, self.generation,
             approval_id="approval-" + grant_id, starts_at=START, expires_at=END)
 
+    def test_human_only_intent_cannot_reserve_a_worker_after_relabeling(self):
+        rules = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        self.approve("human-policy", "human-parent", policy_fingerprint("project-1", "policy-1", "none_approved", rules))
+        self.auth.record_policy("project-1", "human-parent", "policy-1", "none_approved", rules,
+                                "human-policy", self.generation)
+        for index, initial in enumerate(("needs-human", "needs-grilling")):
+            parent, assignment, attempt = "human-parent-" + str(index), "3", "human-attempt-" + str(index)
+            criterion = {"id": "AC-1", "text": "A person decides."}
+            selectors, files = ["literal:tests/example.py"], ["tests/example.py"]
+            content = {"touches": selectors, "criteria": [criterion], "spec_revision": "f" * 64,
+                       "dependencies": [], "initial_state": initial}
+            intents = {"H1": {"content": content, "fingerprint": intent_fingerprint(content)}}
+            self.approve("human-intent-" + str(index), parent, intent_set_fingerprint(intents))
+            self.auth.save_intents("project-1", parent, intents, self.generation, approval="human-intent-" + str(index))
+            self.auth.bind_ticket("project-1", parent, "H1", assignment, intents["H1"]["fingerprint"], self.generation)
+            data = snapshot()
+            data.update(host_request_digest="d" * 64, condition_id="AC-1", spec_revision="f" * 64,
+                        rules_fingerprint=rules, condition={"approved": intent_fingerprint(criterion),
+                                                            "current": intent_fingerprint(criterion)})
+            data["owner"].update(expected=self.generation, supplied=self.generation)
+            for part in ("request", "grant"):
+                data[part].update(checkout=str(self.repo), files=files)
+            data["tracker_observation"] = {"source": "tracker_adapter", "project": "project-1", "parent": parent,
+                "assignment": assignment, "spec_revision": "f" * 64, "approved_fingerprint": intents["H1"]["fingerprint"],
+                "state": "ready-for-agent", "issue_state": "open", "parent_state": "open", "parent_holds": False,
+                "blockers": [], "parent_blockers": [], "dependency_refs": []}
+            digest = work_fingerprint("project-1", parent, assignment, attempt, str(self.repo), "revision-1",
+                                      "test", ["edit_test"], selectors, files)
+            grant = "human-work-" + str(index)
+            self.approve("approval-" + grant, parent, digest)
+            self.auth.record_work_grant("project-1", parent, assignment, attempt, str(self.repo), "revision-1",
+                "test", ["edit_test"], selectors, files, grant, self.generation,
+                approval_id="approval-" + grant, starts_at=START, expires_at=END)
+            with self.subTest(initial=initial), self.assertRaisesRegex(AuthorityError, "human-only"):
+                self.auth.reserve("project-1", parent, assignment, attempt, self.generation, intents["H1"]["fingerprint"],
+                    str(self.repo), "revision-1", "test", ["edit_test"], selectors=selectors, resource_groups=[],
+                    user_capacity=1, host_capacity=1, isolation_verified=True, resources_complete=True,
+                    decision_snapshot=data, work_grant_id=grant, host_request_digest="d" * 64)
+            self.assertIsNone(self.auth.get_reservation("project-1", parent, assignment, attempt))
+
     def test_witnessed_red_implementation_and_green_review(self):
         selectors = ["literal:tests/example.py", "literal:src/app.py"]
         criterion = {"id": "AC-1", "text": "The result works."}
         condition = intent_fingerprint(criterion)
-        content = {"touches": selectors, "title": "fixture", "criteria": [criterion], "spec_revision": "f" * 64}
+        content = {"touches": selectors, "title": "fixture", "criteria": [criterion], "spec_revision": "f" * 64,
+                   "initial_state": "ready-for-agent"}
         intents = {"local-1": {"fingerprint": intent_fingerprint(content), "content": content}}
         self.approve("intent-approval", "parent", intent_set_fingerprint(intents))
         self.auth.save_intents("project-1", "parent", intents, self.generation, approval="intent-approval")

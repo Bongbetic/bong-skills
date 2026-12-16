@@ -16,7 +16,7 @@ from test_decisions import cycle as decision_cycle, snapshot as decision_snapsho
 HEAD = "a" * 40
 BASE = "b" * 40
 CONTEXT = {
-    "project": "example", "spec_revision": "spec-1", "scope_fingerprint": "f" * 64,
+    "project": "example", "parent": "spec-1", "spec_revision": "spec-1", "scope_fingerprint": "f" * 64,
     "head": HEAD, "base": BASE, "destination": "main", "policy_revision": "policy-1",
     "rules_fingerprint": "c" * 64, "test_fingerprint": "d" * 64,
     "implementer": "worker-1", "reviewer": "reviewer-1", "review_context": "fresh-1",
@@ -46,7 +46,10 @@ class AcceptanceTracker:
 class ProtectedAcceptanceFixture:
     """Synthetic witnessed run, recorded through a real protected Authority API."""
 
-    def __init__(self, root: Path, *, human: bool = False, setup_repo=None):
+    def __init__(self, root: Path, *, human: bool = False, human_dependency: bool = False,
+                 dependent_worker: bool = False, setup_repo=None):
+        if (human_dependency and not human) or (human and dependent_worker):
+            raise ValueError("dependent fixture configuration is inconsistent")
         self.repo, self.common, self.directory = root / "repo", root / "common", root / "private"
         for path in (self.repo, self.common, self.directory):
             path.mkdir(mode=0o700)
@@ -70,17 +73,28 @@ class ProtectedAcceptanceFixture:
                       "blockedBy": [], "_bong_blockers_complete": True}}
         self.intents = {"T1": {"content": content, "fingerprint": bong_contract.fingerprint(content)}}
         if human:
-            human_body = ("Parent: #1\nBlocked by: none\nTouches: none\nVerification: manual\nReview depth: standard\n"
+            human_body = (f"Parent: #1\nBlocked by: {'#2' if human_dependency else 'none'}\n"
+                          "Touches: none\nVerification: manual\nReview depth: standard\n"
                           "\n## Acceptance Criteria\n- [ ] AC-2: Owner approves the screen.\n")
-            human_content = bong_contract.canonical_intent("Confirm screen", human_body, [])
+            human_content = bong_contract.canonical_intent("Confirm screen", human_body, ["T1"] if human_dependency else [])
             human_content.update(initial_state="needs-human", spec_revision=SPEC)
             self.intents["T2"] = {"content": human_content, "fingerprint": bong_contract.fingerprint(human_content)}
             issues[3] = {"number": 3, "title": "Confirm screen", "body": human_body, "state": "open",
-                         "labels": ["ticket", "in-review"], "blockedBy": [], "_bong_blockers_complete": True}
+                         "labels": ["ticket", "in-review"], "blockedBy": [2] if human_dependency else [],
+                         "_bong_blockers_complete": True}
+        elif dependent_worker:
+            worker_body = ("Parent: #1\nBlocked by: #2\nTouches: literal:tests/second.py, literal:src/second.py\n"
+                           "Verification: test-reference\n"
+                           "Review depth: standard\n\n## Acceptance Criteria\n- [ ] AC-2: The dependent change works.\n")
+            worker_content = bong_contract.canonical_intent("Dependent work", worker_body, ["T1"])
+            worker_content.update(initial_state="ready-for-agent", spec_revision=SPEC)
+            self.intents["T2"] = {"content": worker_content, "fingerprint": bong_contract.fingerprint(worker_content)}
+            issues[3] = {"number": 3, "title": "Dependent work", "body": worker_body, "state": "open",
+                         "labels": ["ticket", "ready-for-agent"], "blockedBy": [2], "_bong_blockers_complete": True}
         self.tracker = AcceptanceTracker(issues)
         self.approve("intent", bong_authority.intent_set_fingerprint(self.intents))
         self.auth.save_intents("project-1", self.parent, self.intents, self.generation, approval="intent")
-        for reference, number in (("T1", "2"), *(([("T2", "3")] if human else []))):
+        for reference, number in (("T1", "2"), *(([("T2", "3")] if human or dependent_worker else []))):
             self.auth.bind_ticket("project-1", self.parent, reference, number,
                                   self.intents[reference]["fingerprint"], self.generation)
         self.approve("policy", bong_authority.policy_fingerprint("project-1", "policy-1", "none_approved", EMPTY_RULES))
@@ -181,19 +195,23 @@ class ProtectedAcceptanceFixture:
         self.record["checks"][0]["head"] = self.head
         self.record["cases"][0]["head"] = self.head
         if human:
-            human_observation = {"project": "project-1", "parent": self.parent, "ticket": "3", "spec_revision": SPEC,
+            self.human_observation = {"project": "project-1", "parent": self.parent, "ticket": "3", "spec_revision": SPEC,
                 "scope_fingerprint": self.intents["T2"]["fingerprint"], "owner": "person", "actor": "person",
                 "screen": "archive", "revision": self.head, "evidence": "decision", "cases": [
                     {"id": "AC-2", "status": "passed", "expected": "approved", "actual": "approved", "evidence": "decision-case"}]}
-            self.effect_grant("human-op", "human-observation", human_observation, "human")
-            bong_acceptance.record_human_observation(self.auth, self.parent, "3", human_observation,
-                operation_id="human-op", grant_id="human", verify_observation=self.verify)
+            self.effect_grant("human-op", "human-observation", self.human_observation, "human")
+            if not human_dependency:
+                self.record_human()
             self.bindings.append({"ticket": "3", "human_operation": "human-op"})
             self.record["cases"].append({"id": "AC-2", "head": self.head, "status": "passed", "steps": "review",
                 "expected": "approved", "actual": "approved", "matches_expected": True, "evidence": "decision-case"})
 
     def approve(self, name, fingerprint):
         self.auth.record_approval("project-1", self.parent, name, fingerprint, "human", self.generation)
+
+    def record_human(self):
+        return bong_acceptance.record_human_observation(self.auth, self.parent, "3", self.human_observation,
+            operation_id="human-op", grant_id="human", tracker=self.tracker, verify_observation=self.verify)
 
     def work_grant(self, phase, actions, files, name):
         fingerprint = bong_authority.work_fingerprint("project-1", self.parent, self.ticket, self.attempt, str(self.checkout),
@@ -230,6 +248,26 @@ def evidence():
 
 
 class AcceptanceExamples(unittest.TestCase):
+    def test_integrated_check_rejects_contradictory_or_malformed_counts(self):
+        clean = evidence()
+        clean["checks"][0].update(failures=0, errors=0, failed=0, test_count=1, status="passed", outcome="pass")
+        self.assertTrue(bong_acceptance.evaluate(clean, CONTEXT, ["AC-1"])["eligible"])
+        for field, value in (("failures", 1), ("errors", 1), ("failed", 1), ("failures", -1),
+                             ("errors", None), ("errors", False), ("failures", "0"),
+                             ("test_count", 0), ("test_count", 2), ("test_count", True),
+                             ("status", "failed"), ("outcome", "skipped")):
+            record = copy.deepcopy(clean)
+            record["checks"][0][field] = value
+            with self.subTest(field=field, value=value):
+                self.assertFalse(bong_acceptance.evaluate(record, CONTEXT, ["AC-1"])["eligible"])
+
+    def test_record_parent_must_match_current_parent(self):
+        record = evidence()
+        record["parent"] = "other-parent"
+        self.assertFalse(bong_acceptance.evaluate(record, CONTEXT, ["AC-1"])["eligible"])
+        del record["parent"]
+        self.assertFalse(bong_acceptance.evaluate(record, CONTEXT, ["AC-1"])["eligible"])
+
     def test_combined_failure_cannot_be_hidden_by_passing_components(self):
         record = evidence()
         record["cases"][0].update(status="failed", actual="archived item still listed")
@@ -301,6 +339,77 @@ class AcceptanceExamples(unittest.TestCase):
 
 
 class ProtectedAcceptanceExamples(unittest.TestCase):
+    def test_dependent_human_waits_for_closed_predecessor_then_accepts(self):
+        with tempfile.TemporaryDirectory() as folder:
+            fixture = ProtectedAcceptanceFixture(Path(folder), human=True, human_dependency=True)
+            with self.assertRaises(ValueError):
+                fixture.record_human()
+            with self.assertRaises(ValueError):
+                fixture.accept()
+            fixture.tracker.issues[2].update(state="closed", labels=[])
+            self.assertEqual(fixture.record_human()["state"], "recorded")
+            fixture.tracker.issues[3].update(state="closed", labels=[])
+            fixture.tracker.issues[2].update(state="open", labels=["ticket", "in-review"])
+            with self.assertRaises(ValueError):
+                fixture.accept()
+            fixture.tracker.issues[2].update(state="closed", labels=[])
+            self.assertEqual(fixture.accept()["conditions"], ["AC-1", "AC-2"])
+
+    def test_closed_components_still_require_labels_and_block_on_holds(self):
+        with tempfile.TemporaryDirectory() as folder:
+            fixture = ProtectedAcceptanceFixture(Path(folder), human=True)
+            fixture.tracker.issues[2]["state"] = fixture.tracker.issues[3]["state"] = "closed"
+            for number in (2, 3):
+                issue = fixture.tracker.issues[number]
+                for labels in (["blocked"], ["needs-human"], ["needs-grilling"], ["needs-triage"]):
+                    issue["labels"] = labels
+                    with self.subTest(number=number, labels=labels), self.assertRaises(ValueError):
+                        fixture.accept()
+                del issue["labels"]
+                with self.subTest(number=number, labels="missing"), self.assertRaises(ValueError):
+                    fixture.accept()
+                issue["labels"] = []
+            self.assertEqual(fixture.accept()["state"], "recorded")
+
+    def test_human_binding_requires_a_resolved_state(self):
+        with tempfile.TemporaryDirectory() as folder:
+            fixture = ProtectedAcceptanceFixture(Path(folder), human=True)
+            for state in ("needs-human", "needs-grilling", "needs-triage", "blocked", "ready-for-agent", "in-progress"):
+                fixture.tracker.issues[3]["labels"] = ["ticket", state]
+                with self.subTest(state=state), self.assertRaises(ValueError):
+                    fixture.accept()
+            fixture.tracker.issues[3]["labels"] = ["ticket", "in-review"]
+            self.assertEqual(fixture.accept()["state"], "recorded")
+
+    def test_build_rejects_wrong_record_parent_and_failing_check(self):
+        with tempfile.TemporaryDirectory() as folder:
+            fixture = ProtectedAcceptanceFixture(Path(folder))
+            bad_parent = copy.deepcopy(fixture.record)
+            bad_parent["parent"] = "different-parent"
+            with self.assertRaises(ValueError):
+                fixture.accept(record=bad_parent)
+            bad_check = copy.deepcopy(fixture.record)
+            bad_check["checks"][0]["failures"] = 1
+            with self.assertRaises(ValueError):
+                fixture.accept(record=bad_check)
+            self.assertIsNone(fixture.auth.load_event("project-1", "1", "2", fixture.attempt, "build-event"))
+            self.assertEqual(fixture.accept()["state"], "recorded")
+
+    def test_worker_intent_cannot_be_recast_as_a_human_binding(self):
+        with tempfile.TemporaryDirectory() as folder:
+            fixture = ProtectedAcceptanceFixture(Path(folder), human=True)
+            approved = fixture.auth.load_intent("project-1", fixture.parent, fixture.ticket)
+            observation = copy.deepcopy(fixture.human_observation)
+            observation.update(ticket=fixture.ticket, scope_fingerprint=approved["fingerprint"], cases=[
+                {"id": "AC-1", "status": "passed", "expected": "approved", "actual": "approved", "evidence": "decision"}])
+            fixture.effect_grant("forged-human", "human-observation", observation, "forged-human")
+            fixture.auth.begin_operation("project-1", fixture.parent, "forged-human", "human-observation", observation,
+                                         fixture.generation, grant_id="forged-human")
+            fixture.auth.finish_operation("project-1", fixture.parent, "forged-human", "completed", fixture.generation,
+                                          proof={"kind": "human-observation", "observation": observation})
+            with self.assertRaises(ValueError):
+                bong_acceptance._human_observation(fixture.auth, fixture.parent, fixture.ticket, "forged-human", approved)
+
     def test_new_parent_or_child_holds_block_review_and_build(self):
         with tempfile.TemporaryDirectory() as folder:
             fixture = ProtectedAcceptanceFixture(Path(folder), human=True)

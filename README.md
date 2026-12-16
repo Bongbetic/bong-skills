@@ -76,6 +76,8 @@ Use `literal:pages/[id].tsx` for a literal filename and `glob:src/**` for a patt
 
 Independently review the exact candidate and evidence in a fresh context, then verify the assembled journey against the current base. A passing component suite cannot substitute for a broken end-to-end result. Preserve failed cases, repairs and unresolved human observations. A changed head, base, rule or hold invalidates affected readiness. Publication requires its own current grant. A person rechecks the actual provider limits and makes the merge decision.
 
+A trusted integration can close an individually reviewed and integrated child, or a resolved human-only child, before the whole build is accepted. Each close needs its own exact grant, fresh tracker and hold checks, and a revision-bearing readback. Record a human observation with the trusted tracker and independent observer. Unresolved blockers hold it. Release a settled integrated claim with separate authorization before assigning overlapping work. Finish and publication still require exact-build acceptance.
+
 Standard labels: `spec`, `ticket`, `prototype`, `needs-triage`, `needs-grilling`, `needs-human`, `ready-for-agent`, `in-progress`, `in-review`, `blocked`, `advisor-consulted`, `awaiting-merge`, `review-security`, `review-data`, `review-api`, `review-money`.
 
 ## Development and qualification

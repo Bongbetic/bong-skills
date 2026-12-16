@@ -765,6 +765,8 @@ class Authority:
         if len(rows) != 1 or not rows[0]["active"] or rows[0]["fingerprint"] != fingerprint:
             raise AuthorityError("approved intent is no longer current")
         content = json.loads(rows[0]["content"])
+        if not accepting and content.get("initial_state") != "ready-for-agent":
+            raise AuthorityError("human-only or unapproved work cannot reserve or launch a worker")
         condition = [item for item in content.get("criteria", []) if item.get("id") == snapshot.get("condition_id")]
         if (not _text(content.get("spec_revision")) or snapshot.get("spec_revision") != content["spec_revision"]
                 or len(condition) != 1 or snapshot.get("condition") !=
@@ -783,7 +785,9 @@ class Authority:
         allowed_states = {"ready-for-agent", "in-progress", "in-review"} if accepting else {"ready-for-agent"}
         if (not _text(rows[0]["ticket_id"]) or not isinstance(observation, dict)
                 or any(observation.get(key) != value for key, value in required.items())
-                or observation.get("state") not in allowed_states
+                or (observation.get("state") not in allowed_states and not
+                    (accepting and allow_closed and observation.get("issue_state") == "closed"
+                     and observation.get("state") == "none"))
                 or observation.get("issue_state") not in ({"open", "closed"} if accepting and allow_closed else {"open"})):
             raise AuthorityError("fresh tracker identity, parent and hold evidence are required")
         for key in ("blockers", "parent_blockers"):
@@ -891,7 +895,11 @@ class Authority:
         ):
             value = json.loads(row["payload"])
             record = value.get("record") if isinstance(value, dict) else None
-            if (value.get("kind") != "build-acceptance" or not isinstance(record, dict)
+            current = value.get("current") if isinstance(value, dict) else None
+            if (value.get("kind") != "build-acceptance" or value.get("parent") != parent
+                    or not isinstance(current, dict) or current.get("parent") != parent
+                    or current.get("project") != project or current.get("spec_revision") != revision
+                    or not isinstance(record, dict)
                     or record.get("project") != project or record.get("parent") != parent
                     or record.get("spec_revision") != revision or record.get("independent") is not True):
                 continue
@@ -1333,8 +1341,10 @@ class Authority:
                 raise AuthorityError("phase differs from the approved checkout or baseline")
             if cycle.get("attempt") != attempt_key or cycle.get("baseline") != attempt["base"]:
                 raise AuthorityError("phase evidence belongs to another attempt or baseline")
-            self._require_current_context(db, project_id, parent, assignment, attempt["fingerprint"],
-                                          decision_snapshot, accepting=True)
+            content = self._require_current_context(db, project_id, parent, assignment, attempt["fingerprint"],
+                                                    decision_snapshot, accepting=True)
+            if content.get("initial_state") != "ready-for-agent":
+                raise AuthorityError("human-only work cannot receive a worker phase")
             selectors = json.loads(attempt["selectors"])
             files = request.get("files")
             if (not isinstance(files, (list, tuple)) or not files or any(
@@ -1392,6 +1402,8 @@ class Authority:
             if len(intent) != 1 or not intent[0]["active"] or intent[0]["fingerprint"] != attempt["fingerprint"]:
                 raise AuthorityError("reviewed intent is no longer approved")
             content = json.loads(intent[0]["content"])
+            if content.get("initial_state") != "ready-for-agent":
+                raise AuthorityError("human-only work cannot be accepted as an implementation")
             launch = db.execute("SELECT * FROM operations WHERE project=? AND parent=? AND operation_id=?",
                                 (project_id, parent, "launch:" + attempt_key)).fetchone()
             if (launch is None or launch["kind"] != "launch" or launch["generation"] != attempt["generation"]
@@ -1471,8 +1483,10 @@ class Authority:
         actions = json.loads(attempt["actions"]) if phase == attempt["phase"] else [expected_action]
         if not expected_action or expected_action not in actions:
             raise AuthorityError("current phase actions are invalid")
-        self._require_current_context(db, project_id, parent, assignment, attempt["fingerprint"],
-                                      decision_snapshot, accepting=True)
+        content = self._require_current_context(db, project_id, parent, assignment, attempt["fingerprint"],
+                                                decision_snapshot, accepting=True)
+        if content.get("initial_state") != "ready-for-agent":
+            raise AuthorityError("human-only work cannot produce a worker result")
         launch = db.execute("SELECT kind,payload,generation,state,outcome FROM operations "
                             "WHERE project=? AND parent=? AND operation_id=?",
                             (project_id, parent, "launch:" + attempt_key)).fetchone()

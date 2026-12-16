@@ -357,9 +357,11 @@ def _fresh_tracker(tracker, authority, request, *, accepting=False, allow_closed
             or parent.get("_bong_blockers_complete") is not True
             or ("blockedBy" not in parent and "blocked_by" not in parent)):
         raise ValueError("parent holds or blocker details are incomplete")
+    if not isinstance(issue.get("labels"), list):
+        raise ValueError("assignment labels are incomplete")
     state = bong_contract.validate_labels(bong_tracker._extract_labels(issue))
     states = ("ready-for-agent", "in-progress", "in-review") if accepting else ("ready-for-agent",)
-    if state not in states:
+    if state not in states and not (accepting and allow_closed and issue_status == "closed" and state == "none"):
         raise ValueError("assignment is held or not ready")
     def lookup(number):
         return authority.lookup_local_ref(request["project"], request["parent"], str(number))

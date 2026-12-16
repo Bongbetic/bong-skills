@@ -50,6 +50,16 @@ class MigrationTests(unittest.TestCase):
         (candidate / bong_migrate.REQUIRED_FILES[0]).write_text("next candidate\n", encoding="utf-8")
         return candidate
 
+    def legacy_project(self) -> tuple[Path, bytes]:
+        scripts = self.project / ".bong" / "scripts"
+        scripts.mkdir(parents=True)
+        for name in ("bong_common.py", "bong_flow.py", "bong_tracker.py", "bong_worktree.py", "bong_herdr.py"):
+            (scripts / name).write_text("SCRIPT_VERSION = 9\n", encoding="utf-8")
+        config = self.project / ".bong" / "config.json"
+        contents = b'{"runtime":{"mode":"herdr"},"checks":{"test":"test command"}}\n'
+        config.write_bytes(contents)
+        return config, contents
+
     def recover_generation(self, generation: str, action: str = "restore", activation_id: str | None = None) -> dict:
         if activation_id is None:
             journal = json.loads((self.project / ".bong" / "runtime" / "journal.json").read_text())
@@ -83,6 +93,209 @@ class MigrationTests(unittest.TestCase):
             bong_migrate.activate(self.project, self.candidate, preview["fingerprint"], self.stopped(),
                                   installation_authorizer=self.authorize)
         self.assertEqual(self.snapshot(), {})
+
+    def test_candidate_swap_after_locked_preview_never_starts_activation(self) -> None:
+        approved = bong_migrate.preview(self.project, self.candidate)
+        inventory = bong_migrate.inventory
+        calls = 0
+
+        def swap_before_staging(path: Path) -> dict:
+            nonlocal calls
+            calls += 1
+            if calls == 3:
+                (self.candidate / bong_migrate.REQUIRED_FILES[0]).write_text("swapped candidate\n")
+            return inventory(path)
+
+        with mock.patch.object(bong_migrate, "inventory", side_effect=swap_before_staging):
+            with self.assertRaisesRegex(ValueError, "candidate.*approved"):
+                bong_migrate.activate(self.project, self.candidate, approved["fingerprint"], self.stopped(),
+                                      installation_authorizer=self.authorize)
+        runtime = self.project / ".bong" / "runtime"
+        self.assertFalse((runtime / "current.json").exists())
+        self.assertFalse((runtime / "journal.json").exists())
+
+    def test_target_edit_after_locked_preview_is_not_adopted_as_baseline(self) -> None:
+        config, original = self.legacy_project()
+        approved = bong_migrate.preview(self.project, self.candidate)
+        snapshot = bong_migrate._project_snapshot
+        calls = 0
+        edit = b'{"runtime":{"mode":"herdr"},"checks":{"test":"late edit"}}\n'
+
+        def edit_before_baseline(project: Path) -> dict:
+            nonlocal calls
+            calls += 1
+            if calls == 3:
+                config.write_bytes(edit)
+            return snapshot(project)
+
+        with mock.patch.object(bong_migrate, "_project_snapshot", side_effect=edit_before_baseline):
+            with self.assertRaisesRegex(ValueError, "project changed"):
+                bong_migrate.activate(self.project, self.candidate, approved["fingerprint"], self.stopped(),
+                                      installation_authorizer=self.authorize)
+        self.assertNotEqual(edit, original)
+        self.assertEqual(config.read_bytes(), edit)
+        runtime = self.project / ".bong" / "runtime"
+        self.assertFalse((runtime / "current.json").exists())
+        self.assertFalse((runtime / "journal.json").exists())
+
+    def test_preview_refuses_config_changed_after_snapshot(self) -> None:
+        config, original = self.legacy_project()
+        snapshot = bong_migrate._project_snapshot
+        edit = b'{"runtime":{"mode":"herdr"},"checks":{"test":"preview edit"}}\n'
+
+        def edit_after_snapshot(project: Path) -> dict:
+            observed = snapshot(project)
+            config.write_bytes(edit)
+            return observed
+
+        with mock.patch.object(bong_migrate, "_project_snapshot", side_effect=edit_after_snapshot):
+            with self.assertRaisesRegex(ValueError, "project changed.*preview"):
+                bong_migrate.preview(self.project, self.candidate)
+        self.assertNotEqual(edit, original)
+        self.assertEqual(config.read_bytes(), edit)
+        self.assertFalse((self.project / ".bong" / "runtime").exists())
+
+    def test_staging_edit_is_preserved_and_recovery_does_not_overwrite_it(self) -> None:
+        config, original = self.legacy_project()
+        approved = bong_migrate.preview(self.project, self.candidate)
+        self.assertEqual(approved["classification"], "legacy")
+        edit = b'{"runtime":{"mode":"herdr"},"checks":{"test":"user edit"}}\n'
+        copyfile = shutil.copyfile
+        changed = False
+
+        def edit_during_copy(source: Path, destination: Path) -> Path:
+            nonlocal changed
+            if not changed:
+                changed = True
+                config.write_bytes(edit)
+            return copyfile(source, destination)
+
+        with mock.patch.object(bong_migrate.shutil, "copyfile", side_effect=edit_during_copy):
+            with self.assertRaisesRegex(ValueError, "project changed"):
+                bong_migrate.activate(self.project, self.candidate, approved["fingerprint"], self.stopped(),
+                                      installation_authorizer=self.authorize)
+        self.assertNotEqual(edit, original)
+        self.assertEqual(config.read_bytes(), edit)
+        runtime = self.project / ".bong" / "runtime"
+        self.assertFalse((runtime / "current.json").exists())
+        journal = json.loads((runtime / "journal.json").read_text())
+        self.assertEqual(journal["phase"], "preparing")
+        with self.assertRaisesRegex(ValueError, "intervening project changes"):
+            self.recover_generation(journal["generation"], activation_id=journal["activation_id"])
+        self.assertEqual(config.read_bytes(), edit)
+
+    def test_changed_staged_target_is_refused_before_pointer_switch(self) -> None:
+        approved = bong_migrate.preview(self.project, self.candidate)
+        verify = bong_migrate.verify_generation
+        changed = False
+
+        def modify_target(path: Path, expected: str) -> bool:
+            nonlocal changed
+            if path.parent.name == "generations" and not path.name.startswith(".staging-") and not changed:
+                changed = True
+                (path / bong_migrate.REQUIRED_FILES[0]).write_text("edited staged target\n")
+            return verify(path, expected)
+
+        with mock.patch.object(bong_migrate, "verify_generation", side_effect=modify_target):
+            with self.assertRaisesRegex(ValueError, "generation"):
+                bong_migrate.activate(self.project, self.candidate, approved["fingerprint"], self.stopped(),
+                                      installation_authorizer=self.authorize)
+        self.assertTrue(changed)
+        runtime = self.project / ".bong" / "runtime"
+        self.assertFalse((runtime / "current.json").exists())
+        journal = json.loads((runtime / "journal.json").read_text())
+        self.assertEqual(journal["phase"], "preparing")
+        with self.assertRaisesRegex(ValueError, "generation"):
+            self.recover_generation(journal["generation"], activation_id=journal["activation_id"])
+
+    def test_previous_pointer_change_during_staging_is_not_overwritten(self) -> None:
+        self.activate_candidate(self.candidate)
+        candidate = self.next_candidate()
+        approved = bong_migrate.preview(self.project, candidate)
+        pointer = self.project / ".bong" / "runtime" / "current.json"
+        changed_pointer = b'{"schema":1,"generation":"' + b"0" * 64 + b'"}\n'
+        copyfile = shutil.copyfile
+        changed = False
+
+        def edit_pointer(source: Path, destination: Path) -> Path:
+            nonlocal changed
+            if not changed:
+                changed = True
+                pointer.write_bytes(changed_pointer)
+            return copyfile(source, destination)
+
+        with mock.patch.object(bong_migrate.shutil, "copyfile", side_effect=edit_pointer):
+            with self.assertRaisesRegex(ValueError, "metadata changed"):
+                bong_migrate.activate(self.project, candidate, approved["fingerprint"], self.stopped(),
+                                      installation_authorizer=self.authorize)
+        self.assertEqual(pointer.read_bytes(), changed_pointer)
+        journal = json.loads((pointer.parent / "journal.json").read_text())
+        self.assertEqual(journal["phase"], "preparing")
+        with self.assertRaisesRegex(ValueError, "pointer"):
+            self.recover_generation(journal["generation"], activation_id=journal["activation_id"])
+        self.assertEqual(pointer.read_bytes(), changed_pointer)
+
+    def test_journal_change_during_final_project_scan_is_not_overwritten(self) -> None:
+        approved = bong_migrate.preview(self.project, self.candidate)
+        runtime = self.project / ".bong" / "runtime"
+        journal_path = runtime / "journal.json"
+        target = runtime / "generations" / approved["generation"]
+        snapshot = bong_migrate._project_snapshot
+        changed = False
+
+        def edit_journal_after_snapshot(project: Path) -> dict:
+            nonlocal changed
+            observed = snapshot(project)
+            if target.exists() and not changed:
+                changed = True
+                journal = json.loads(journal_path.read_text())
+                journal["external_note"] = "preserve this edit"
+                journal_path.write_text(json.dumps(journal))
+            return observed
+
+        with mock.patch.object(bong_migrate, "_project_snapshot", side_effect=edit_journal_after_snapshot):
+            with self.assertRaisesRegex(ValueError, "metadata changed"):
+                bong_migrate.activate(self.project, self.candidate, approved["fingerprint"], self.stopped(),
+                                      installation_authorizer=self.authorize)
+        self.assertTrue(changed)
+        self.assertEqual(json.loads(journal_path.read_text())["external_note"], "preserve this edit")
+        self.assertFalse((runtime / "current.json").exists())
+
+    def test_unchanged_legacy_target_activates_to_reconciliation(self) -> None:
+        config, original = self.legacy_project()
+        result = self.activate_candidate(self.candidate)
+        self.assertEqual(result["status"], "reconciliation")
+        self.assertNotEqual(config.read_bytes(), original)
+        self.assertEqual(json.loads(config.read_text())["runtime"]["mode"], "single")
+
+    def test_symlink_added_during_staging_blocks_the_switch(self) -> None:
+        approved = bong_migrate.preview(self.project, self.candidate)
+        copyfile = shutil.copyfile
+        added = False
+
+        def link_during_copy(source: Path, destination: Path) -> Path:
+            nonlocal added
+            if not added:
+                added = True
+                (self.project / ".bong" / "runtime" / "unexpected-link").symlink_to(self.root, target_is_directory=True)
+            return copyfile(source, destination)
+
+        with mock.patch.object(bong_migrate.shutil, "copyfile", side_effect=link_during_copy):
+            with self.assertRaisesRegex(ValueError, "symlink"):
+                bong_migrate.activate(self.project, self.candidate, approved["fingerprint"], self.stopped(),
+                                      installation_authorizer=self.authorize)
+        self.assertFalse((self.project / ".bong" / "runtime" / "current.json").exists())
+
+    def test_unreadable_project_directory_fails_closed(self) -> None:
+        def inaccessible(*_args: object, **kwargs: object) -> object:
+            onerror = kwargs["onerror"]
+            assert callable(onerror)
+            onerror(PermissionError("inaccessible directory"))
+            return iter(())
+
+        with mock.patch.object(bong_migrate.os, "walk", side_effect=inaccessible):
+            with self.assertRaisesRegex(ValueError, "inventory project"):
+                bong_migrate.preview(self.project, self.candidate)
 
     def test_interruption_is_recovery_only_and_effect_blocks_restore(self) -> None:
         preview = bong_migrate.preview(self.project, self.candidate)

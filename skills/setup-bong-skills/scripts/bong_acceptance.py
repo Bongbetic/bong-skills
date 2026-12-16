@@ -15,7 +15,7 @@ from bong_contract import fingerprint
 
 SCRIPT_VERSION = 10
 _SHA = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
-_CONTEXT = ("project", "spec_revision", "scope_fingerprint", "head", "base", "destination",
+_CONTEXT = ("project", "parent", "spec_revision", "scope_fingerprint", "head", "base", "destination",
             "policy_revision", "rules_fingerprint", "test_fingerprint", "implementer", "reviewer", "review_context",
             "component_heads")
 
@@ -149,7 +149,13 @@ def evaluate(record: dict[str, Any], current: dict[str, Any], conditions: list[s
                     or type(check.get("exit")) is not int or check.get("exit") != 0
                     or not isinstance(check.get("executed"), int) or isinstance(check.get("executed"), bool)
                     or check["executed"] < 1 or type(check.get("skipped")) is not int
-                    or check.get("skipped") != 0 or check.get("test_count") == 0 or not check.get("evidence")):
+                    or check.get("skipped") != 0 or not check.get("evidence")
+                    or any(key in check and (type(check[key]) is not int or check[key] != 0)
+                           for key in ("failures", "errors", "failed"))
+                    or ("test_count" in check and (type(check["test_count"]) is not int
+                                                   or check["test_count"] != check["executed"]))
+                    or any(key in check and check[key] not in ("pass", "passed", "ok", "success", "succeeded")
+                           for key in ("status", "outcome"))):
                 problems.append("integrated check failed, skipped, empty or stale")
     cases = record.get("cases")
     by_id: dict[str, dict[str, Any]] = {}
@@ -200,6 +206,10 @@ def _check_tracker(authority: Authority, tracker: Any, parent: str, ticket: str,
     project = authority.project_id
     observed = bong_hosts._fresh_tracker(tracker, authority,
         {"project": project, "parent": parent, "assignment": ticket}, accepting=True, allow_closed=allow_closed)
+    if (approved["content"].get("initial_state") in {"needs-human", "needs-grilling"}
+            and observed.get("state") != "in-review"
+            and not (allow_closed and observed.get("issue_state") == "closed" and observed.get("state") == "none")):
+        raise ValueError("human decision is held or not resolved")
     _trusted(verify_observation, "tracker", observed)
     criteria = approved["content"].get("criteria", [])
     if not criteria:
@@ -212,6 +222,34 @@ def _check_tracker(authority: Authority, tracker: Any, parent: str, ticket: str,
                     "request": {"policy_revision": policy.get("revision")}, "tracker_observation": observed}
         authority.require_tracker_context(project, parent, ticket, authority.owner_generation(), approved["fingerprint"],
                                           snapshot, allow_closed=allow_closed)
+
+
+def _human_observation(authority: Authority, parent: str, ticket: str, operation_id: str,
+                       approved: dict[str, Any]) -> dict[str, Any]:
+    """Load an exact completed human decision for its approved human-only intent."""
+    project = authority.project_id
+    operation = authority.load_operation(project, parent, operation_id)
+    observation = operation.get("payload") if isinstance(operation, dict) else None
+    if (approved["content"].get("initial_state") not in {"needs-human", "needs-grilling"}
+            or not isinstance(observation, dict) or operation.get("kind") != "human-observation"
+            or operation.get("state") != "completed" or operation.get("outcome") != "completed"
+            or operation.get("proof") != {"kind": "human-observation", "observation": observation}
+            or observation.get("project") != project or observation.get("parent") != parent
+            or observation.get("ticket") != ticket or observation.get("scope_fingerprint") != approved["fingerprint"]
+            or observation.get("spec_revision") != approved["content"].get("spec_revision")
+            or not all(isinstance(observation.get(key), str) and observation[key].strip()
+                       for key in ("owner", "actor", "screen", "revision", "evidence"))
+            or observation.get("owner") != observation.get("actor")):
+        raise ValueError("protected human decision is missing or stale")
+    conditions = [item["id"] for item in approved["content"].get("criteria", [])]
+    cases = observation.get("cases")
+    if (not conditions or len(conditions) != len(set(conditions)) or not isinstance(cases, list)
+            or len(cases) != len(conditions) or any(not isinstance(case, dict) for case in cases)
+            or {case.get("id") for case in cases} != set(conditions)
+            or any(case.get("status") != "passed" or not all(case.get(key) for key in ("expected", "actual", "evidence"))
+                   or case.get("expected") != case.get("actual") for case in cases)):
+        raise ValueError("protected human conditions are unresolved or contradictory")
+    return observation
 
 
 def record_review(authority: Authority, parent: str, ticket: str, attempt_key: str, review: dict[str, Any], *,
@@ -274,7 +312,7 @@ def record_review(authority: Authority, parent: str, ticket: str, attempt_key: s
 
 
 def record_human_observation(authority: Authority, parent: str, ticket: str, observation: dict[str, Any], *,
-                             operation_id: str, grant_id: str, verify_observation: Any) -> dict[str, Any]:
+                             operation_id: str, grant_id: str, tracker: Any, verify_observation: Any) -> dict[str, Any]:
     """Record a named human decision under its own grant, without a writer reservation."""
     if not isinstance(authority, Authority) or not isinstance(observation, dict):
         raise ValueError("protected authority and human observation are required")
@@ -302,6 +340,10 @@ def record_human_observation(authority: Authority, parent: str, ticket: str, obs
         if (case.get("status") != "passed" or not all(case.get(key) for key in ("expected", "actual", "evidence"))
                 or case.get("expected") != case.get("actual")):
             raise ValueError("human condition is unresolved or contradictory")
+    policy = authority.load_policy(project)
+    if not isinstance(policy, dict):
+        raise ValueError("current protected policy is required")
+    _check_tracker(authority, tracker, parent, ticket, approved, policy, verify_observation)
     _trusted(verify_observation, "human", observation)
     kind = "human-observation"
     operation = authority.begin_operation(project, parent, operation_id, kind, observation, generation, grant_id=grant_id)
@@ -312,9 +354,14 @@ def record_human_observation(authority: Authority, parent: str, ticket: str, obs
         authority.require_effect(project, parent, operation_id, kind, observation, generation, grant_id=grant_id)
     if authority.load_intent(project, parent, ticket) != approved:
         raise ValueError("approved human decision changed")
+    _check_tracker(authority, tracker, parent, ticket, approved, policy, verify_observation)
     _trusted(verify_observation, "human", observation)
     proof = {"kind": kind, "observation": observation}
     authority.finish_operation(project, parent, operation_id, "completed", generation, proof=proof)
+    if authority.load_intent(project, parent, ticket) != approved or authority.load_policy(project) != policy:
+        raise ValueError("human decision scope or policy changed while recorded")
+    _check_tracker(authority, tracker, parent, ticket, approved, policy, verify_observation)
+    _trusted(verify_observation, "human", observation)
     return {"state": "recorded", "parent": parent, "ticket": ticket, "operation_id": operation_id}
 
 
@@ -347,7 +394,7 @@ def record_build_acceptance(authority: Authority, parent: str, bindings: list[di
     if not conditions or len(conditions) != len(set(conditions)):
         raise ValueError("approved condition IDs must be present and unique across the build")
     policy = authority.load_policy(project)
-    if (current.get("project") != project or current.get("parent") != parent
+    if (current.get("project") != project or current.get("parent") != parent or record.get("parent") != parent
             or current.get("scope_fingerprint") != intent_set_fingerprint(approved_set)
             or any(not item["content"].get("spec_revision")
                    or item["content"]["spec_revision"] != current.get("spec_revision") for item in manifest.values())
@@ -362,19 +409,10 @@ def record_build_acceptance(authority: Authority, parent: str, bindings: list[di
         current_intent = authority.load_intent(project, parent, binding["ticket"])
         if not isinstance(current_intent, dict):
             raise ValueError("approved assignment is unavailable")
-        _check_tracker(authority, tracker, parent, binding["ticket"], current_intent, policy, verify_observation)
+        _check_tracker(authority, tracker, parent, binding["ticket"], current_intent, policy, verify_observation,
+                       allow_closed=True)
         if "human_operation" in binding:
-            approved = authority.load_intent(project, parent, binding["ticket"])
-            operation = authority.load_operation(project, parent, binding["human_operation"])
-            observation = operation.get("payload") if isinstance(operation, dict) else None
-            if (not isinstance(approved, dict) or not isinstance(observation, dict)
-                    or operation.get("kind") != "human-observation" or operation.get("state") != "completed"
-                    or operation.get("outcome") != "completed"
-                    or operation.get("proof") != {"kind": "human-observation", "observation": observation}
-                    or observation.get("parent") != parent or observation.get("ticket") != binding["ticket"]
-                    or observation.get("scope_fingerprint") != approved["fingerprint"]
-                    or observation.get("spec_revision") != current.get("spec_revision")):
-                raise ValueError("protected human decision is missing or stale")
+            observation = _human_observation(authority, parent, binding["ticket"], binding["human_operation"], current_intent)
             result_cases = {case.get("id"): case for case in record.get("cases", []) if isinstance(case, dict)}
             for observed in observation["cases"]:
                 case = result_cases.get(observed["id"], {})
@@ -424,7 +462,8 @@ def record_build_acceptance(authority: Authority, parent: str, bindings: list[di
         current_intent = authority.load_intent(project, parent, binding["ticket"])
         if not isinstance(current_intent, dict):
             raise ValueError("approved assignment changed while acceptance was recorded")
-        _check_tracker(authority, tracker, parent, binding["ticket"], current_intent, policy, verify_observation)
+        _check_tracker(authority, tracker, parent, binding["ticket"], current_intent, policy, verify_observation,
+                       allow_closed=True)
         if "attempt" in binding:
             _settled_attempt(authority, parent, binding["ticket"], binding["attempt"], allow_released=True)
             event = authority.load_event(project, parent, binding["ticket"], binding["attempt"], binding["review_event"])
@@ -433,10 +472,8 @@ def record_build_acceptance(authority: Authority, parent: str, bindings: list[di
             authority.require_delivery(project, parent, binding["ticket"], binding["attempt"], generation,
                                        event["payload"].get("record"))
         else:
-            operation = authority.load_operation(project, parent, binding["human_operation"])
-            if not operation or operation.get("state") != "completed":
-                raise ValueError("human observation changed while acceptance was recorded")
-            _trusted(verify_observation, "human", operation["payload"])
+            observation = _human_observation(authority, parent, binding["ticket"], binding["human_operation"], current_intent)
+            _trusted(verify_observation, "human", observation)
     _trusted(verify_observation, "build", witness)
     return {**result, "parent": parent, "ticket": anchor["ticket"], "attempt": anchor["attempt"],
             "conditions": conditions, "current": current}

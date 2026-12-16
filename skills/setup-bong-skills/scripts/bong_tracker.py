@@ -2677,15 +2677,9 @@ def _verified_build(authority: Authority, tracker: Any, parent: str, acceptance:
         bong_acceptance._check_tracker(authority, tracker, parent, binding["ticket"], current_intent,
                                        policy, verify_observation, allow_closed=True)
         if "human_operation" in binding:
-            approved = authority.load_intent(project, parent, binding.get("ticket"))
-            operation = authority.load_operation(project, parent, binding["human_operation"])
-            observed = operation.get("payload") if isinstance(operation, dict) else None
-            if (not approved or not isinstance(observed, dict) or operation.get("kind") != "human-observation"
-                    or operation.get("state") != "completed" or operation.get("outcome") != "completed"
-                    or operation.get("proof") != {"kind": "human-observation", "observation": observed}
-                    or observed.get("ticket") != binding.get("ticket") or observed.get("parent") != parent
-                    or observed.get("scope_fingerprint") != approved["fingerprint"]
-                    or not callable(verify_observation) or verify_observation("human", observed) is not True):
+            observed = bong_acceptance._human_observation(authority, parent, binding["ticket"],
+                                                          binding["human_operation"], current_intent)
+            if not callable(verify_observation) or verify_observation("human", observed) is not True:
                 raise ValueError("human decision or its current observation is missing")
             continue
         ticket, attempt = binding.get("ticket"), binding.get("attempt")
@@ -2740,13 +2734,97 @@ def close_request(ticket_id: str, expected_revision: str, acceptance: dict[str, 
     return {"ticket": int(validate_id(ticket_id)), "expected_revision": expected_revision, "acceptance": dict(acceptance)}
 
 
+def component_close_request(ticket_id: str, expected_revision: str, component: dict[str, str]) -> dict[str, Any]:
+    """Describe a child close using one protected component or human decision."""
+    if not isinstance(expected_revision, str) or not expected_revision.strip():
+        raise ValueError("current issue revision required")
+    if (not isinstance(component, dict)
+            or set(component) not in ({"attempt", "review_event", "integration_operation"}, {"human_operation"})
+            or any(not isinstance(value, str) or not value.strip() for value in component.values())):
+        raise ValueError("one complete protected component or human observation reference is required")
+    return {"ticket": int(validate_id(ticket_id)), "expected_revision": expected_revision, "component": dict(component)}
+
+
+def _verified_child(authority: Authority, tracker: Any, parent: str, ticket: str, component: dict[str, str],
+                    verify_observation: Any, operation_id: str, *, allow_closed: bool = False) -> None:
+    """Verify only this child's approved outcome, without claiming final-build acceptance."""
+    import bong_acceptance
+
+    project, generation = authority.project_id, authority.owner_generation()
+    authority.require_owner(generation)
+    authority.require_no_pending_effects(project, generation, except_operation=(parent, operation_id))
+    approved = authority.load_intent(project, parent, ticket)
+    policy = authority.load_policy(project)
+    if not isinstance(approved, dict) or not isinstance(policy, dict):
+        raise ValueError("current approved assignment and policy are required")
+    bong_acceptance._check_tracker(authority, tracker, parent, ticket, approved, policy, verify_observation,
+                                   allow_closed=allow_closed)
+    if "human_operation" in component:
+        observed = bong_acceptance._human_observation(authority, parent, ticket, component["human_operation"], approved)
+        if not callable(verify_observation) or verify_observation("human", observed) is not True:
+            raise ValueError("current independent human decision observation is required")
+        return
+
+    attempt, review_event = component["attempt"], component["review_event"]
+    reservation = authority.get_reservation(project, parent, ticket, attempt)
+    event = authority.load_event(project, parent, ticket, attempt, review_event)
+    payload = event.get("payload") if isinstance(event, dict) else None
+    review = payload.get("record") if isinstance(payload, dict) and payload.get("kind") == "independent-review" else None
+    if (approved["content"].get("initial_state") != "ready-for-agent"
+            or not isinstance(reservation, dict) or reservation.get("state") not in {"settled", "released"}
+            or reservation.get("phase") != "review" or reservation.get("fingerprint") != approved["fingerprint"]
+            or not isinstance(review, dict) or review.get("project") != project or review.get("parent") != parent
+            or review.get("assignment") != ticket or review.get("attempt") != attempt
+            or review.get("scope_fingerprint") != approved["fingerprint"] or review.get("verdict") != "pass"
+            or review.get("independent") is not True or not review.get("reviewer")
+            or review.get("reviewer") == review.get("implementer") or not review.get("evidence")
+            or review.get("spec_revision") != approved["content"].get("spec_revision")
+            or review.get("policy_revision") != policy.get("revision")
+            or review.get("rules_fingerprint") != policy.get("rules_fingerprint")):
+        raise ValueError("current independent child review is missing or stale")
+    authority.require_delivery(project, parent, ticket, attempt, generation, review)
+    if not callable(verify_observation) or verify_observation("review", review) is not True:
+        raise ValueError("current independent review observation is required")
+    integration_id = component["integration_operation"]
+    integration = authority.load_operation(project, parent, integration_id)
+    expected = {"parent": parent, "ticket": ticket, "attempt": attempt, "head": review.get("head"),
+                "base": review.get("integration_base"), "review_event": review_event}
+    proof = integration.get("proof") if isinstance(integration, dict) else None
+    merged_head = proof.get("merged_head") if isinstance(proof, dict) else None
+    if (not isinstance(integration, dict) or integration.get("kind") != "integrate-ticket"
+            or integration.get("state") != "completed" or integration.get("outcome") != "completed"
+            or integration.get("payload") != expected or not isinstance(merged_head, str)
+            or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", merged_head)
+            or proof != {**expected, "merged_head": merged_head}):
+        raise ValueError("completed integration of this exact reviewed component is required")
+    witness = {"project": project, "parent": parent, "assignment": ticket, "attempt": attempt,
+               "operation_id": integration_id, "head": expected["head"], "base": expected["base"],
+               "merged_head": merged_head, "review_event": review_event, "target_branch": f"bong/spec-{parent}",
+               "scope_fingerprint": approved["fingerprint"], "policy_revision": policy["revision"],
+               "rules_fingerprint": policy["rules_fingerprint"]}
+    if verify_observation("integration", witness) is not True:
+        raise ValueError("current independent integration readback is required")
+
+
+def _close_child_revision(tracker: Any, ticket: int, parent: str, revision: str, state: str) -> None:
+    """Require matching complete provider detail and revision for the child."""
+    issue = _current_issue(tracker, ticket, parent, revision)
+    detail = tracker.read_issue(ticket)
+    if (not isinstance(detail, dict) or detail.get("complete") is not True or not isinstance(detail.get("issue"), dict)
+            or _issue_num(detail["issue"]) != ticket or detail["issue"].get("revision") != revision
+            or _issue_state(detail["issue"]) != state or _issue_state(issue) != state
+            or _is_parent_spec(issue) or ticket == int(parent)):
+        raise ValueError("current child identity, state or revision is inconsistent")
+
+
 def ticket_close(config: dict[str, Any], repo_root: Path, ticket_id: str, verified: bool,
                  comment_text: str = "", no_evidence: str | None = None, parent: str | int | None = None,
                  approved_design: str | None = None, config_path: str = DEFAULT_CONFIG_PATH,
                  state_path: str = DEFAULT_STATE_PATH, *, authority: Authority | None = None, tracker: Any = None,
                  operation_id: str = "", grant_id: str = "", expected_revision: str = "",
-                 acceptance: dict[str, str] | None = None, verify_observation: Any = None) -> dict[str, Any]:
-    """Close a child only with protected exact-build acceptance and an effect grant.
+                 acceptance: dict[str, str] | None = None, component: dict[str, str] | None = None,
+                 verify_observation: Any = None) -> dict[str, Any]:
+    """Close a child using a protected component or exact-build acceptance and an effect grant.
 
     Comments and label changes are separate operations, never implicit effects.
     """
@@ -2754,6 +2832,29 @@ def ticket_close(config: dict[str, Any], repo_root: Path, ticket_id: str, verifi
     if not verified or comment_text or no_evidence is not None or approved_design is not None:
         raise ValueError("close needs verified acceptance; comments and exceptions require separate decisions")
     parent_id = validate_id(parent)
+    if acceptance is not None and component is not None:
+        raise ValueError("choose one child evidence route")
+    if component is not None:
+        payload = component_close_request(ticket_id, expected_revision, component)
+        ticket = str(payload["ticket"])
+        readback_revision = ""
+        def component_fresh() -> None:
+            _verified_child(authority, tracker, parent_id, ticket, payload["component"], verify_observation, operation_id)
+            _close_child_revision(tracker, payload["ticket"], parent_id, expected_revision, "open")
+        def component_matches(obj: dict[str, Any]) -> bool:
+            nonlocal readback_revision
+            if (_issue_num(obj) != payload["ticket"] or _issue_state(obj) != "closed"
+                    or not isinstance(obj.get("revision"), str) or not obj["revision"].strip()):
+                return False
+            readback_revision = obj["revision"]
+            return True
+        def component_recheck() -> None:
+            _verified_child(authority, tracker, parent_id, ticket, payload["component"], verify_observation,
+                            operation_id, allow_closed=True)
+            _close_child_revision(tracker, payload["ticket"], parent_id, readback_revision, "closed")
+        _authorized_effect(authority, tracker, parent_id, operation_id, grant_id, "close-issue", payload,
+                           component_matches, component_fresh, component_recheck)
+        return {"ticket": payload["ticket"], "closed": True, "verified": True, "operation_id": operation_id}
     payload = close_request(ticket_id, expected_revision, acceptance or {})
     def fresh() -> None:
         _verified_build(authority, tracker, parent_id, payload["acceptance"], verify_observation, operation_id)
@@ -2766,6 +2867,11 @@ def ticket_close(config: dict[str, Any], repo_root: Path, ticket_id: str, verifi
         return _issue_num(obj) == payload["ticket"] and _issue_state(obj) == "closed"
     def recheck() -> None:
         _verified_build(authority, tracker, parent_id, payload["acceptance"], verify_observation, operation_id)
+        for observed in (tracker.current_issue(payload["ticket"]), tracker.read_issue(payload["ticket"])):
+            issue = observed.get("issue") if isinstance(observed, dict) and observed.get("complete") is True else None
+            if (not isinstance(issue, dict) or _issue_num(issue) != payload["ticket"]
+                    or _issue_state(issue) != "closed" or _extract_parent_from_issue(issue) != int(parent_id)):
+                raise ValueError("current child readback is not closed under the approved parent")
     _authorized_effect(authority, tracker, parent_id, operation_id, grant_id, "close-issue", payload, matches, fresh, recheck)
     return {"ticket": payload["ticket"], "closed": True, "verified": True, "operation_id": operation_id}
 

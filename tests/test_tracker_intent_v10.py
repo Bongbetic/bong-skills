@@ -4,6 +4,7 @@ These fixtures establish offline behavior only. They do not qualify a live host
 or provider, and execution belongs in a separately authorized target.
 """
 import copy
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -11,8 +12,14 @@ from unittest import mock
 
 import helpers  # noqa: F401
 import bong_authority
+import bong_contract
+import bong_flow
+import bong_hosts
 import bong_tracker
+import bong_worktree
 from test_acceptance_v10 import ProtectedAcceptanceFixture
+from test_execution_v10 import setup_git_candidate
+from test_decisions import snapshot as decision_snapshot
 
 START = "2020-01-01T00:00:00+00:00"
 END = "2100-01-01T00:00:00+00:00"
@@ -80,6 +87,39 @@ class SyntheticTracker:
 
     def readback(self, kind, payload, operation_id):
         return copy.deepcopy(self.results.get(operation_id, {"complete": True, "matches": []}))
+
+
+class ConnectedCloseTracker(SyntheticTracker):
+    """A synthetic provider with one revisioned view for reads, effects and lookup."""
+
+    def __init__(self, source):
+        super().__init__()
+        self.source = source
+        self.project_id = source.project_id
+        for issue in source.issues.values():
+            issue.setdefault("revision", "r1")
+
+    def read_issue(self, number):
+        return self.source.read_issue(number)
+
+    def current_issue(self, number):
+        return self.read_issue(number)
+
+    def current_spec_revision(self, parent):
+        return self.source.current_spec_revision(parent)
+
+    def submit(self, kind, payload, operation_id):
+        if kind != "close-issue":
+            return super().submit(kind, payload, operation_id)
+        issue = self.source.issues[payload["ticket"]]
+        if issue["state"] != "open" or issue["revision"] != payload["expected_revision"]:
+            raise ValueError("synthetic provider revision precondition failed")
+        self.effects.append((kind, copy.deepcopy(payload), operation_id))
+        issue["state"], issue["revision"] = "closed", "r2"
+        self.results[operation_id] = {"complete": True, "matches": [
+            {"number": payload["ticket"], "state": "closed", "revision": "r2"}]}
+        if self.raise_after_submit:
+            raise ConnectionError("synthetic lost close response")
 
 
 class ProtectedTrackerTests(unittest.TestCase):
@@ -337,6 +377,176 @@ class ProtectedDeliveryTests(unittest.TestCase):
                 bong_tracker._verified_build(fixture.auth, tracker, "1", receipt, fixture.verify, "proposal")
             self.assertEqual(tracker.effects, [])
 
+
+class ProtectedChildCloseTests(unittest.TestCase):
+    def integrated_fixture(self, folder, **options):
+        fixture = ProtectedAcceptanceFixture(Path(folder), setup_repo=setup_git_candidate, **options)
+        component = {"attempt": fixture.attempt, "review_event": "review-event", "integration_operation": "integrate-a"}
+        integration = bong_worktree.merge_payload("1", "2", fixture.attempt, fixture.head, fixture.base, "review-event")
+        fixture.effect_grant("integrate-a", "integrate-ticket", integration, "integrate-a")
+        bong_worktree.merge_ticket("1", "2", fixture.repo, authority=fixture.auth, attempt_key=fixture.attempt,
+            expected_head=fixture.head, expected_base=fixture.base, review_event="review-event",
+            operation_id="integrate-a", grant_id="integrate-a", verify_observation=fixture.verify)
+        return fixture, component, ConnectedCloseTracker(fixture.tracker)
+
+    def observe(self, fixture):
+        def verify(kind, value):
+            if kind != "integration":
+                return True
+            result = subprocess.run(["git", "merge-base", "--is-ancestor", value["merged_head"],
+                                     "refs/heads/" + value["target_branch"]], cwd=fixture.repo,
+                                    check=False, capture_output=True)
+            return result.returncode == 0
+        return verify
+
+    def close(self, fixture, tracker, ticket, component, operation, *, verify=None, revision="r1"):
+        payload = bong_tracker.component_close_request(ticket, revision, component)
+        fixture.effect_grant(operation, "close-issue", payload, operation)
+        return bong_tracker.ticket_close({}, fixture.repo, ticket, True, parent="1", authority=fixture.auth,
+            tracker=tracker, operation_id=operation, grant_id=operation, expected_revision=revision,
+            component=component, verify_observation=verify or self.observe(fixture))
+
+    def test_integrated_child_close_unblocks_dependent_before_final_acceptance(self):
+        with tempfile.TemporaryDirectory() as folder:
+            fixture, component, tracker = self.integrated_fixture(folder, dependent_worker=True)
+            request = {"project": "project-1", "parent": "1", "assignment": "3"}
+            with self.assertRaises(ValueError):
+                bong_hosts._fresh_tracker(tracker, fixture.auth, request)
+            with self.assertRaises(ValueError):
+                fixture.accept()
+            self.assertIsNone(fixture.auth.load_event("project-1", "1", "2", fixture.attempt, "build-event"))
+            self.assertTrue(self.close(fixture, tracker, "2", component, "close-a")["closed"])
+            observation = bong_hosts._fresh_tracker(tracker, fixture.auth, request)
+            self.assertEqual(observation["state"], "ready-for-agent")
+            self.assertEqual(observation["blockers"], [2])
+            merged_head = fixture.auth.load_operation("project-1", "1", "integrate-a")["proof"]["merged_head"]
+            child = fixture.intents["T2"]
+            checkout_request = bong_worktree.preparation_payload("1", fixture.repo, merged_head, ticket_id="3",
+                                                                scope_fingerprint=child["fingerprint"])
+            fixture.effect_grant("prepare-b", "create-ticket-worktree", checkout_request, "prepare-b")
+            checkout = bong_worktree.create_ticket_worktree("1", "3", fixture.repo, authority=fixture.auth,
+                expected_base=merged_head, operation_id="prepare-b", grant_id="prepare-b", verify_observation=fixture.verify)
+            path = checkout["worktree"]
+            files = ["tests/second.py"]
+            actions = ["edit_test"]
+            digest = bong_authority.work_fingerprint("project-1", "1", "3", "attempt-b", path, merged_head,
+                                                     "test", actions, child["content"]["touches"], files)
+            fixture.approve("work-b-approval", digest)
+            fixture.auth.record_work_grant("project-1", "1", "3", "attempt-b", path, merged_head, "test", actions,
+                child["content"]["touches"], files, "work-b", fixture.generation,
+                approval_id="work-b-approval", starts_at=START, expires_at=END)
+            snapshot = decision_snapshot()
+            condition = bong_contract.fingerprint(child["content"]["criteria"][0])
+            snapshot.update(condition_id="AC-2", condition={"approved": condition, "current": condition},
+                            spec_revision=child["content"]["spec_revision"],
+                            rules_fingerprint=fixture.current["rules_fingerprint"], tracker_observation=observation,
+                            host_request_digest="f" * 64)
+            snapshot["owner"].update(expected=fixture.generation, supplied=fixture.generation)
+            for key in ("request", "grant"):
+                snapshot[key].update(checkout=path, revision=merged_head, files=files)
+            def reserve():
+                return fixture.auth.reserve("project-1", "1", "3", "attempt-b", fixture.generation,
+                    child["fingerprint"], path, merged_head, "test", actions, selectors=child["content"]["touches"],
+                    resource_groups=[], user_capacity=1, host_capacity=1, isolation_verified=True, resources_complete=True,
+                    decision_snapshot=snapshot, work_grant_id="work-b", host_request_digest="f" * 64)
+            with self.assertRaises(bong_authority.AuthorityError):
+                reserve()
+            release = bong_flow.release_payload("1", "2", fixture.attempt, "integrated", "ready-for-agent", "integrated")
+            fixture.effect_grant("release-a", "release-claim", release, "release-a")
+            bong_flow.release_ticket({}, fixture.repo, 2, "ready-for-agent", "integrated", authority=fixture.auth,
+                parent=1, attempt_key=fixture.attempt, disposition="integrated", operation_id="release-a",
+                grant_id="release-a", verify_observation=fixture.verify)
+            self.assertEqual(reserve()["state"], "reserved")
+            self.assertIsNone(fixture.auth.load_event("project-1", "1", "2", fixture.attempt, "build-event"))
+
+    def test_resolved_human_child_closes_without_a_worker(self):
+        with tempfile.TemporaryDirectory() as folder:
+            fixture, component, tracker = self.integrated_fixture(folder, human=True, human_dependency=True)
+            request = {"project": "project-1", "parent": "1", "assignment": "3"}
+            with self.assertRaises(ValueError):
+                bong_hosts._fresh_tracker(tracker, fixture.auth, request, accepting=True)
+            self.assertTrue(self.close(fixture, tracker, "2", component, "close-a")["closed"])
+            fixture.record_human()
+            self.assertIsNone(fixture.auth.get_reservation("project-1", "1", "3", "human-op"))
+            self.assertTrue(self.close(fixture, tracker, "3", {"human_operation": "human-op"}, "close-human")["closed"])
+            self.assertEqual(tracker.source.issues[3]["state"], "closed")
+
+    def test_interrupted_close_reconciles_without_a_second_submission(self):
+        with tempfile.TemporaryDirectory() as folder:
+            fixture, component, tracker = self.integrated_fixture(folder)
+            request = bong_tracker.component_close_request("2", "r1", component)
+            fixture.effect_grant("close-a", "close-issue", request, "close-a")
+            options = {"parent": "1", "authority": fixture.auth, "tracker": tracker, "operation_id": "close-a",
+                       "grant_id": "close-a", "expected_revision": "r1", "component": component,
+                       "verify_observation": self.observe(fixture)}
+            tracker.raise_after_submit = True
+            with self.assertRaises(ConnectionError):
+                bong_tracker.ticket_close({}, fixture.repo, "2", True, **options)
+            tracker.raise_after_submit = False
+            self.assertTrue(bong_tracker.ticket_close({}, fixture.repo, "2", True, **options)["closed"])
+            self.assertEqual([entry[0] for entry in tracker.effects], ["close-issue"])
+
+    def test_stale_or_unverified_child_evidence_never_submits(self):
+        for failure in ("missing-integration", "missing-review", "wrong-parent", "hold", "stale-revision",
+                        "revoked-policy", "untrusted-integration"):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as folder:
+                fixture, component, tracker = self.integrated_fixture(folder)
+                parent, revision, observer = "1", "r1", self.observe(fixture)
+                if failure == "missing-integration":
+                    component["integration_operation"] = "unknown"
+                elif failure == "missing-review":
+                    component["review_event"] = "unknown"
+                elif failure == "wrong-parent":
+                    parent = "9"
+                elif failure == "hold":
+                    tracker.source.issues[2]["labels"] = ["ticket", "blocked"]
+                elif failure == "stale-revision":
+                    revision = "stale"
+                elif failure == "revoked-policy":
+                    fixture.auth.revoke_approval("project-1", "policy", fixture.generation)
+                else:
+                    def observer(kind, value):
+                        return kind != "integration"
+                payload = bong_tracker.component_close_request("2", revision, component)
+                if parent == "1":
+                    fixture.effect_grant("close-a", "close-issue", payload, "close-a")
+                else:
+                    digest = bong_authority.effect_fingerprint("project-1", parent, "close-a", "close-issue", payload)
+                    fixture.auth.record_approval("project-1", parent, "wrong-parent-approval", digest, "human", fixture.generation)
+                    fixture.auth.record_effect_grant("project-1", parent, "close-a", "close-issue", payload, "close-a",
+                        fixture.generation, approval_id="wrong-parent-approval", starts_at=START, expires_at=END)
+                with self.assertRaises((ValueError, RuntimeError)):
+                    bong_tracker.ticket_close({}, fixture.repo, "2", True, parent=parent, authority=fixture.auth,
+                        tracker=tracker, operation_id="close-a", grant_id="close-a", expected_revision=revision,
+                        component=component, verify_observation=observer)
+                self.assertEqual(tracker.effects, [])
+
+    def test_human_close_requires_current_decision_and_no_hold(self):
+        for failure in ("missing-decision", "human-hold", "untrusted-decision"):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as folder:
+                fixture, _, tracker = self.integrated_fixture(folder, human=True)
+                component = {"human_operation": "human-op"}
+                observer = self.observe(fixture)
+                if failure == "missing-decision":
+                    component["human_operation"] = "unknown"
+                elif failure == "human-hold":
+                    tracker.source.issues[3]["labels"] = ["ticket", "needs-human"]
+                else:
+                    def observer(kind, value):
+                        return kind != "human"
+                payload = bong_tracker.component_close_request("3", "r1", component)
+                fixture.effect_grant("close-human", "close-issue", payload, "close-human")
+                with self.assertRaises((ValueError, RuntimeError)):
+                    bong_tracker.ticket_close({}, fixture.repo, "3", True, parent="1", authority=fixture.auth,
+                        tracker=tracker, operation_id="close-human", grant_id="close-human", expected_revision="r1",
+                        component=component, verify_observation=observer)
+                self.assertEqual(tracker.effects, [])
+
+
+
+class ProtectedPublicationTests(unittest.TestCase):
+    tracker_for = ProtectedDeliveryTests.tracker_for
+
     def test_publication_rechecks_new_tracker_holds(self):
         with tempfile.TemporaryDirectory() as folder:
             fixture = ProtectedAcceptanceFixture(Path(folder), human=True)
@@ -366,12 +576,28 @@ class ProtectedDeliveryTests(unittest.TestCase):
                 **{key: fixture.current[key] for key in ("head", "base", "destination")}}
             tracker.current[2] = {"complete": True, "issue": {"number": 2, "state": "open", "revision": "r1",
                                   "labels": ["ticket"], "body": "Parent: #1"}}
+            submit = tracker.submit
+            def close_and_sync(kind, payload, operation_id):
+                result = submit(kind, payload, operation_id)
+                if kind == "close-issue":
+                    tracker.current[2]["issue"]["state"] = "closed"
+                    fixture.tracker.issues[2]["state"] = "closed"
+                return result
+            tracker.submit = close_and_sync
             close = bong_tracker.close_request("2", "r1", receipt)
             fixture.effect_grant("close", "close-issue", close, "close-grant")
             result = bong_tracker.ticket_close({}, fixture.repo, "2", True, parent="1", authority=fixture.auth,
                 tracker=tracker, operation_id="close", grant_id="close-grant", expected_revision="r1",
                 acceptance=receipt, verify_observation=fixture.verify)
             self.assertTrue(result["closed"])
+            tracker.current[2]["issue"]["state"] = "open"
+            fixture.tracker.issues[2]["state"] = "open"
+            with self.assertRaises(ValueError):
+                bong_tracker.ticket_close({}, fixture.repo, "2", True, parent="1", authority=fixture.auth,
+                    tracker=tracker, operation_id="close", grant_id="close-grant", expected_revision="r1",
+                    acceptance=receipt, verify_observation=fixture.verify)
+            self.assertEqual([effect[0] for effect in tracker.effects], ["close-issue"])
+            tracker.current[2]["issue"]["state"] = "closed"
             fixture.tracker.issues[2]["state"] = "closed"
             proposal = {**{key: fixture.current[key] for key in ("head", "base", "destination")},
                         "title": "Review build", "body": "Please review.", "draft": True}

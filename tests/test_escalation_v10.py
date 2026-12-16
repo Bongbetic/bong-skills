@@ -28,7 +28,8 @@ class EscalationFixture:
         self.gen = self.auth.owner_generation()
         self.selectors = ["literal:tests/example.py"]
         self.condition = {"id": "AC-1", "text": "The change works."}
-        content = {"touches": self.selectors, "criteria": [self.condition], "spec_revision": REVISION, "dependencies": []}
+        content = {"touches": self.selectors, "criteria": [self.condition], "spec_revision": REVISION,
+                   "dependencies": [], "initial_state": "ready-for-agent"}
         self.scope = fingerprint(content)
         intents = {"T1": {"content": content, "fingerprint": self.scope}}
         self.approve("intent", intent_set_fingerprint(intents))
@@ -307,6 +308,32 @@ class TestEscalationV10(unittest.TestCase):
                 str(f.checkout), f.base, "test", ["edit_test"], selectors=f.selectors, resource_groups=[],
                 user_capacity=1, host_capacity=1, isolation_verified=True, resources_complete=True,
                 decision_snapshot=data, work_grant_id="next-work", host_request_digest="d" * 64)
+
+    def test_build_parent_mismatch_cannot_clear_a_delivery_outcome(self):
+        for changed in ("outer", "current", "record"):
+            with self.subTest(changed=changed), tempfile.TemporaryDirectory() as folder:
+                f = ProtectedAcceptanceFixture(Path(folder))
+                record, current = dict(f.record), dict(f.current)
+                if changed == "record":
+                    record["parent"] = "other-parent"
+                elif changed == "current":
+                    current["parent"] = "other-parent"
+                event = {"kind": "build-acceptance", "ordinal": 6,
+                         "parent": "other-parent" if changed == "outer" else f.parent,
+                         "bindings": f.bindings, "record": record, "current": current, "conditions": ["AC-1"]}
+                f.auth.record_event("project-1", f.ticket, f.attempt, "mismatched-build", event, f.generation)
+                payload = {"parent": f.parent, "ticket": f.ticket, "attempt": f.attempt,
+                           "disposition": "integrated", "to": "ready-for-agent", "reason": "fixture"}
+                f.effect_grant("release-op", "release-claim", payload, "release")
+                f.auth.begin_operation("project-1", f.parent, "release-op", "release-claim", payload,
+                                       f.generation, grant_id="release")
+                f.auth.finish_operation("project-1", f.parent, "release-op", "completed", f.generation,
+                                        proof={"release": payload})
+                f.auth.release("project-1", f.parent, f.ticket, f.attempt, f.generation,
+                               operation_id="release-op", grant_id="release", payload=payload)
+                with self.assertRaises(AuthorityError):
+                    f.auth.escalation_status("project-1", f.parent, f.ticket, f.intents["T1"]["fingerprint"],
+                                              f.intents["T1"]["content"]["spec_revision"], f.generation)
 
     def test_settled_unknown_outcome_still_holds_and_choices_are_visible(self):
         f = self.fixture

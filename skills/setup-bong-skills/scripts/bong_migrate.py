@@ -14,7 +14,7 @@ import shutil
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Callable, Iterator, TypeGuard
+from typing import Any, Callable, Generator, TypeGuard
 
 try:
     import fcntl
@@ -54,6 +54,16 @@ def _hash_file(path: Path) -> str:
         for chunk in iter(lambda: source.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def _metadata_hash(path: Path) -> str | None:
+    if path.is_symlink():
+        raise ValueError(f"managed path is a symlink: {path}")
+    if not path.exists():
+        return None
+    if not path.is_file():
+        raise ValueError(f"managed path is not a regular file: {path}")
+    return _hash_file(path)
 
 
 def _write_json(path: Path, value: Any) -> None:
@@ -239,8 +249,11 @@ def _active_pair(runtime: Path, pointer: Any, journal: Any) -> bool:
 
 
 def _project_snapshot(project: Path) -> dict[str, str]:
+    def fail_walk(error: OSError) -> None:
+        raise ValueError(f"cannot inventory project directory: {error}") from error
+
     files: dict[str, str] = {}
-    for base, directories, names in os.walk(project, followlinks=False):
+    for base, directories, names in os.walk(project, followlinks=False, onerror=fail_walk):
         directory = Path(base)
         directories[:] = [name for name in directories
                           if name != ".git" and (directory / name) != project / ".bong" / "runtime"]
@@ -304,11 +317,22 @@ def _legacy(project: Path) -> tuple[bool, bool, bool]:
     return legacy, newer, mixed
 
 
-def _translated_config(project: Path) -> dict[str, Any] | None:
+def _translated_config(project: Path, expected_hash: str | None) -> dict[str, Any] | None:
     path = project / ".bong" / "config.json"
-    if not path.exists():
+    if expected_hash is None:
+        if path.exists() or path.is_symlink():
+            raise ValueError("project changed while preparing the preview")
         return None
-    config = _read_json(path)
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("project changed while preparing the preview")
+    contents = path.read_bytes()
+    if hashlib.sha256(contents).hexdigest() != expected_hash:
+        raise ValueError("project changed while preparing the preview")
+    return _translate_config(_parse_object(contents))
+
+
+def _translate_config(config: dict[str, Any]) -> dict[str, Any]:
+    """Translate a captured config, without rereading a possibly changing target."""
     runtime = config.get("runtime", {})
     if not isinstance(runtime, dict):
         raise ValueError("legacy runtime configuration is missing or malformed")
@@ -359,13 +383,18 @@ def preview(project: Path, candidate: Path) -> dict[str, Any]:
     invalid_metadata = False
     for name in ("current.json", "journal.json"):
         path = runtime / name
+        if path.is_symlink():
+            raise ValueError(f"managed path is a symlink: {path}")
         if not path.exists():
             metadata.append(None)
             metadata_hashes.append(None)
             continue
-        metadata_hashes.append(_hash_file(path))
+        if not path.is_file():
+            raise ValueError(f"managed path is not a regular file: {path}")
+        contents = path.read_bytes()
+        metadata_hashes.append(hashlib.sha256(contents).hexdigest())
         try:
-            metadata.append(_read_json(path))
+            metadata.append(_parse_object(contents))
         except (OSError, ValueError, UnicodeError):
             metadata.append(None)
             invalid_metadata = True
@@ -386,7 +415,8 @@ def preview(project: Path, candidate: Path) -> dict[str, Any]:
         classification = "mixed"
     else:
         classification = "legacy" if legacy else "fresh"
-    config = _translated_config(project) if classification == "legacy" else None
+    config = (_translated_config(project, project_files.get(".bong/config.json"))
+              if classification == "legacy" else None)
     basis = {"project": str(project), "candidate": str(candidate), "generation": generation,
              "project_files": project_files, "pointer": pointer, "journal": journal,
              "metadata_hashes": metadata_hashes, "translated_config": config, "classification": classification}
@@ -396,12 +426,14 @@ def preview(project: Path, candidate: Path) -> dict[str, Any]:
     return {"classification": classification, "legacy_present": legacy, "generation": generation,
             "fingerprint": _digest(basis), "managed_files": sorted(manifest["files"]),
             "project_file_count": len(project_files), "config_conversion": config is not None,
+            "project_snapshot_digest": _digest(project_files), "pointer_hash": metadata_hashes[0],
+            "journal_hash": metadata_hashes[1],
             "reconciliation_required": classification == "legacy", "candidate": str(candidate), "project": str(project),
             "recovery": recovery}
 
 
 @contextmanager
-def _lock(project: Path) -> Iterator[None]:
+def _lock(project: Path) -> Generator[None, None, None]:
     if fcntl is None:
         raise ValueError("installation locking is unavailable; use a supported trusted host")
     _validate_layout(project)
@@ -448,32 +480,54 @@ def activate(project: Path, candidate: Path, fingerprint: str, evidence: dict[st
         runtime = _runtime(project)
         manifest = inventory(candidate)
         generation = _digest(manifest)
+        if generation != initial["generation"]:
+            raise ValueError("candidate changed from the approved generation")
         pointer_path, journal_path = runtime / "current.json", runtime / "journal.json"
-        previous = _read_json(pointer_path) if pointer_path.exists() else None
-        previous_journal = _read_json(journal_path) if journal_path.exists() else None
+        if (_metadata_hash(pointer_path) != initial["pointer_hash"]
+                or _metadata_hash(journal_path) != initial["journal_hash"]):
+            raise ValueError("installation metadata changed after preview")
+        pointer_bytes = pointer_path.read_bytes() if initial["pointer_hash"] is not None else None
+        journal_bytes = journal_path.read_bytes() if initial["journal_hash"] is not None else None
+        if ((hashlib.sha256(pointer_bytes).hexdigest() if pointer_bytes is not None else None) != initial["pointer_hash"]
+                or (hashlib.sha256(journal_bytes).hexdigest() if journal_bytes is not None else None) != initial["journal_hash"]):
+            raise ValueError("installation metadata changed during backup")
+        previous = _parse_object(pointer_bytes) if pointer_bytes is not None else None
+        previous_journal = _parse_object(journal_bytes) if journal_bytes is not None else None
         if previous is not None and not _active_pair(runtime, previous, previous_journal):
             raise ValueError("previous pointer and active journal cannot be verified")
-        previous_pointer_bytes = pointer_path.read_bytes() if previous is not None else None
-        previous_journal_bytes = journal_path.read_bytes() if previous is not None else None
+        previous_pointer_bytes = pointer_bytes if previous is not None else None
+        previous_journal_bytes = journal_bytes if previous is not None else None
         if previous is not None:
             if previous_pointer_bytes is None or previous_journal_bytes is None:
                 raise ValueError("previous installation metadata is missing")
-            if _parse_object(previous_pointer_bytes) != previous or _parse_object(previous_journal_bytes) != previous_journal:
-                raise ValueError("previous installation metadata changed during backup")
+        baseline = _project_snapshot(project)
+        if _digest(baseline) != initial["project_snapshot_digest"]:
+            raise ValueError("project changed after the approved preview")
         old_config = project / ".bong" / "config.json"
+        original_config = old_config.read_bytes() if old_config.exists() else None
+        if ((hashlib.sha256(original_config).hexdigest() if original_config is not None else None)
+                != baseline.get(".bong/config.json")):
+            raise ValueError("project changed while capturing the approved configuration")
+        translated = (_translate_config(_parse_object(original_config))
+                      if initial["classification"] == "legacy" and original_config is not None else None)
+        _validate_layout(project)
+        if (_project_snapshot(project) != baseline or _metadata_hash(pointer_path) != initial["pointer_hash"]
+                or _metadata_hash(journal_path) != initial["journal_hash"]):
+            raise ValueError("project changed before the activation checkpoint")
         backup_id = uuid.uuid4().hex
         backup = runtime / "backups" / backup_id
         backup.mkdir(parents=True)
         _sync_directory(backup.parent)
         _sync_directory(runtime)
-        original_config = old_config.read_bytes() if old_config.exists() else None
         if original_config is not None:
             _write_bytes(backup / "config.json", original_config)
         if previous_pointer_bytes is not None and previous_journal_bytes is not None:
             _write_bytes(backup / "previous-pointer.json", previous_pointer_bytes)
             _write_bytes(backup / "previous-journal.json", previous_journal_bytes)
-        baseline = _project_snapshot(project)
-        translated = _translated_config(project) if initial["classification"] == "legacy" else None
+        _validate_layout(project)
+        if (_project_snapshot(project) != baseline or _metadata_hash(pointer_path) != initial["pointer_hash"]
+                or _metadata_hash(journal_path) != initial["journal_hash"]):
+            raise ValueError("project changed before the activation checkpoint")
         journal: dict[str, Any] = {"schema": 1, "phase": "preparing", "generation": generation,
                                    "activation_id": backup_id,
                                    "preview": fingerprint, "backup": backup_id, "previous": previous,
@@ -487,6 +541,7 @@ def activate(project: Path, candidate: Path, fingerprint: str, evidence: dict[st
                                                               if translated is not None else None),
                                    "legacy": initial["classification"] == "legacy", "effects": []}
         _write_json(runtime / "journal.json", journal)
+        expected_journal_hash = _metadata_hash(journal_path)
         target = runtime / "generations" / generation
         staging = runtime / "generations" / f".staging-{uuid.uuid4().hex}"
         staging.mkdir(parents=True)
@@ -505,10 +560,41 @@ def activate(project: Path, candidate: Path, fingerprint: str, evidence: dict[st
             shutil.rmtree(staging)
         else:
             os.replace(staging, target)
+
+        def verify_switch_inputs(expected_snapshot: dict[str, str]) -> None:
+            """Recheck the approved source, staged target and project under the installation boundary."""
+            _authorize(project, "activate", fingerprint, evidence, installation_authorizer)
+            _validate_layout(project)
+            if (_metadata_hash(pointer_path) != initial["pointer_hash"]
+                    or _metadata_hash(journal_path) != expected_journal_hash
+                    or _read_json(journal_path) != journal):
+                raise ValueError("installation metadata changed during staging; recovery is required")
+            _verified_backup(runtime, journal)
+            if _digest(inventory(candidate)) != initial["generation"]:
+                raise ValueError("candidate changed from the approved generation during staging")
+            if not verify_generation(target, initial["generation"]):
+                raise ValueError("staged generation changed before the switch; recovery is required")
+            _validate_layout(project)
+            if _project_snapshot(project) != expected_snapshot:
+                raise ValueError("project changed during staging; recovery is required")
+            if (_metadata_hash(pointer_path) != initial["pointer_hash"]
+                    or _metadata_hash(journal_path) != expected_journal_hash
+                    or _read_json(journal_path) != journal):
+                raise ValueError("installation metadata changed during staging; recovery is required")
+
+        verify_switch_inputs(baseline)
         journal["phase"] = "switching"
         _write_json(runtime / "journal.json", journal)
+        expected_journal_hash = _metadata_hash(journal_path)
+        verify_switch_inputs(baseline)
+        after_translation = dict(baseline)
         if translated is not None:
+            translated_hash = journal.get("translated_config_hash")
+            if not _generation_id(translated_hash):
+                raise ValueError("translated configuration hash is invalid")
             _write_json(old_config, translated)
+            after_translation[".bong/config.json"] = translated_hash
+        verify_switch_inputs(after_translation)
         _write_json(runtime / "current.json", {"schema": 1, "generation": generation})
         if not verify_generation(target, generation):
             raise ValueError("activated generation failed verification; recovery is required")
