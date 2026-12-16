@@ -421,6 +421,20 @@ class Authority:
         row = self.load_intent_by_ref(project_id, parent, local_ref)
         return None if row is None else row["ticket_id"]
 
+    def lookup_managed_ticket(self, project_id, parent, ticket_id):
+        """Find a binding even if its protected approval was withdrawn."""
+        self._project(project_id)
+        _require_texts(parent, ticket_id)
+        with self._connection() as db:
+            parent = self._parent(db, project_id, parent)
+            row = db.execute("SELECT i.local_ref,i.ticket_id,i.fingerprint,i.content,a.active FROM intents i "
+                             "JOIN approvals a ON a.id=i.approval_id WHERE i.project=? AND i.parent=? AND i.ticket_id=?",
+                             (project_id, parent, ticket_id)).fetchone()
+        if row is None:
+            return None
+        return {"local_ref": row["local_ref"], "ticket_id": row["ticket_id"], "fingerprint": row["fingerprint"],
+                "content": json.loads(row["content"]), "active": bool(row["active"])}
+
     def load_parent_intents(self, project_id, parent):
         """Return the complete current approved intent set and its bindings."""
         self._project(project_id)
@@ -757,6 +771,192 @@ class Authority:
         if row is None or not row["active"] or row["revision"] != policy_revision:
             raise AuthorityError("current protected policy and rules decision are required")
 
+    def _predecessor_binding(self, db, project, parent, predecessor, content, binding, policy, *, integrated):
+        """Check a protected child binding without revisiting tracker dependencies."""
+        ticket, fingerprint, revision = predecessor["ticket_id"], predecessor["fingerprint"], content["spec_revision"]
+        if not isinstance(binding, dict):
+            return False
+        if set(binding) == {"human_operation"}:
+            if content.get("initial_state") not in ("needs-human", "needs-grilling") or not _text(binding["human_operation"]):
+                return False
+            row = db.execute("SELECT kind,payload,state,outcome,proof FROM operations WHERE project=? AND parent=? AND operation_id=?",
+                             (project, parent, binding["human_operation"])).fetchone()
+            if row is None or row["kind"] != "human-observation" or row["state"] != "completed" or row["outcome"] != "completed":
+                return False
+            observation, proof = json.loads(row["payload"]), json.loads(row["proof"] or "null")
+            if (not isinstance(observation, dict) or proof != {"kind": "human-observation", "observation": observation}
+                    or observation.get("project") != project or observation.get("parent") != parent
+                    or observation.get("ticket") != ticket or observation.get("scope_fingerprint") != fingerprint
+                    or observation.get("spec_revision") != revision
+                    or not all(_text(observation.get(key)) for key in ("owner", "actor", "screen", "revision", "evidence"))
+                    or observation["owner"] != observation["actor"]):
+                return False
+            conditions = [item["id"] for item in content.get("criteria", [])]
+            cases = observation.get("cases")
+            return (bool(conditions) and len(conditions) == len(set(conditions)) and isinstance(cases, list)
+                    and len(cases) == len(conditions) and all(isinstance(case, dict) for case in cases)
+                    and {case.get("id") for case in cases} == set(conditions)
+                    and all(case.get("status") == "passed" and all(case.get(k) for k in ("expected", "actual", "evidence"))
+                            and case.get("expected") == case.get("actual") for case in cases))
+        keys = {"attempt", "review_event", "integration_operation"} if integrated else {"attempt", "review_event"}
+        if set(binding) != keys or content.get("initial_state") != "ready-for-agent" or not all(_text(v) for v in binding.values()):
+            return False
+        attempt = db.execute("SELECT state,phase,fingerprint FROM attempts WHERE project=? AND parent=? AND assignment=? AND attempt_key=?",
+                             (project, parent, ticket, binding["attempt"])).fetchone()
+        event = db.execute("SELECT payload FROM events WHERE project=? AND assignment=? AND attempt_key=? AND event_id=?",
+                           (project, ticket, binding["attempt"], binding["review_event"])).fetchone()
+        if (attempt is None or attempt["state"] not in ("settled", "released") or attempt["phase"] != "review"
+                or attempt["fingerprint"] != fingerprint or event is None):
+            return False
+        payload = json.loads(event["payload"])
+        review = payload.get("record") if isinstance(payload, dict) and payload.get("kind") == "independent-review" else None
+        if (not isinstance(review, dict) or review.get("project") != project or review.get("parent") != parent
+                or review.get("assignment") != ticket or review.get("attempt") != binding["attempt"]
+                or review.get("scope_fingerprint") != fingerprint or review.get("spec_revision") != revision
+                or review.get("policy_revision") != policy["revision"] or review.get("rules_fingerprint") != policy["rules_fingerprint"]
+                or review.get("verdict") != "pass" or review.get("independent") is not True
+                or not _text(review.get("reviewer")) or not _text(review.get("implementer"))
+                or review["reviewer"] == review["implementer"] or not _text(review.get("evidence"))
+                or not isinstance(review.get("head"), str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", review["head"])):
+            return False
+        try:
+            self._require_delivery_in_db(db, project, parent, ticket, binding["attempt"], review)
+        except (AuthorityError, KeyError, TypeError, ValueError):
+            return False
+        if not integrated:
+            return True
+        integration = db.execute("SELECT kind,payload,state,outcome,proof FROM operations WHERE project=? AND parent=? AND operation_id=?",
+                                 (project, parent, binding["integration_operation"])).fetchone()
+        if integration is None or integration["kind"] != "integrate-ticket" or integration["state"] != "completed" or integration["outcome"] != "completed":
+            return False
+        expected = {"parent": parent, "ticket": ticket, "attempt": binding["attempt"], "head": review["head"],
+                    "base": review.get("integration_base"), "review_event": binding["review_event"]}
+        proof = json.loads(integration["proof"] or "null")
+        merged = proof.get("merged_head") if isinstance(proof, dict) else None
+        return (json.loads(integration["payload"]) == expected and isinstance(merged, str)
+                and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", merged) is not None
+                and proof == {**expected, "merged_head": merged})
+
+    def _predecessor_build_binding(self, db, project, parent, predecessor, content, reference, policy):
+        if (not isinstance(reference, dict) or set(reference) != {"ticket", "attempt", "event_id"}
+                or not all(_text(value) for value in reference.values())):
+            return False
+        row = db.execute("SELECT e.payload FROM events e JOIN attempts a ON a.project=e.project "
+                         "AND a.assignment=e.assignment AND a.attempt_key=e.attempt_key "
+                         "WHERE a.project=? AND a.parent=? AND a.assignment=? AND a.attempt_key=? AND e.event_id=?",
+                         (project, parent, reference["ticket"], reference["attempt"], reference["event_id"])).fetchone()
+        if row is None:
+            return False
+        from bong_acceptance import evaluate
+        event = json.loads(row["payload"])
+        current = event.get("current") if isinstance(event, dict) else None
+        record = event.get("record") if isinstance(event, dict) else None
+        bindings = event.get("bindings") if isinstance(event, dict) else None
+        if (not isinstance(event, dict) or event.get("kind") != "build-acceptance" or event.get("parent") != parent
+                or not isinstance(current, dict) or current.get("project") != project or current.get("parent") != parent
+                or current.get("spec_revision") != content["spec_revision"] or current.get("policy_revision") != policy["revision"]
+                or current.get("rules_fingerprint") != policy["rules_fingerprint"] or not isinstance(record, dict)
+                or record.get("independent") is not True or record.get("project") != project or record.get("parent") != parent
+                or record.get("spec_revision") != content["spec_revision"] or not isinstance(bindings, list)):
+            return False
+        manifest = db.execute("SELECT i.local_ref,i.ticket_id,i.fingerprint,i.content,a.active FROM intents i "
+                              "JOIN approvals a ON a.id=i.approval_id WHERE i.project=? AND i.parent=?", (project, parent)).fetchall()
+        if not manifest or any(not item["active"] or not _text(item["ticket_id"]) for item in manifest):
+            return False
+        approved_set = {item["local_ref"]: {"fingerprint": item["fingerprint"], "content": json.loads(item["content"])}
+                        for item in manifest}
+        conditions = sorted(case["id"] for item in approved_set.values() for case in item["content"].get("criteria", []))
+        if (current.get("scope_fingerprint") != _fingerprint(approved_set) or not conditions
+                or len(conditions) != len(set(conditions)) or event.get("conditions") != conditions
+                or len(bindings) != len(manifest) or any(not isinstance(item, dict) for item in bindings)
+                or {item.get("ticket") for item in bindings} != {item["ticket_id"] for item in manifest}
+                or not evaluate(record, current, conditions)["eligible"]):
+            return False
+        implementation = [item for item in bindings if isinstance(item, dict) and "attempt" in item]
+        if (not implementation or implementation[0].get("ticket") != reference["ticket"]
+                or implementation[0].get("attempt") != reference["attempt"]):
+            return False
+        matches = [item for item in bindings if isinstance(item, dict) and item.get("ticket") == predecessor["ticket_id"]]
+        if len(matches) != 1:
+            return False
+        binding = {key: value for key, value in matches[0].items() if key != "ticket"}
+        if not self._predecessor_binding(db, project, parent, predecessor, content, binding, policy, integrated=False):
+            return False
+        cases = {case.get("id"): case for case in record.get("cases", []) if isinstance(case, dict)}
+        if "human_operation" in binding:
+            human = db.execute("SELECT payload FROM operations WHERE project=? AND parent=? AND operation_id=?",
+                               (project, parent, binding["human_operation"])).fetchone()
+            observation = json.loads(human["payload"])
+            return all(all(cases.get(case["id"], {}).get(key) == case.get(key)
+                           for key in ("status", "expected", "actual", "evidence")) for case in observation["cases"])
+        review_row = db.execute("SELECT payload FROM events WHERE project=? AND assignment=? AND attempt_key=? AND event_id=?",
+                                (project, predecessor["ticket_id"], binding["attempt"], binding["review_event"])).fetchone()
+        review = json.loads(review_row["payload"])["record"]
+        return (review["head"] in current["component_heads"] and any(
+            isinstance(component, dict) and component.get("head") == review["head"]
+            and component.get("reviewer") == review["reviewer"] and component.get("evidence") == review["evidence"]
+            for component in record.get("component_reviews", [])))
+
+    def _require_managed_predecessor(self, db, project, parent, fact, spec_revision, policy):
+        """Require current tracker facts and a matching completed protected close."""
+        if (not isinstance(fact, dict) or set(fact) != {"ticket", "local_ref", "revision", "state", "labels", "approved_fingerprint", "spec_revision"}
+                or type(fact.get("ticket")) is not int or fact["ticket"] < 1 or not _text(fact.get("local_ref"))
+                or not _text(fact.get("revision")) or fact.get("state") != "closed" or not isinstance(fact.get("labels"), list)
+                or any(not _text(label) for label in fact["labels"]) or fact["labels"] != sorted(set(fact["labels"]))
+                or set(fact["labels"]) & {"spec", "blocked", "needs-human", "needs-grilling", "needs-triage"}
+                or len(set(fact["labels"]) & {"ready-for-agent", "in-progress", "in-review"}) > 1):
+            raise AuthorityError("managed predecessor revision, state or holds are unverified")
+        predecessor = db.execute("SELECT i.local_ref,i.ticket_id,i.fingerprint,i.content,a.active FROM intents i "
+                                 "JOIN approvals a ON a.id=i.approval_id WHERE i.project=? AND i.parent=? AND i.ticket_id=?",
+                                 (project, parent, str(fact["ticket"]))).fetchone()
+        if (predecessor is None or not predecessor["active"] or predecessor["local_ref"] != fact["local_ref"]
+                or predecessor["fingerprint"] != fact["approved_fingerprint"]):
+            raise AuthorityError("managed predecessor approval is missing or changed")
+        content = json.loads(predecessor["content"])
+        if (not _text(content.get("spec_revision")) or content["spec_revision"] != spec_revision
+                or fact["spec_revision"] != content["spec_revision"]):
+            raise AuthorityError("managed predecessor specification is stale")
+        operations = db.execute("SELECT operation_id,payload,state,outcome,proof FROM operations "
+                                "WHERE project=? AND parent=? AND kind='close-issue'", (project, parent)).fetchall()
+        matches = []
+        for operation in operations:
+            payload = json.loads(operation["payload"])
+            if not isinstance(payload, dict) or type(payload.get("ticket")) is not int:
+                if operation["state"] != "completed":
+                    raise AuthorityError("ambiguous pending close requires reconciliation")
+                continue
+            if payload["ticket"] != fact["ticket"]:
+                continue
+            if operation["state"] != "completed":
+                raise AuthorityError("managed predecessor close remains pending")
+            proof = json.loads(operation["proof"] or "null")
+            remote = proof.get("object") if isinstance(proof, dict) else None
+            if (operation["outcome"] != "completed" or not _text(payload.get("expected_revision"))
+                    or not isinstance(remote, dict) or proof.get("complete") is not True
+                    or proof.get("kind") != "close-issue" or proof.get("operation_id") != operation["operation_id"]
+                    or str(remote.get("number", remote.get("iid"))) != str(fact["ticket"])
+                    or str(remote.get("state", "")).lower() != "closed" or remote.get("revision") != fact["revision"]):
+                continue
+            component = payload.get("component")
+            if (self._predecessor_binding(db, project, parent, predecessor, content, component, policy, integrated=True)
+                    or self._predecessor_build_binding(db, project, parent, predecessor, content, payload.get("acceptance"), policy)):
+                matches.append(operation["operation_id"])
+        if not matches:
+            raise AuthorityError("managed predecessor has no current revision-bound protected close")
+        return {"state": "verified", "ticket": fact["ticket"], "close_operations": sorted(matches)}
+
+    def require_managed_predecessor(self, project_id, parent, fact, spec_revision):
+        """Recheck one captured predecessor against protected rows during refresh."""
+        self._project(project_id)
+        generation = self.owner_generation()
+        with self._transaction(generation, readonly=True) as db:
+            parent = self._parent(db, project_id, parent)
+            policy = db.execute("SELECT p.revision,p.rules_fingerprint,a.active FROM policies p "
+                                "JOIN approvals a ON a.id=p.approval_id WHERE p.project=?", (project_id,)).fetchone()
+            if policy is None or not policy["active"]:
+                raise AuthorityError("current protected policy is required")
+            return self._require_managed_predecessor(db, project_id, parent, fact, spec_revision, policy)
+
     def _require_current_context(self, db, project_id, parent, assignment, fingerprint, snapshot, *, accepting=False, allow_closed=False):
         """Match captured tracker and condition facts to the protected current intent."""
         rows = db.execute("SELECT i.fingerprint,i.content,i.ticket_id,a.active FROM intents i "
@@ -811,6 +1011,17 @@ class Authority:
                 numbers.append(int(row["ticket_id"]))
         if sorted(numbers) != observation["blockers"]:
             raise AuthorityError("tracker blocker identifiers differ from the approved dependencies")
+        managed = []
+        for number in sorted(set(observation["blockers"] + observation["parent_blockers"])):
+            if db.execute("SELECT 1 FROM intents WHERE project=? AND parent=? AND ticket_id=?",
+                          (project_id, parent, str(number))).fetchone():
+                managed.append(number)
+        facts = observation.get("managed_predecessors", [])
+        if (not isinstance(facts, list) or any(not isinstance(fact, dict) for fact in facts)
+                or [fact.get("ticket") for fact in facts] != managed):
+            raise AuthorityError("complete managed predecessor observations are required")
+        for fact in facts:
+            self._require_managed_predecessor(db, project_id, parent, fact, content["spec_revision"], policy)
         return content
 
     def _launch_approvals(self, db, project, parent, assignment):
@@ -1392,53 +1603,57 @@ class Authority:
             raise AuthorityError("protected review evidence is required")
         with self._transaction(owner_generation, readonly=True) as db:
             parent = self._parent(db, project_id, parent)
-            attempt = db.execute("SELECT * FROM attempts WHERE project=? AND parent=? AND assignment=? AND attempt_key=?",
-                                 (project_id, parent, assignment, attempt_key)).fetchone()
-            if attempt is None or attempt["state"] not in ("settled", "released") or attempt["phase"] != "review":
-                raise AuthorityError("settled reviewed attempt is required")
-            intent = db.execute("SELECT i.fingerprint,i.content,a.active FROM intents i JOIN approvals a ON a.id=i.approval_id "
-                                "WHERE i.project=? AND i.parent=? AND (i.ticket_id=? OR i.local_ref=?)",
-                                (project_id, parent, assignment, assignment)).fetchall()
-            if len(intent) != 1 or not intent[0]["active"] or intent[0]["fingerprint"] != attempt["fingerprint"]:
-                raise AuthorityError("reviewed intent is no longer approved")
-            content = json.loads(intent[0]["content"])
-            if content.get("initial_state") != "ready-for-agent":
-                raise AuthorityError("human-only work cannot be accepted as an implementation")
-            launch = db.execute("SELECT * FROM operations WHERE project=? AND parent=? AND operation_id=?",
-                                (project_id, parent, "launch:" + attempt_key)).fetchone()
-            if (launch is None or launch["kind"] != "launch" or launch["generation"] != attempt["generation"]
-                    or launch["state"] != "completed" or launch["outcome"] != "completed"):
-                raise AuthorityError("protected completed launch is required")
-            launch_payload = json.loads(launch["payload"])
-            self._require_launch_approvals(db, project_id, parent, assignment, launch_payload)
-            actor, head = launch_payload.get("actor"), review.get("head")
-            if (review.get("implementer") != actor or review.get("host_result_event_id") != "host-result:" + attempt_key
-                    or not isinstance(head, str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", head)
-                    or review.get("spec_revision") != content.get("spec_revision")
-                    or review.get("baseline") != attempt["base"]):
-                raise AuthorityError("review differs from the protected actor, result or specification")
-            cycles = review.get("cycles")
-            criteria_items = content.get("criteria", [])
-            criteria = {item["id"]: item for item in criteria_items}
-            if (not criteria or len(criteria) != len(criteria_items) or not isinstance(cycles, list) or len(cycles) != len(criteria)
-                    or any(not isinstance(cycle, dict) for cycle in cycles)
-                    or {cycle.get("condition") for cycle in cycles} != set(criteria)):
-                raise AuthorityError("review must bind every approved condition")
-            for item in cycles:
-                red_id, impl_id, green_id = (item.get(key) for key in ("red_event_id", "implementation_event_id", "green_event_id"))
-                if not all(_text(value) for value in (red_id, impl_id, green_id)):
-                    raise AuthorityError("protected cycle event references are required")
-                red, implementation, green = (_load_observation(db, project_id, assignment, attempt_key, event_id)
-                                              for event_id in (red_id, impl_id, green_id))
-                cycle = {"attempt": attempt_key, "baseline": attempt["base"], "candidate_revision": head,
-                         "verified_revision": head}
-                evidence = {key: red.get(key) for key in ("condition_fingerprint", "attempt", "baseline", "sequence", "observation", "assurance")}
-                _check_red(red, evidence, cycle, _fingerprint(criteria[item["condition"]]), actor)
-                _check_implementation(implementation, red, red_id, cycle, actor)
-                _check_green(green, red, red_id, cycle, actor, implementation, impl_id)
-                _check_host_result(db, project_id, parent, assignment, attempt, launch_payload, actor, head, green)
-                _check_review_cycle(item, red, implementation, green, content["spec_revision"], actor)
-            return {"state": "verified", "head": head, "actor": actor}
+            return self._require_delivery_in_db(db, project_id, parent, assignment, attempt_key, review)
+
+    def _require_delivery_in_db(self, db, project_id, parent, assignment, attempt_key, review):
+        """Validate protected delivery inside an existing owner transaction."""
+        attempt = db.execute("SELECT * FROM attempts WHERE project=? AND parent=? AND assignment=? AND attempt_key=?",
+                             (project_id, parent, assignment, attempt_key)).fetchone()
+        if attempt is None or attempt["state"] not in ("settled", "released") or attempt["phase"] != "review":
+            raise AuthorityError("settled reviewed attempt is required")
+        intent = db.execute("SELECT i.fingerprint,i.content,a.active FROM intents i JOIN approvals a ON a.id=i.approval_id "
+                            "WHERE i.project=? AND i.parent=? AND (i.ticket_id=? OR i.local_ref=?)",
+                            (project_id, parent, assignment, assignment)).fetchall()
+        if len(intent) != 1 or not intent[0]["active"] or intent[0]["fingerprint"] != attempt["fingerprint"]:
+            raise AuthorityError("reviewed intent is no longer approved")
+        content = json.loads(intent[0]["content"])
+        if content.get("initial_state") != "ready-for-agent":
+            raise AuthorityError("human-only work cannot be accepted as an implementation")
+        launch = db.execute("SELECT * FROM operations WHERE project=? AND parent=? AND operation_id=?",
+                            (project_id, parent, "launch:" + attempt_key)).fetchone()
+        if (launch is None or launch["kind"] != "launch" or launch["generation"] != attempt["generation"]
+                or launch["state"] != "completed" or launch["outcome"] != "completed"):
+            raise AuthorityError("protected completed launch is required")
+        launch_payload = json.loads(launch["payload"])
+        self._require_launch_approvals(db, project_id, parent, assignment, launch_payload)
+        actor, head = launch_payload.get("actor"), review.get("head")
+        if (review.get("implementer") != actor or review.get("host_result_event_id") != "host-result:" + attempt_key
+                or not isinstance(head, str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", head)
+                or review.get("spec_revision") != content.get("spec_revision")
+                or review.get("baseline") != attempt["base"]):
+            raise AuthorityError("review differs from the protected actor, result or specification")
+        cycles = review.get("cycles")
+        criteria_items = content.get("criteria", [])
+        criteria = {item["id"]: item for item in criteria_items}
+        if (not criteria or len(criteria) != len(criteria_items) or not isinstance(cycles, list) or len(cycles) != len(criteria)
+                or any(not isinstance(cycle, dict) for cycle in cycles)
+                or {cycle.get("condition") for cycle in cycles} != set(criteria)):
+            raise AuthorityError("review must bind every approved condition")
+        for item in cycles:
+            red_id, impl_id, green_id = (item.get(key) for key in ("red_event_id", "implementation_event_id", "green_event_id"))
+            if not all(_text(value) for value in (red_id, impl_id, green_id)):
+                raise AuthorityError("protected cycle event references are required")
+            red, implementation, green = (_load_observation(db, project_id, assignment, attempt_key, event_id)
+                                          for event_id in (red_id, impl_id, green_id))
+            cycle = {"attempt": attempt_key, "baseline": attempt["base"], "candidate_revision": head,
+                     "verified_revision": head}
+            evidence = {key: red.get(key) for key in ("condition_fingerprint", "attempt", "baseline", "sequence", "observation", "assurance")}
+            _check_red(red, evidence, cycle, _fingerprint(criteria[item["condition"]]), actor)
+            _check_implementation(implementation, red, red_id, cycle, actor)
+            _check_green(green, red, red_id, cycle, actor, implementation, impl_id)
+            _check_host_result(db, project_id, parent, assignment, attempt, launch_payload, actor, head, green)
+            _check_review_cycle(item, red, implementation, green, content["spec_revision"], actor)
+        return {"state": "verified", "head": head, "actor": actor}
 
     def get_reservation(self, project_id, parent, assignment, attempt_key):
         self._project(project_id)

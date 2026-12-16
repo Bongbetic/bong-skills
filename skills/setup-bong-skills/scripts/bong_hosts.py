@@ -363,12 +363,18 @@ def _fresh_tracker(tracker, authority, request, *, accepting=False, allow_closed
     states = ("ready-for-agent", "in-progress", "in-review") if accepting else ("ready-for-agent",)
     if state not in states and not (accepting and allow_closed and issue_status == "closed" and state == "none"):
         raise ValueError("assignment is held or not ready")
-    def lookup(number):
-        return authority.lookup_local_ref(request["project"], request["parent"], str(number))
+    def lookup_for(approved_content):
+        refs = approved_content.get("dependencies", [])
+        def lookup(number):
+            explicit = f"#{number}"
+            return explicit if explicit in refs else authority.lookup_local_ref(request["project"], request["parent"], str(number))
+        return lookup
+    lookup = lookup_for(content)
     if bong_tracker.compare_approved_intent(intent, issue, lookup, expected_state=state):
         raise ValueError("current tracker assignment differs from approval")
     blockers = sorted(bong_tracker._extract_blockers_from_issue(issue))
     parent_blockers = sorted(bong_tracker._extract_blockers_from_issue(parent))
+    managed_predecessors = []
     for blocker in sorted(set(blockers + parent_blockers)):
         observation = tracker.read_issue(blocker)
         if (not isinstance(observation, dict) or observation.get("complete") is not True
@@ -376,11 +382,35 @@ def _fresh_tracker(tracker, authority, request, *, accepting=False, allow_closed
                 or bong_tracker._issue_num(observation["issue"]) != blocker
                 or bong_tracker._issue_state(observation["issue"]) != "closed"):
             raise ValueError("a tracker blocker is unresolved or incomplete")
+        managed = authority.lookup_managed_ticket(request["project"], request["parent"], str(blocker))
+        if managed is None:
+            continue
+        previous = observation["issue"]
+        raw_labels = previous.get("labels")
+        if (not managed.get("active") or not isinstance(managed.get("content"), dict)
+                or not isinstance(raw_labels, list) or any(not (
+                    isinstance(label, str) and label.strip() or isinstance(label, dict)
+                    and isinstance(label.get("name"), str) and label["name"].strip()) for label in raw_labels)
+                or not isinstance(previous.get("revision"), str) or not previous["revision"].strip()
+                or bong_tracker._extract_parent_from_issue(previous) != int(request["parent"])):
+            raise ValueError("managed predecessor approval, parent, labels or revision is incomplete")
+        labels = sorted(bong_tracker._extract_labels(previous))
+        if set(labels) & {"spec", "blocked", "needs-human", "needs-grilling", "needs-triage"}:
+            raise ValueError("managed predecessor has an unresolved hold")
+        previous_state = bong_contract.validate_labels(labels)
+        if bong_tracker.compare_approved_intent(managed, previous, lookup_for(managed["content"]), expected_state=previous_state):
+            raise ValueError("managed predecessor differs from its approved intent")
+        fact = {"ticket": blocker, "local_ref": managed["local_ref"], "revision": previous["revision"],
+                "state": "closed", "labels": labels, "approved_fingerprint": managed["fingerprint"],
+                "spec_revision": managed["content"].get("spec_revision")}
+        authority.require_managed_predecessor(request["project"], request["parent"], fact, revision)
+        managed_predecessors.append(fact)
     observed = {"source": "tracker_adapter", "project": request["project"], "parent": request["parent"],
                 "assignment": ticket, "spec_revision": revision, "approved_fingerprint": intent["fingerprint"],
                 "state": state, "issue_state": issue_status, "parent_state": "open", "parent_holds": False,
                 "blockers": blockers, "parent_blockers": parent_blockers,
-                "dependency_refs": sorted(lookup(number) or f"#{number}" for number in blockers)}
+                "dependency_refs": sorted(lookup(number) or f"#{number}" for number in blockers),
+                "managed_predecessors": managed_predecessors}
     _wire(observed)
     return observed
 

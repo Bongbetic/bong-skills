@@ -78,6 +78,8 @@ Independently review the exact candidate and evidence in a fresh context, then v
 
 A trusted integration can close an individually reviewed and integrated child, or a resolved human-only child, before the whole build is accepted. Each close needs its own exact grant, fresh tracker and hold checks, and a revision-bearing readback. Record a human observation with the trusted tracker and independent observer. Unresolved blockers hold it. Release a settled integrated claim with separate authorization before assigning overlapping work. Finish and publication still require exact-build acceptance.
 
+A managed dependency is complete only when its current closed revision and hold-free tracker details match its protected completed close. An out-of-band or uncertain close requires reconciliation before dependent work can proceed.
+
 Standard labels: `spec`, `ticket`, `prototype`, `needs-triage`, `needs-grilling`, `needs-human`, `ready-for-agent`, `in-progress`, `in-review`, `blocked`, `advisor-consulted`, `awaiting-merge`, `review-security`, `review-data`, `review-api`, `review-money`.
 
 ## Development and qualification

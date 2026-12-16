@@ -34,6 +34,8 @@ class AcceptanceTracker:
 
     def __init__(self, issues):
         self.issues = issues
+        for issue in issues.values():
+            issue.setdefault("revision", "r1")
 
     def read_issue(self, number):
         issue = self.issues.get(number)
@@ -339,21 +341,20 @@ class AcceptanceExamples(unittest.TestCase):
 
 
 class ProtectedAcceptanceExamples(unittest.TestCase):
-    def test_dependent_human_waits_for_closed_predecessor_then_accepts(self):
+    def test_manually_closed_predecessor_does_not_authorize_dependent_human(self):
         with tempfile.TemporaryDirectory() as folder:
             fixture = ProtectedAcceptanceFixture(Path(folder), human=True, human_dependency=True)
             with self.assertRaises(ValueError):
                 fixture.record_human()
             with self.assertRaises(ValueError):
                 fixture.accept()
-            fixture.tracker.issues[2].update(state="closed", labels=[])
-            self.assertEqual(fixture.record_human()["state"], "recorded")
-            fixture.tracker.issues[3].update(state="closed", labels=[])
-            fixture.tracker.issues[2].update(state="open", labels=["ticket", "in-review"])
-            with self.assertRaises(ValueError):
+            fixture.tracker.issues[2].update(state="closed", labels=[], revision="r2")
+            with self.assertRaises((ValueError, bong_authority.AuthorityError)):
+                fixture.record_human()
+            with self.assertRaises((ValueError, bong_authority.AuthorityError)):
                 fixture.accept()
-            fixture.tracker.issues[2].update(state="closed", labels=[])
-            self.assertEqual(fixture.accept()["conditions"], ["AC-1", "AC-2"])
+            self.assertIsNone(fixture.auth.load_operation("project-1", "1", "human-op"))
+            self.assertIsNone(fixture.auth.load_event("project-1", "1", "2", fixture.attempt, "build-event"))
 
     def test_closed_components_still_require_labels_and_block_on_holds(self):
         with tempfile.TemporaryDirectory() as folder:

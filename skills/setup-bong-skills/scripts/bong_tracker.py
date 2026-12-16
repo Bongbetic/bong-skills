@@ -584,6 +584,10 @@ def _authorized_effect(authority: Authority, tracker: Any, parent: str, operatio
                 or not isinstance(proof, dict) or not isinstance(proof.get("object"), dict)
                 or identity(proof["object"]) != identity(matches[0])):
             raise RuntimeError("reconciled readback conflicts with protected history")
+        if kind == "close-issue" and (not isinstance(proof["object"].get("revision"), str)
+                or not proof["object"]["revision"].strip()
+                or proof["object"]["revision"] != matches[0].get("revision")):
+            raise RuntimeError("closed issue revision differs from protected history; reconcile it")
         return matches[0]
     authority.require_effect(project, parent, operation_id, kind, payload, generation, grant_id=grant_id)
     proof = {"complete": True, "operation_id": operation_id, "kind": kind, "object": matches[0]}
@@ -2856,6 +2860,7 @@ def ticket_close(config: dict[str, Any], repo_root: Path, ticket_id: str, verifi
                            component_matches, component_fresh, component_recheck)
         return {"ticket": payload["ticket"], "closed": True, "verified": True, "operation_id": operation_id}
     payload = close_request(ticket_id, expected_revision, acceptance or {})
+    readback_revision = ""
     def fresh() -> None:
         _verified_build(authority, tracker, parent_id, payload["acceptance"], verify_observation, operation_id)
         issue = _current_issue(tracker, payload["ticket"], parent_id, expected_revision)
@@ -2864,13 +2869,19 @@ def ticket_close(config: dict[str, Any], repo_root: Path, ticket_id: str, verifi
         if authority.load_intent(authority.project_id, parent_id, str(payload["ticket"])) is None:
             raise ValueError("child is not in the current approved plan")
     def matches(obj: dict[str, Any]) -> bool:
-        return _issue_num(obj) == payload["ticket"] and _issue_state(obj) == "closed"
+        nonlocal readback_revision
+        if (_issue_num(obj) != payload["ticket"] or _issue_state(obj) != "closed"
+                or not isinstance(obj.get("revision"), str) or not obj["revision"].strip()):
+            return False
+        readback_revision = obj["revision"]
+        return True
     def recheck() -> None:
         _verified_build(authority, tracker, parent_id, payload["acceptance"], verify_observation, operation_id)
         for observed in (tracker.current_issue(payload["ticket"]), tracker.read_issue(payload["ticket"])):
             issue = observed.get("issue") if isinstance(observed, dict) and observed.get("complete") is True else None
             if (not isinstance(issue, dict) or _issue_num(issue) != payload["ticket"]
-                    or _issue_state(issue) != "closed" or _extract_parent_from_issue(issue) != int(parent_id)):
+                    or _issue_state(issue) != "closed" or issue.get("revision") != readback_revision
+                    or _extract_parent_from_issue(issue) != int(parent_id)):
                 raise ValueError("current child readback is not closed under the approved parent")
     _authorized_effect(authority, tracker, parent_id, operation_id, grant_id, "close-issue", payload, matches, fresh, recheck)
     return {"ticket": payload["ticket"], "closed": True, "verified": True, "operation_id": operation_id}
