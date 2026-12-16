@@ -538,7 +538,7 @@ class TestGithubNativeBlockers(unittest.TestCase):
         return {"number": number, "url": f"https://github.com/Bongbetic/demo/issues/{number}",
                 "body": "", "blockedBy": {"nodes": nodes, "totalCount": len(nodes) if total is None else total}}
 
-    def page(self, nodes: list[dict], total: int, more: bool, cursor: str | None) -> dict:
+    def page(self, nodes: list[dict], total: int | float, more: bool, cursor: str | None) -> dict:
         return {"data": {"repository": {"nameWithOwner": "Bongbetic/demo", "issue": {
             "number": 4, "url": "https://github.com/Bongbetic/demo/issues/4",
             "blockedBy": {"nodes": nodes, "totalCount": total,

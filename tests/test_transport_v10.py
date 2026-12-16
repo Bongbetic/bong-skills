@@ -11,6 +11,7 @@ import threading
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any, TypedDict
 from unittest import mock
 
 import helpers  # noqa: F401
@@ -28,6 +29,56 @@ BASE = "a" * 40
 HEAD = "b" * 40
 
 
+class RequestSelection(TypedDict):
+    mode: str
+    model: str
+    effort: str
+    different_required: bool
+    checkout: str
+
+
+class RequestIdentity(TypedDict):
+    model: str
+    effort: str
+
+
+class RequestBrief(TypedDict):
+    condition_id: str
+    condition_text: str
+    check_refs: list[str]
+
+
+class RequestLimits(TypedDict):
+    max_input_bytes: int
+    max_output_bytes: int
+    timeout_seconds: int
+    max_turns: int
+
+
+class HostRequest(TypedDict):
+    version: int
+    direction: str
+    transport: str
+    project: str
+    parent: str
+    assignment: str
+    attempt_key: str
+    owner_generation: int
+    recipient: str
+    account: str
+    policy_revision: str
+    rules_fingerprint: str
+    checkout: str
+    base: str
+    actions: list[str]
+    files: list[str]
+    tools: list[str]
+    selection: RequestSelection
+    effective_identity: RequestIdentity
+    brief: RequestBrief
+    limits: RequestLimits
+
+
 class FakeLedger:
     def __init__(self):
         self.state = "not_found"
@@ -36,7 +87,7 @@ class FakeLedger:
         self.invalidated = False
         self.result = None
         self.ordinal = 1
-        self.submitted_payload = None
+        self.submitted_payload: bytes | None = None
         self.submit_limits = None
         self.lookup_limits = []
 
@@ -89,7 +140,7 @@ class FakeAdapter:
             self.change(result, self.counter)
         return result
 
-    def submit(self, payload, *, timeout_seconds, max_output_bytes):
+    def submit(self, payload: bytes, *, timeout_seconds, max_output_bytes):
         self.ledger.submissions += 1
         self.ledger.submitted_payload = payload
         self.ledger.submit_limits = (timeout_seconds, max_output_bytes)
@@ -97,6 +148,7 @@ class FakeAdapter:
         self.ledger.state = "running"
         if self.submit_entered:
             self.submit_entered.set()
+            assert self.submit_release is not None
             self.submit_release.wait(5)
         if self.timeout_after_accept:
             raise TimeoutError("accepted before reply was lost")
@@ -206,7 +258,7 @@ class TestTransport(unittest.TestCase):
 
     def prepare(self, direction="native", transport="automatic", *, timeout_seconds=30):
         verification = hashlib.sha256(self.content["verification"].encode()).hexdigest()
-        self.request = {"version": 1, "direction": direction, "transport": transport, "project": "project",
+        self.request: HostRequest = {"version": 1, "direction": direction, "transport": transport, "project": "project",
             "parent": "1", "assignment": "2", "attempt_key": "attempt", "owner_generation": 1,
             "recipient": "worker", "account": "account", "policy_revision": "policy", "rules_fingerprint": "rules-hash",
             "checkout": str(self.checkout), "base": BASE, "actions": ["edit_test"], "files": ["tests/example.py"],
@@ -217,7 +269,7 @@ class TestTransport(unittest.TestCase):
             "limits": {"max_input_bytes": 16384, "max_output_bytes": 16384, "timeout_seconds": timeout_seconds, "max_turns": 4}}
         scope = {"actor": "worker", "project": "project", "revision": BASE, "checkout": str(self.checkout),
                  "files": ["tests/example.py"], "tools": ["read_file", "edit_test"], "policy_revision": "policy"}
-        self.snapshot = {"condition": {"approved": fingerprint(self.condition), "current": fingerprint(self.condition)},
+        self.snapshot: dict[str, Any] = {"condition": {"approved": fingerprint(self.condition), "current": fingerprint(self.condition)},
             "condition_id": "AC-1", "spec_revision": "c" * 64,
             "rules_fingerprint": "rules-hash",
             "readiness": {"approval": "approved", "ready": True, "dependencies_resolved": True, "hold": False},
@@ -228,7 +280,8 @@ class TestTransport(unittest.TestCase):
         self.work_grant("test", ["edit_test"], ["tests/example.py"], "test-grant")
         self.adapter = FakeAdapter(self.request, self.ledger, direction=direction, status=transport)
         self.witness = FakeWitness(self.request, self.ledger, self.adapter)
-        scope = {key: self.request[key] for key in ("transport", "project", "parent", "assignment", "attempt_key",
+        request_fields = dict(self.request)
+        scope = {key: request_fields[key] for key in ("transport", "project", "parent", "assignment", "attempt_key",
             "owner_generation", "recipient", "policy_revision", "rules_fingerprint", "checkout", "base", "actions", "files", "tools")}
         scope["phase"] = "test"
         self.selected = self.adapter.observe(scope, self.request["selection"])
@@ -274,7 +327,10 @@ class TestTransport(unittest.TestCase):
         self.assertEqual(self.launch()["state"], "running")
         self.assertEqual(self.ledger.submissions, 1)
         self.assertEqual(self.ledger.submit_limits, (30, 16384))
-        self.assertEqual(hashlib.sha256(self.ledger.submitted_payload).hexdigest(),
+        payload = self.ledger.submitted_payload
+        self.assertIsInstance(payload, bytes)
+        assert isinstance(payload, bytes)
+        self.assertEqual(hashlib.sha256(payload).hexdigest(),
                          self.reservation["launch_payload"]["host_request_digest"])
 
     def test_too_short_missing_and_malformed_timeout_refuse_before_pending(self):
@@ -812,11 +868,11 @@ class TestTransport(unittest.TestCase):
     def test_request_refuses_project_launcher_and_unbounded_input(self):
         self.prepare()
         for field, value in (("launcher", "/tmp/project-program"), ("environment", {"TOKEN": "secret"})):
-            altered = copy.deepcopy(self.request)
+            altered = copy.deepcopy(dict(self.request))
             altered[field] = value
             with self.subTest(field=field), self.assertRaises(ValueError):
                 host_request_digest(altered)
-        altered = copy.deepcopy(self.request)
-        altered["limits"]["timeout_seconds"] = 100000
+        altered_timeout = copy.deepcopy(self.request)
+        altered_timeout["limits"]["timeout_seconds"] = 100000
         with self.assertRaises(ValueError):
-            host_request_digest(altered)
+            host_request_digest(altered_timeout)
