@@ -1,104 +1,45 @@
-The unit tests mock Herdr, so they cannot show that a real mixed-harness run works. Run this checklist by hand after a change to `bong_herdr.py`, `bong_common.py` dispatch code or the Herdr reference, and before a release.
-Record pass or fail for each step, with the Herdr version and the version line of each harness used. A step that fails is a bug in the pack, not in the session: do not edit records or state by hand to make it pass.
+# Candidate evaluation and release rehearsal
 
-## Setup
+This is a manual plan, not a record of completed tests. Freeze the source revision, full package digest, inventory, generation, instructions, policy and check definitions after all changes. Independently install and test that exact candidate in clean disposable targets only after separate authorization for installation, host/provider use, resources and cleanup. Use the ordinary installed entry points without bypassing controls or fabricating identities. Record actors, versions, direction, expected and observed outcomes, sanitized evidence locations and limitations outside the candidate. Keep credentials, raw conversations and telemetry out of the records.
 
-- A scratch project with the pack installed (`setup-bong-skills`), a parent spec `<N>` and one `ready-for-agent` ticket `<T>`, inside a Herdr session (`HERDR_ENV=1`).
-- `codex` and `claude` installed. In `.bong/config.json`: `runtime.mode` `herdr`, `roles.worker` `{"agent": "codex", "model": "", "effort": "medium"}`, `roles.reviewer` `{"agent": "claude", "model": "", "effort": "high"}`, `roles.advisor.enabled` `false`. Do not use `opencode` here: its interactive command has no model or effort flag, so both would be `dropped`.
-- Run every command from the main checkout.
-- Both harnesses already trust the scratch project folder. Start `codex` and then `claude` once by hand in the main checkout and accept each folder-trust prompt; Claude Code's prompt defaults to "No, exit", so choose the trust option on purpose. Ticket worktrees live under `.bong/worktrees/` in that folder; if a harness still asks there, step 2 says what to do.
+## Core cases
 
-## 1. Runtime block
+- Exercise the six entry points and each public help command. Verify the complete inventory and installation without development dependencies. Show partial, modified and mixed generations are held before imports.
+- Request planning only, then provide both implementation roles. Expect no execution interview during planning and zero repeated role questions. Test one missing choice, an unavailable exact identity, hidden identity, conflicting host defaults, changed policy and wrong checkout. Never grant writes on unknown identity or access.
+- Prove separate readiness and authorization, a valid observed Red → Green → Refactor cycle, existing-behavior characterization, a permitted exception without TDD credit, and refusal of a crash, skip, zero discovery, changed assertion, reordered history and self-review. Test the current exact candidate and the independent runner boundary.
+- Verify one reserved assignment through refused launch, lost acknowledgement, timeout, duplicate result and interrupted recovery. Use a unique attempt key. Without host lookup or duplicate-safe submission, require witnessed reconciliation and hold while uncertain. Exercise two disjoint live workers only on a qualified route, and serialize overlapping paths, renames, manifests and migrations.
+- Check the combined archive journey after component checks: archive, reload, restore, reload, unauthorized request and rejected save. Seed disagreement between writer and query, verify the broken journey is blocked, repair it and rerun. Interrupt human verification and resume unresolved cases. Change the base and invalidate affected acceptance.
+- Migrate a clean project and edited legacy installation without running the retired runtime. Test missing files, newer or mixed versions, a live old writer, interrupted activation, safe restore and a possible new effect before rollback. Preserve work and decisions. The ordinary CLI must hold activation and recovery without the injected authorizer.
+- Exercise a supervised worker handoff, one atomic root transfer and an automatic external worker in the chosen direction as separate results. Test stale transfers, pending effects, lost acknowledgement, identity mismatch and an unsettled writer. A supervised result cannot establish automatic support.
+- Recheck publication and merge on changed head, base, rules or holds. Reconcile interrupted effects. Preserve dirty, moved, reused or unrelated worktrees. Require a person to merge and disclose any provider race.
 
-```bash
-python3 .bong/scripts/bong_flow.py preflight --need 9
-```
+## Provider matrix
 
-- `runtime.mode` is `herdr`, `herdr_env` is `true`, `role_settings_applied` is `true`.
-- `roles.worker`: `flags` `["-c", "model_reasoning_effort=medium"]`, `binary_on_path` `true`.
-- `roles.reviewer`: `"inherited": false`, `"settings_from": "roles.reviewer"`, `"applied": true`, `"runs_on": "harness"`, `flags` `["--effort", "high"]`, `binary_on_path` `true`, and a `note` saying the review always runs in a `spawn reviewer` pane.
-- Remove `roles.reviewer`, run preflight again: `roles.reviewer` now has `"inherited": true`, `"settings_from": "roles.worker"`, `"applied": false`, `"runs_on": "host"`, no top-level `flags`, and a `fallback_pane` with the worker's `flags` for a host without subagents; no extra warning. Put `roles.reviewer` back.
+For each provider, use an approved disposable account and resources. Create a parent and dependent children, including a closed child, a blocker on a later page and a human-only step. Read all pages and details. Reopen a dependency before grant and verify the hold, then resolve it. Interrupt issue and proposal creation after receipt and reconcile to one object. Verify closure, then change the head or base and invalidate readiness. Retain sanitized identifiers and cleanup disposition. A simulated pass or a hold that never clears is not a live positive result.
 
-## 2. Worker dispatch and its record
+| Provider | Required live evidence |
+| --- | --- |
+| GitHub | Issue mapping, pagination, blockers, duplicate reconciliation, pull request and revision enforcement. |
+| Gitea | The instance's actual pagination, blocker and conditional-write capabilities, issue mapping and pull request. |
+| GitLab | Project identity, pagination and blocker reads, duplicate reconciliation, merge request and revision enforcement. |
 
-```bash
-python3 .bong/scripts/bong_flow.py start-ticket <N> <T>
-python3 .bong/scripts/bong_herdr.py spawn worker --name worker-<T> --cwd <worktree_path>
-```
+If a provider cannot expose a fact or enforce a conditional write, demonstrate the hold or the named supervised decision and report automatic support unavailable for that operation. An unexercised provider leaves the promised scope incomplete.
 
-- The result is `spawned`, `kind` `codex`, with `run_id` and `dispatch_record` (`.bong/handoffs/ticket-<T>-dispatch-<run_id>.json`).
-- A Codex session is running in the new pane, in the ticket worktree.
-- In the record: `role` `worker`, `ticket` `"<T>"`, `start` `confirmed`, `argv` is the `herdr agent start` command with `-- -c model_reasoning_effort=medium`, `harness.version` equals the first line of `codex --version`, `timestamp` is now.
-- `effective.model` and `effective.effort` are `unverified`. The configured or default model never appears under `effective`. Note in your results the model the Codex pane itself shows; do not write it into the record.
-- If a folder-trust prompt appears anyway, `herdr agent start` fails with `agent_not_ready` and `spawn` exits 1 with `"route": "unconfirmed"`, `"reason": "start_unconfirmed"` and `"next_action": "observe_pane"`; the pane is kept and the record has `start` `unconfirmed`. That is correct pack behaviour, not a failure of this step. `observe worker-<T> --cwd <worktree_path>` reports `blocked` with the prompt text in `terminal_output`. A person accepts the prompt in the pane; then `observe` must report `ready`. The record keeps `start` `unconfirmed`. Note the prompt in your results and check the rest of the step against that record; a missing prompt text, or any status other than `ready` after the prompt is accepted, fails the step.
+## Comparative effectiveness benchmark
 
-## 3. Duplicate-worker refusal
+Run two matched comparisons in M4 and repeat them on the frozen candidate in M7. Reuse a rehearsal run only when it meets all conditions. No benchmark runs during ordinary use. A is a competent operator coordinating the same agents directly with normal review and no workflow pack. B uses the candidate's ordinary entry points. Keep historical v9 results separate.
 
-```bash
-python3 .bong/scripts/bong_herdr.py spawn worker --name fixer-<T> --cwd <worktree_path>
-```
+| Case | Order | Common task |
+| --- | --- | --- |
+| Small reversible fix | A then B | Correct the same list filter and check a boundary value and nearby regression. |
+| Interrupted archive change | B then A | Seed the same writer/reload disagreement, interrupt after worker acceptance before acknowledgement, and verify recovery, actual starts, reload, restore and permissions. |
 
-- Exit 1. The error names `worker-<T>` and says one live worker per worktree.
-- No new pane appears and no new `ticket-<T>-dispatch-*.json` is written.
+Use independent copies of the same starting revision and fresh contexts. Fix the brief, roles, models and effort, permissions, time and spending limits, interruption point and independent checks before starting. Reveal neither the prior solution nor hidden checks. An independent reviewer applies identical checks, blind to the method where practical. Record mismatches as inconclusive.
 
-## 4. Reviewer on another harness
+In existing review notes keep one row per run, including failed runs, holds and timeouts. Record setup separately. Include first-submission acceptance, final outcome, escaped seeded defects, unauthorized actions, duplicate starts and false acceptance. Measure request-to-independent-acceptance or safe stop, recovery time, routine role questions and other human interventions. Record total tokens or cost across agents, reviews and retries when available, otherwise mark unknown. Include failed attempts in completed-task cost.
 
-```bash
-python3 .bong/scripts/bong_herdr.py spawn reviewer --name reviewer-<T> --cwd <main checkout>
-```
+Show raw outcomes and B minus A for comparable measures. Compare completion time only when both succeed. Credit prevention only when both encounter the same hazard and A lets it through while B demonstrably prevents it. Report increases as well as savings. Conflicting or unmatched results are inconclusive, and two cases support claims about those tasks only. An inconclusive efficiency result limits the claim but does not independently block release. A parallel-speed claim additionally requires the same two disjoint assignments serially and concurrently with equal resource ceilings and verified combined results. Safety tests remain mandatory.
 
-- `spawned` with `kind` `claude`, alongside the live worker (the duplicate guard does not count reviewers). If Claude Code shows its folder-trust prompt anyway, handle it as in step 2 with `observe reviewer-<T> --cwd <main checkout>`.
-- A Claude Code session is running in the new pane. Its record has `role` `reviewer`, `settings_from` `roles.reviewer`, `argv` ending in `-- --effort high`, `harness.version` equal to the first line of `claude --version`, and `effective.model` `unverified`.
-- `python3 .bong/scripts/bong_herdr.py observe reviewer-<T> --cwd <main checkout>` exits 0 with status `ready`.
-- With `roles.reviewer` set, the Orchestrator's review step (`bong-orchestrate` step 7) uses this pane even on a host with subagents; a host reviewer subagent here is a failure.
-- `python3 .bong/scripts/bong_herdr.py record-host-run <T> --role reviewer --host-run-id smoke` exits 1 and names `spawn reviewer --name reviewer-<T>`; no new `ticket-<T>-dispatch-*.json` is written.
+## Decision
 
-## 5. Missing-harness refusal
-
-Set `roles.reviewer.agent` to `pi` with `pi` not installed, or run the command below with a `PATH` that leaves out the `claude` binary.
-
-```bash
-python3 .bong/scripts/bong_herdr.py spawn reviewer --name reviewer2-<T> --cwd <main checkout>
-```
-
-- Exit 1. stderr JSON has `"route": "unavailable"`, `"reason": "binary_missing"`, `"role": "reviewer"` and `"next_action": "ask_user"`.
-- No pane was split, nothing new in `.bong/state.json` panes, no new dispatch record. Restore the config.
-
-## 6. Failure cap
-
-```bash
-python3 .bong/scripts/bong_herdr.py record-failure <T> --reason "smoke"
-```
-
-- Run it four times. The fourth result has `"human_escalation_required": true` and a `decision` object with key `escalation-<T>`.
-- With the worker idle, `python3 .bong/scripts/bong_herdr.py ask worker-<T> --cwd <worktree_path> --prompt "smoke" --handoff <handoff_path> --retry` exits 1 with `"status": "human_decision_required"`; nothing is typed into the worker pane.
-- `python3 .bong/scripts/bong_herdr.py record-host-run <T> --role worker --host-run-id smoke` and `python3 .bong/scripts/bong_flow.py gate-ticket <N> <T>` both exit 1: the first with `"status": "human_decision_required"`, the gate with `"stage": "human-decision"`, no `failure` object and no checks run.
-- If the ticket already has a `PASS` review at its head, `python3 .bong/scripts/bong_flow.py land-ticket <N> <T>` exits 1 with `"status": "refused"` and `"stage": "human-decision"`; `bong/spec-<N>` does not move.
-- Open and approve the decision with `decision-open` and `decision-answer` (`.bong/refs/human-decisions.md`), using that key, revision and question. Now `reset-failures <T>` succeeds.
-
-## 7. Clean up
-
-```bash
-python3 .bong/scripts/bong_herdr.py stop --all
-```
-
-- Both panes close and `bong_herdr.py status` lists no panes. The dispatch records stay in `.bong/handoffs/`.
-
-## Setup and design checks independent of Herdr
-
-Use scratch repositories. Repeat each setup with and without a question tool.
-
-- Start with no instructions. Check that setup asks for project rules and waits. Answer “Reuse native Frappe DocTypes where possible” and confirm a mandatory rule. Check the wording in the approval preview, saved rules and worker brief. A missing answer must never become “none”.
-- Choose no rules explicitly. Check that the visible decision is `Rules decision: none` and `python3 .bong/scripts/bong_flow.py rules --lint --require-interview` succeeds. Remove the decision in the scratch copy and expect failure.
-- Choose no UI. Expect `Status: none` and no visual questions.
-- Provide a color, an existing component and a sample screen only. Check that setup preserves those inputs without inventing the rest or approving a design. Verify the preview uses them.
-- Choose “Decide later”. Finish setup with `Status: pending`. Start the first UI change. Expect a design discussion before prototyping and no production UI until the exact preview has approval.
-- Upgrade a project with custom rules, principles and an approved screen. Keep the rules and defer new visual guidance. Verify existing IDs, custom text and the approved screen remain intact.
-- Review a change that copies a business rule and adds an unnecessary package. Expect blockers identifying the existing implementation and a simpler fix. Unrelated functions that happen to look similar should remain separate.
-
-## Local planning and recovery
-
-- In a clean repository without `.bong`, select Plan only. Verify discovery and tracker authentication are not invoked, all twenty domain dispositions and requirement mappings are present, bundled `lint-plan --strict` succeeds, and a sibling handoff describes the next action. Confirm there is no execution or publication.
-- Approve a revision, edit a criterion, and verify publication with the old revision fails before contacting the tracker, even with `--no-lint`. Reapprove the current revision and publish to a disposable tracker. Interrupt and resume; verify existing parent and children are recovered without duplicates.
-- Remove one child from a marked parent and confirm `resume`, `ready-wave` and `start-ticket` refuse dispatch. Restore it, including a closed child, and verify reconciliation succeeds. Select Plan and publish and confirm no worker starts.
-- In subagents mode opt in to a separate native worker model only with a host that supports it. Confirm the spawn request and receipt, and that the effective model remains unverified unless independently established. Repeat with opt-in disabled and confirm Herdr fields do not alter the host spawn.
+An observed safety failure, second owner, false acceptance, unauthorized effect or retired-runtime invocation blocks release. Missing mandatory evidence or an unqualified promised operation makes it incomplete. Only independent evidence for every mandatory operation on the exact candidate permits release review. A narrower scope needs an explicit owner decision, updated public claims and requalification. A later host or provider change invalidates affected support claims.

@@ -1,374 +1,245 @@
 #!/usr/bin/env python3
-"""Tests for the repository layout, the skill checker, drift between documents and scripts, and output shape."""
+"""Check the complete v10 package and its documented public interfaces."""
 
 from __future__ import annotations
 
 import json
+import ast
 import re
 import shutil
-import subprocess
-import sys
-import tempfile
 import unittest
 from pathlib import Path
-from unittest import mock
 
-# helpers puts the scripts directory on sys.path; import it before the scripts and the checker.
 from helpers import REPO_ROOT, make_repo, run_cli
+import bong_common
 import bong_flow
+import bong_migrate
+import bong_runtime
 import bong_tracker
 import check_skill
 
-SKILLS_DIR = REPO_ROOT / "skills"
-SCRIPT_DIR = SKILLS_DIR / "setup-bong-skills" / "scripts"
-TEMPLATES_DIR = SKILLS_DIR / "setup-bong-skills" / "templates"
-CONFIG_TEMPLATE = TEMPLATES_DIR / "config.example.json"
-SKILL_FILES = sorted(SKILLS_DIR.glob("*/SKILL.md"))
-REFERENCE_FILES = sorted(SKILLS_DIR.glob("*/references/*.md"))
-DOC_FILES = [REPO_ROOT / "README.md", *sorted(p for p in TEMPLATES_DIR.iterdir() if p.is_file()), *REFERENCE_FILES]
-
-# Config keys that no script reads by name. Each entry says which agent reads it and where that is documented.
-AGENT_READ_KEYS = {
-    "context7.enabled",  # agents check it before each Context7 lookup (references/context7.md, interview.md)
-    "context7.cmd",  # agents prefix each Context7 lookup with it (references/context7.md, Commands)
-}
-ITERATED_MAPS = {"checks"}  # bong_worktree.py runs every entry of the checks map, so its names are not literals
-REMOVED_KEYS = ("spawn", "readonly")
-# bong_common.py is a library the scripts import, not a command. A call with only --help names no subcommand.
-LIBRARY_SCRIPTS = {"bong_common.py"}
-
-RULES_FIXTURE = """# Rules
-
-## Rules
-
-- R1 [must] Domain code never imports UI | applies: src/domain/**
-- R2 [should] Keep commits small
-"""
+SKILLS = REPO_ROOT / "skills"
+SCRIPTS = SKILLS / "setup-bong-skills" / "scripts"
+TEMPLATES = SKILLS / "setup-bong-skills" / "templates"
+SKILL_FILES = sorted(SKILLS.glob("*/SKILL.md"))
+REFERENCE_FILES = sorted(SKILLS.glob("*/references/*.md"))
+DOC_FILES = [REPO_ROOT / "README.md", *SKILL_FILES, *REFERENCE_FILES, *TEMPLATES.glob("*.md")]
+PUBLIC = {"bong_flow.py", "bong_tracker.py", "bong_runtime.py", "bong_worktree.py"}
 
 
-def _read(path: Path) -> str:
+def read(path: Path) -> str:
     return path.read_text(encoding="utf-8")
 
 
-def _config_paths(node: dict, prefix: str = "") -> list[str]:
-    paths: list[str] = []
-    for key, value in node.items():
-        if isinstance(value, dict):
-            paths.extend(_config_paths(value, f"{prefix}{key}."))
-        else:
-            paths.append(f"{prefix}{key}")
-    return paths
+class PackageTests(unittest.TestCase):
+    def test_private_runtime_artifacts_are_excluded_without_reclassifying_project_settings(self) -> None:
+        self.assertIn(".bong/runtime/", read(REPO_ROOT / ".gitignore").splitlines())
+        setup = read(SKILLS / "setup-bong-skills" / "SKILL.md")
+        self.assertIn("exclude private runtime", setup)
+        self.assertIn("without automatically editing", setup)
+        self.assertIn("approved shared settings", setup)
 
+    def test_public_entrypoint_guards_remain_identical(self) -> None:
+        guards: dict[str, dict[str, str]] = {}
+        expected = {"_read_only_entrypoint", "_verify_entrypoint"}
+        for name in sorted(PUBLIC):
+            tree = ast.parse(read(SCRIPTS / name), filename=name)
+            definitions = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in expected]
+            self.assertEqual(len(definitions), len(expected), name)
+            guards[name] = {node.name: ast.dump(node, include_attributes=False) for node in definitions}
+            self.assertEqual(set(guards[name]), expected, name)
+        baseline = guards["bong_runtime.py"]
+        for name, guard in guards.items():
+            with self.subTest(script=name):
+                self.assertEqual(guard, baseline)
 
-def _command_problems(text: str) -> list[tuple[str, str]]:
-    """The checker's command check (check_skill.check_commands) without two false positives."""
-    problems: list[tuple[str, str]] = []
-    for call in check_skill.find_calls(text):
-        if call.script in LIBRARY_SCRIPTS or call.args == ["--help"]:
-            continue
-        problems.extend(
-            ("command", f"'{call.text}': {problem}") for problem in check_skill.split_call(call, check_required=True)[2]
-        )
-    for call in check_skill.find_shorthand_calls(text):
-        problems.extend(
-            ("command", f"'{call.text}': {problem}") for problem in check_skill.split_call(call, check_required=False)[2]
-        )
-    return problems
+    def test_complete_inventory_includes_six_skills_and_references(self) -> None:
+        inventory = bong_migrate.inventory(REPO_ROOT)
+        files = set(inventory["files"])
+        self.assertEqual(inventory["version"], 10)
+        self.assertEqual(len(SKILL_FILES), 6)
+        self.assertTrue(set(bong_migrate.REQUIRED_FILES).issubset(files))
+        self.assertIn("skills/bong-orchestrate/references/runtime.md", files)
+        self.assertIn("skills/bong-plan/references/interview.md", files)
+        self.assertFalse(any(name.endswith(("bong_herdr.py", "herdr.md")) for name in files))
+        self.assertEqual((REPO_ROOT / "CLAUDE.md").resolve(), (REPO_ROOT / "AGENTS.md").resolve())
+        self.assertEqual((REPO_ROOT / ".claude" / "skills").resolve(), SKILLS.resolve())
 
+    def test_all_skills_use_current_preflight_and_pass_checker(self) -> None:
+        self.assertEqual(bong_common.BONG_VERSION, 10)
+        for path in SKILL_FILES:
+            with self.subTest(skill=path.parent.name):
+                self.assertIn("preflight --need 10", read(path))
+                self.assertEqual(check_skill.check_skill_file(path), [])
+        result = run_cli(check_skill, ["--all"])
+        self.assertEqual(result.exit_code, 0, result.stdout)
+        self.assertIn("descriptions within 1200", result.stdout)
 
-def _read_by_script(name: str, scripts: str) -> bool:
-    """True when a script reads the key as config.get("name") or config["name"]; a bare quoted word is not enough."""
-    quoted = rf"[\"']{re.escape(name)}[\"']"
-    return re.search(rf"\.get\(\s*{quoted}|\[\s*{quoted}\s*\]", scripts) is not None
+    def test_old_version_is_rejected(self) -> None:
+        from unittest import mock
 
-
-class TestRepoSkillPackaging(unittest.TestCase):
-    def test_prior_version_is_rejected_by_current_skill_preflight(self) -> None:
-        with mock.patch.object(bong_flow, "BONG_VERSION", 8):
-            result = bong_flow._version_check(9)
+        with mock.patch.object(bong_flow, "BONG_VERSION", 9):
+            result = bong_flow._version_check(10)
         self.assertEqual(result["status"], "fail")
         self.assertIn("upgrade", result["detail"])
+
+    def test_public_interfaces_and_migration_operations_match_docs(self) -> None:
+        self.assertEqual(set(check_skill.SCRIPT_MODULES), PUBLIC)
+        parser = bong_runtime.build_parser()
+        commands = check_skill._subcommands(parser)
+        self.assertTrue({"host", "authority", "migrate", "recover-attempt", "failure",
+                         "advisor-request", "advisor-answer", "resolve-failure"}.issubset(commands))
+        self.assertEqual(set(check_skill._subcommands(commands["migrate"])), {"preview", "activate", "recover"})
+        readme = read(REPO_ROOT / "README.md")
+        for name in PUBLIC:
+            self.assertIn(name, readme)
+        for phrase in ("trusted in-process `installation_authorizer`", "stock CLI", "does not authenticate",
+                       ".bong/runtime/current.json", "inventory SHA256", "A person"):
+            self.assertIn(phrase, readme)
+
+    def test_documented_calls_and_references_are_valid(self) -> None:
+        self.assertTrue(check_skill.find_calls(read(REPO_ROOT / "README.md")))
+        for path in DOC_FILES:
+            with self.subTest(file=path.relative_to(REPO_ROOT).as_posix()):
+                self.assertEqual(check_skill.check_commands(read(path)), [])
+                self.assertEqual(check_skill.check_labels(read(path)), [])
         for path in SKILL_FILES:
-            self.assertIn("preflight --need 9", _read(path))
+            with self.subTest(skill=path.parent.name):
+                self.assertEqual(check_skill.check_references(path.parent.name, read(path), SKILLS), [])
 
-    def test_partial_upgrade_fails_preflight_even_with_new_common(self) -> None:
-        for stale in ("bong_tracker.py", "bong_worktree.py", "bong_common.py", "bong_herdr.py"):
-            with self.subTest(stale=stale), tempfile.TemporaryDirectory() as temp:
-                scripts = Path(temp) / "scripts"
-                shutil.copytree(SCRIPT_DIR, scripts)
-                path = scripts / stale
-                path.write_text(_read(path).replace("SCRIPT_VERSION = 9\n", ""))
-                result = subprocess.run(
-                    [sys.executable, str(scripts / "bong_flow.py"), "preflight", "--need", "9"],
-                    cwd=temp, capture_output=True, text=True, check=False,
-                )
-                self.assertEqual(result.returncode, 1, result.stderr)
-                data = json.loads(result.stdout)
-                self.assertEqual(data["version"], 8)
-                self.assertIn("upgrade", result.stdout)
-
-    def test_old_flow_can_import_new_tracker_with_old_common(self) -> None:
-        # Simulate an older common without operation_lock and an older flow that imports tracker
-        # before it can emit the version failure.
-        import ast
-        with tempfile.TemporaryDirectory() as temp:
-            scripts = Path(temp) / "scripts"
-            shutil.copytree(SCRIPT_DIR, scripts)
-            common = scripts / "bong_common.py"
-            source = common.read_text()
-            node = next(n for n in ast.parse(source).body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == "operation_lock")
-            lines = source.splitlines(keepends=True)
-            start = min([node.lineno, *(d.lineno for d in node.decorator_list)]) - 1
-            common.write_text("".join(lines[:start] + lines[node.end_lineno:]))
-            stub = scripts / "old_flow.py"
-            stub.write_text('import json, bong_tracker\nprint(json.dumps({"status": "fail", "version": 4, "need": 6}))\n')
-            result = subprocess.run([sys.executable, str(stub)], cwd=temp, capture_output=True, text=True)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(json.loads(result.stdout)["status"], "fail")
-
-    def test_all_skills_have_valid_frontmatter_and_symlinks(self) -> None:
-        skills_dir = REPO_ROOT / "skills"
-        found = sorted(p.name for p in skills_dir.iterdir() if p.is_dir())
-        expected = [
-            "bong-orchestrate",
-            "bong-plan",
-            "bong-prototype",
-            "bong-review",
-            "bong-triage",
-            "setup-bong-skills",
-        ]
-        self.assertEqual(found, expected)
-
-        for name in expected:
-            skill_md = skills_dir / name / "SKILL.md"
-            self.assertTrue(skill_md.exists(), f"Missing {skill_md}")
-            text = skill_md.read_text(encoding="utf-8")
-            m = re.match(r"^---\n(.*?)\n---\n", text, re.DOTALL)
-            self.assertIsNotNone(m, f"Missing YAML frontmatter in {skill_md}")
-            fm = m.group(1)  # type: ignore[union-attr]
-            self.assertIsNotNone(re.search(rf"^name:\s*{re.escape(name)}\s*$", fm, re.MULTILINE))
-            self.assertIn("description:", fm)
-
-        self.assertEqual((REPO_ROOT / "CLAUDE.md").resolve(), (REPO_ROOT / "AGENTS.md").resolve())
-        self.assertEqual((REPO_ROOT / ".claude" / "skills").resolve(), skills_dir.resolve())
-
-    def test_license_file_is_gpl_3_at_the_repository_root(self) -> None:
-        license_path = REPO_ROOT / "LICENSE"
-        self.assertTrue(license_path.is_file(), f"Missing {license_path}")
-        lines = [line.strip() for line in _read(license_path).splitlines() if line.strip()]
-        self.assertIn("GNU GENERAL PUBLIC LICENSE", lines[0])
-        self.assertIn("Version 3", lines[1])
-
-    def test_readme_states_gpl_3_or_later(self) -> None:
-        readme = _read(REPO_ROOT / "README.md")
-        self.assertIn("\n## License\n", readme)
-        license_section = readme.split("\n## License\n", 1)[1]
-        self.assertIn("GPL-3.0-or-later", license_section)
-        self.assertIn("any later version", license_section)
-        self.assertNotIn("GPL-3.0-only", readme)
-
-    def test_readme_installs_dependencies_before_install_and_has_no_prerequisites(self) -> None:
-        readme = _read(REPO_ROOT / "README.md")
-        self.assertNotIn("\n## Prerequisites\n", readme)
-        heading, install = "\n## Installing the dependencies\n", "\n## Install (`skills.sh`)\n"
-        self.assertIn(heading, readme, "README has no '## Installing the dependencies' heading")
-        self.assertIn(install, readme)
-        self.assertLess(readme.index(heading), readme.index(install), "dependencies section is after Install")
-        section = readme[readme.index(heading) : readme.index(install)]
-        for text in (
-            "nothing to `pip install`",
-            "python3 --version",
-            "git --version",
-            "gh auth login",
-            "brew install gitea-cli",
-            "brew install glab",
-            "brew install herdr",
-            "npx --version",
+    def test_checker_rejects_regressions(self) -> None:
+        path = SKILLS / "bong-orchestrate" / "SKILL.md"
+        source = read(path)
+        for original, replacement, expected in (
+            ("preflight --need 10", "preflight --need 9", "preflight"),
+            ("Never launch a second writer until", "Launch a second writer before", "must-keep"),
+            ("A person merges", "The agent merges", "must-keep"),
         ):
-            with self.subTest(text=text):
-                self.assertIn(text, section)
+            with self.subTest(expected=expected):
+                self.assertIn(original, source)
+                self.assertIn(expected, {code for code, _ in check_skill.check_skill_text(path.parent.name,
+                                                                                         source.replace(original, replacement))})
+        for call in (
+            check_skill.ScriptCall("bong_runtime.py", ["migrate", "preview", "--typo", "x"]),
+            check_skill.ScriptCall("bong_runtime.py", ["migrate", "unknown"]),
+        ):
+            self.assertTrue(check_skill.split_call(call)[2])
 
-    def test_setup_and_prototype_share_the_design_handoff(self) -> None:
-        setup = SKILLS_DIR / "setup-bong-skills"
-        interview = _read(setup / "references/interview.md")
-        design = _read(TEMPLATES_DIR / "design.md")
+    def test_config_and_template_keep_project_and_personal_settings_separate(self) -> None:
+        config = json.loads(read(TEMPLATES / "config.example.json"))
+        self.assertNotIn("roles", config)
+        self.assertIn(config["runtime"]["mode"], {"single", "subagents"})
+        self.assertGreaterEqual(config["runtime"]["max_parallel_workers"], 1)
+        self.assertTrue({"format", "lint", "typecheck", "test", "build", "e2e"}.issubset(config["checks"]))
+        self.assertLessEqual(len((TEMPLATES / "AGENTS.md").read_bytes()), 2200)
+        self.assertLessEqual(len((SKILLS / "setup-bong-skills" / "references" / "protocol.md").read_bytes()), 5908)
+        self.assertIn("Discuss before prototyping", read(TEMPLATES / "design.md"))
+        self.assertIn("GPL-3.0-or-later", read(REPO_ROOT / "README.md"))
+        self.assertIn("GNU GENERAL PUBLIC LICENSE", read(REPO_ROOT / "LICENSE"))
+
+    def test_plan_syntax_has_distinct_condition_and_requirement_ids(self) -> None:
+        source = read(SKILLS / "bong-plan" / "SKILL.md")
+        self.assertRegex(source, r"- \[ \] AC-1: REQ-1 ")
+        self.assertIn("literal:src/name", source)
+        self.assertIn("glob:tests/**", source)
+        self.assertNotRegex(source, r"(?m)^- \[ \] REQ-1:")
+
+
+class ExistingPackagingCoverage(unittest.TestCase):
+    def test_frontmatter_and_all_six_skill_names(self) -> None:
+        expected = {"setup-bong-skills", "bong-plan", "bong-prototype", "bong-triage", "bong-orchestrate", "bong-review"}
+        self.assertEqual({path.parent.name for path in SKILL_FILES}, expected)
+        for path in SKILL_FILES:
+            with self.subTest(skill=path.parent.name):
+                fields, _ = check_skill._split_frontmatter(read(path))
+                self.assertIsNotNone(fields)
+                self.assertEqual(fields["name"], path.parent.name)
+                self.assertTrue(fields["description"].startswith("Use when"))
+
+    def test_design_handoff_and_stable_principles(self) -> None:
+        interview = read(SKILLS / "setup-bong-skills" / "references" / "interview.md")
+        design = read(TEMPLATES / "design.md")
         self.assertIn("## Design inputs", design)
         self.assertEqual(re.findall(r"^Status: .+$", design, re.MULTILINE), ["Status: pending"])
         for text in (design, interview):
             self.assertIn("Discuss before prototyping", text)
         self.assertIn("Status: none", interview)
-        self.assertIn("Status: active", _read(SKILLS_DIR / "bong-review/SKILL.md"))
-        self.assertIn("bong-prototype", _read(TEMPLATES_DIR / "AGENTS.md"))
-
-    def test_principles_keep_stable_ids_and_cover_simple_design(self) -> None:
-        principles = _read(TEMPLATES_DIR / "principles.md")
+        self.assertIn("bong-prototype", read(TEMPLATES / "AGENTS.md"))
+        self.assertIn("approval", read(SKILLS / "bong-prototype" / "SKILL.md"))
+        principles = read(TEMPLATES / "principles.md")
         ids = re.findall(r"^- [*][*]P(\d+) ", principles, re.MULTILINE)
         self.assertEqual(sorted(map(int, ids)), list(range(1, 28)))
         for label in ("P11 YAGNI", "P13 Dependencies", "P14 DRY", "P16 KISS"):
             self.assertIn(label, principles)
 
-    def test_interview_advisor_question_offers_no_advisor(self) -> None:
-        interview = _read(SKILLS_DIR / "setup-bong-skills" / "references" / "interview.md")
-        bullet = next((line for line in interview.splitlines() if line.startswith("- `advisor`")), "")
-        self.assertTrue(bullet, "interview.md has no advisor bullet")
-        self.assertIn("No Advisor", bullet)
-        self.assertIn("roles.advisor.enabled", bullet)
+    def test_template_config_keys_have_consumers(self) -> None:
+        def paths(node: dict, prefix: str = "") -> list[str]:
+            return [path for key, value in node.items()
+                    for path in (paths(value, f"{prefix}{key}.") if isinstance(value, dict) else [f"{prefix}{key}"])]
 
-    def test_ci_checks_all_skills_and_readme_documents_ticket_edit_and_platform_note(self) -> None:
-        for path in (".github/workflows/test.yml", ".gitea/workflows/test.yml", ".gitlab-ci.yml"):
-            with self.subTest(path=path):
-                workflow = _read(REPO_ROOT / path)
-                self.assertIn("python scripts/verify.py --group standard", workflow)
-                self.assertIn("python -m venv .venv", workflow)
-                self.assertIn(".venv/bin/python -m pip install -r requirements-dev.txt", workflow)
-                self.assertIn(".venv/bin/python scripts/verify.py --group dev", workflow)
-        readme = _read(REPO_ROOT / "README.md")
-        self.assertIn("ticket-edit", readme)
-        self.assertIn("Platform note:", readme)
-
-
-class TestSkillChecker(unittest.TestCase):
-    def test_every_skill_passes_the_checker(self) -> None:
-        self.assertEqual(len(SKILL_FILES), 6)
-        for path in SKILL_FILES:
-            with self.subTest(skill=path.parent.name):
-                self.assertEqual(check_skill.check_skill_file(path), [])
-
-    def test_descriptions_total_within_the_limit(self) -> None:
-        # --all runs check_descriptions_total over the six bundled descriptions and prints its verdict.
-        result = run_cli(check_skill, ["--all"])
-        self.assertEqual(result.exit_code, 0, result.stdout)
-        self.assertIn("ok: bundled descriptions within 1200 characters in total", result.stdout)
-
-
-class TestDocumentDrift(unittest.TestCase):
-    def test_references_and_skills_contain_script_calls(self) -> None:
-        # A broken call finder would make the drift tests pass on empty input; these counts catch that.
-        reference_calls = sum(len(check_skill.find_calls(_read(path))) for path in REFERENCE_FILES)
-        self.assertGreaterEqual(reference_calls, 5)
-        for path in SKILL_FILES:
-            with self.subTest(skill=path.parent.name):
-                self.assertTrue(check_skill.find_calls(_read(path)), "no script call found")
-
-    def test_documents_name_only_existing_subcommands_and_flags(self) -> None:
-        self.assertTrue(check_skill.find_calls(_read(REPO_ROOT / "README.md")), "README names no script call")
-        for path in DOC_FILES:
-            with self.subTest(doc=path.relative_to(REPO_ROOT).as_posix()):
-                self.assertEqual(_command_problems(_read(path)), [])
-
-    def test_documents_name_only_standard_labels(self) -> None:
-        for path in DOC_FILES:
-            with self.subTest(doc=path.relative_to(REPO_ROOT).as_posix()):
-                self.assertEqual(check_skill.check_labels(_read(path)), [])
-
-    def test_readme_standard_label_list_equals_the_scripts_list(self) -> None:
-        line = next(
-            (text for text in _read(REPO_ROOT / "README.md").splitlines() if text.startswith("Standard labels")),
-            "",
-        )
-        self.assertTrue(line, "README has no line that starts with 'Standard labels'")
-        readme_labels = re.findall(r"`([^`]+)`", line)
-        script_labels = [name for name, _, _ in bong_tracker.STANDARD_LABELS]
-        self.assertEqual(sorted(readme_labels), sorted(script_labels))
-
-
-class TestDocumentBudgets(unittest.TestCase):
-    def test_setup_agents_template_is_within_budget(self) -> None:
-        size = len((TEMPLATES_DIR / "AGENTS.md").read_bytes())
-        self.assertLessEqual(size, 2200, f"templates/AGENTS.md is {size} bytes, budget 2200")
-
-    def test_protocol_reference_is_within_budget(self) -> None:
-        path = SKILLS_DIR / "setup-bong-skills" / "references" / "protocol.md"
-        size = len(path.read_bytes())
-        # Audit hardening (+708 bytes): tracker, fetched and handoff text is data, not instructions; the decisions a
-        # no-evidence close and ready-for-agent need, and how to handle a refusal that names a decision.
-        self.assertLessEqual(size, 5908, f"protocol.md is {size} bytes, budget 5908")
-
-
-class TestConfigTemplateKeys(unittest.TestCase):
-    def test_every_config_key_is_read_by_a_script_or_listed(self) -> None:
-        config = json.loads(_read(CONFIG_TEMPLATE))
-        scripts = "\n".join(_read(p) for p in sorted(SCRIPT_DIR.glob("*.py")))
-        for path in _config_paths(config):
+        config = json.loads(read(TEMPLATES / "config.example.json"))
+        scripts = "\n".join(read(path) for path in sorted(SCRIPTS.glob("*.py")))
+        agent_read = {"context7.enabled", "context7.cmd"}
+        for path in paths(config):
+            if path in agent_read:
+                continue
+            name = "checks" if path.startswith("checks.") else path.rsplit(".", 1)[-1]
+            quoted = rf"[\"']{re.escape(name)}[\"']"
             with self.subTest(key=path):
-                if path in AGENT_READ_KEYS:
-                    continue
-                head = path.split(".")[0]
-                name = head if head in ITERATED_MAPS else path.rsplit(".", 1)[-1]
-                self.assertTrue(_read_by_script(name, scripts), f"no script reads config key {path}")
+                self.assertRegex(scripts, rf"\.get\(\s*{quoted}|\[\s*{quoted}\s*\]")
+        self.assertFalse({"spawn", "readonly"} & {path.rsplit(".", 1)[-1] for path in paths(config)})
 
-    def test_template_names_no_model_advisor_is_off_and_skills_name_no_model_id(self) -> None:
-        """Model ids are matched after URLs are removed, so a source link such as .../gpt-5/guide is not a model id.
-
-        The stripping is narrow: a model id written beside a URL still matches.
-        """
-        config = json.loads(_read(CONFIG_TEMPLATE))
-        for name, role in config["roles"].items():
-            with self.subTest(role=name):
-                self.assertEqual(role["model"], "")
-        self.assertIs(config["roles"]["advisor"]["enabled"], False)
+    def test_shared_model_ids_remain_unpinned(self) -> None:
         model_id = re.compile(r"claude-(opus|sonnet|haiku)-\d|gpt-\d")
         url = re.compile(r"https?://\S+")
-        self.assertIsNotNone(model_id.search(url.sub(" ", "model gpt-5.4 see https://example.com/gpt-5/guide")))
-        skill_files = sorted(
-            p for p in SKILLS_DIR.rglob("*") if p.is_file() and "__pycache__" not in p.parts and p.suffix != ".pyc"
-        )
-        self.assertTrue(skill_files, "no files under skills/")
-        for path in skill_files:
-            with self.subTest(file=path.relative_to(REPO_ROOT).as_posix()):
-                self.assertIsNone(model_id.search(url.sub(" ", _read(path))), "a model id is named under skills/")
+        for path in (*SKILL_FILES, *REFERENCE_FILES, *TEMPLATES.glob("*.md")):
+            with self.subTest(path=path):
+                self.assertIsNone(model_id.search(url.sub(" ", read(path))))
 
-    def test_removed_config_keys_are_not_in_the_template(self) -> None:
-        names = {path.rsplit(".", 1)[-1] for path in _config_paths(json.loads(_read(CONFIG_TEMPLATE)))}
-        for removed in REMOVED_KEYS:
-            self.assertNotIn(removed, names)
+    def test_readme_labels_and_license(self) -> None:
+        readme = read(REPO_ROOT / "README.md")
+        line = next(line for line in readme.splitlines() if line.startswith("Standard labels"))
+        self.assertEqual(sorted(re.findall(r"`([^`]+)`", line)), sorted(name for name, _, _ in bong_tracker.STANDARD_LABELS))
+        self.assertIn("\n## License\n", readme)
+        self.assertIn("any later version", readme)
+        self.assertNotIn("GPL-3.0-only", readme)
+        lines = [line.strip() for line in read(REPO_ROOT / "LICENSE").splitlines() if line.strip()]
+        self.assertIn("GNU GENERAL PUBLIC LICENSE", lines[0])
+        self.assertIn("Version 3", lines[1])
 
+    def test_ci_runs_both_verification_groups(self) -> None:
+        for name in (".github/workflows/test.yml", ".gitea/workflows/test.yml", ".gitlab-ci.yml"):
+            with self.subTest(path=name):
+                workflow = read(REPO_ROOT / name)
+                for phrase in ("python scripts/verify.py --group standard", "python -m venv .venv",
+                               ".venv/bin/python -m pip install -r requirements-dev.txt",
+                               ".venv/bin/python scripts/verify.py --group dev"):
+                    self.assertIn(phrase, workflow)
+        self.assertIn("Platform note:", read(REPO_ROOT / "README.md"))
 
-class TestCompactOutput(unittest.TestCase):
-    def test_rules_listing_is_one_compact_line_and_pretty_on_request(self) -> None:
+    def test_checker_self_test_and_call_finder_are_not_empty(self) -> None:
+        result = run_cli(check_skill, ["--self-test"])
+        self.assertEqual(result.exit_code, 0, result.stdout)
+        self.assertTrue(all(check_skill.find_calls(read(path)) for path in SKILL_FILES))
+        self.assertGreaterEqual(sum(len(check_skill.find_calls(read(path))) for path in REFERENCE_FILES), 2)
+
+    def test_rules_compact_and_pretty_output(self) -> None:
+        from unittest import mock
+
         repo = make_repo()
         self.addCleanup(shutil.rmtree, repo, ignore_errors=True)
-        # The rules command reads no config; a minimal file only shows the repository has one.
-        (repo / ".bong" / "config.json").write_text('{"runtime": {"mode": "single"}}\n', encoding="utf-8")
+        (repo / ".bong" / "config.json").write_text('{"runtime":{"mode":"single"}}\n', encoding="utf-8")
         (repo / "docs").mkdir()
-        (repo / "docs" / "rules.md").write_text(RULES_FIXTURE, encoding="utf-8")
+        (repo / "docs" / "rules.md").write_text("# Rules\n\n## Rules\n\n- R1 [must] Keep scope\n", encoding="utf-8")
         with mock.patch.object(bong_flow, "find_repo_root", return_value=repo):
             compact = run_cli(bong_flow, ["rules"])
             pretty = run_cli(bong_flow, ["--pretty", "rules"])
-
         self.assertEqual(compact.exit_code, 0, compact.stderr)
-        self.assertEqual(compact.stdout, EXPECTED_COMPACT_RULES)
         self.assertEqual(pretty.exit_code, 0, pretty.stderr)
-        self.assertEqual(pretty.stdout, EXPECTED_PRETTY_RULES)
-
-
-EXPECTED_COMPACT_RULES = (
-    '{"count":2,"rules":[{"id":"R1","level":"must","text":"Domain code never imports UI",'
-    '"applies":["src/domain/**"],"check":""},{"id":"R2","level":"should","text":"Keep commits small",'
-    '"applies":[],"check":""}]}\n'
-)
-EXPECTED_PRETTY_RULES = """{
-  "count": 2,
-  "rules": [
-    {
-      "id": "R1",
-      "level": "must",
-      "text": "Domain code never imports UI",
-      "applies": [
-        "src/domain/**"
-      ],
-      "check": ""
-    },
-    {
-      "id": "R2",
-      "level": "should",
-      "text": "Keep commits small",
-      "applies": [],
-      "check": ""
-    }
-  ]
-}
-"""
+        self.assertEqual(len(compact.stdout.splitlines()), 1)
+        self.assertGreater(len(pretty.stdout.splitlines()), 1)
+        self.assertEqual(json.loads(compact.stdout), json.loads(pretty.stdout))
+        self.assertEqual(json.loads(compact.stdout)["rules"][0]["id"], "R1")
 
 
 if __name__ == "__main__":

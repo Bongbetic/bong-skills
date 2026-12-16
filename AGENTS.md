@@ -1,32 +1,23 @@
 # `bong-skills` Repository Instructions
 
-This repository defines the `Bongbetic/bong-skills` agent skill pack (`skills.sh`-compatible) for orchestrated, conflict-free software engineering.
+This repository defines the `Bongbetic/bong-skills` skill pack. Treat the current candidate as unqualified until the exact frozen package passes independent host, provider, migration and acceptance rehearsals.
 
-## Repository Layout
+## Repository layout
 
-- `skills/<name>/SKILL.md`: 6 skills (`setup-bong-skills`, `bong-plan`, `bong-prototype`, `bong-triage`, `bong-orchestrate`, `bong-review`). Each needs frontmatter with `name` matching its directory and a `Use when` description.
-- `skills/setup-bong-skills/scripts/`: Python 3 CLIs `bong_flow.py`, `bong_tracker.py`, `bong_herdr.py`, `bong_worktree.py`. `bong_common.py` is a library they import, not a command.
-- `skills/setup-bong-skills/references/`: reference files copied to `.bong/refs/` (`protocol.md`, `host-tools.md`, `context7.md`, `human-decisions.md`), plus `interview.md`, which setup reads and does not copy.
-- `skills/bong-orchestrate/references/`: reference files only `bong-orchestrate` reads (`herdr.md`, `escalation.md`, `decisions.md`, `learn.md`).
-- `skills/bong-review/references/`: reference files only `bong-review` reads (`depth.md`).
-- `skills/setup-bong-skills/templates/`: starter files for target projects.
-- `tests/`: standard-library `unittest` suite. `tests/check_skill.py` checks each SKILL.md for budget, description, commands, labels, removed keys, references and must-keep rules. `tests/evals/triggers.md` lists trigger prompts; `tests/evals/smoke.md` is a manual smoke run in a real Herdr session.
-- `CHANGELOG.md`: user-visible changes.
-- `CLAUDE.md`: symlink to `AGENTS.md`. `.claude/skills`: symlink to `../skills`.
+- `skills/<name>/SKILL.md`: six skills. Each has matching `name`, a `Use when` description, a budget and must-keep checks in `tests/check_skill.py`.
+- `skills/setup-bong-skills/scripts/`: four public standard-library Python entry points: `bong_flow.py`, `bong_tracker.py`, `bong_runtime.py` and `bong_worktree.py`. The other modules are libraries.
+- `skills/setup-bong-skills/references/` and `templates/`: setup instructions and target-project templates. The complete project installation is pinned under `.bong/runtime/generations/<inventory SHA256>/skills/`, not copied to a separate references directory.
+- `skills/bong-orchestrate/references/` and `skills/bong-review/references/`: workflow references bundled with their skills.
+- `tests/`: standard-library unit tests, checker and manual evaluation instructions. `CHANGELOG.md` records user-visible changes. `CLAUDE.md` and `.claude/skills` are symlinks.
 
 ## Rules
 
-- **Zero external Python dependencies:** Keep all files under `skills/setup-bong-skills/scripts/` strictly Python 3 standard library only so target repositories need no virtualenv or `pip install`.
-- **Keep skills, scripts, and templates aligned:** Whenever a CLI flag, config key, label name, or template file changes, update every referencing `SKILL.md`, template, `README.md`, and test in the same change.
-- **No accidental target-project scaffolding here:** When testing or dogfooding, keep `ref/` and runtime artifacts ignored in `.gitignore` and never commit project-specific `.bong/config.json` or `docs/` generated for other repositories.
-- **Budgets and must-keep rules:** Each `SKILL.md` has a byte budget and must-keep rules in `tests/check_skill.py`. Change a budget only with a stated reason in the same change.
+- Keep shipped Python modules limited to the Python 3 standard library.
+- Keep skills, scripts, templates, README and tests aligned whenever interfaces or settings change. Keep byte budgets unless a change records its reason.
+- Protect user-specific project artifacts and configuration. Do not commit another project's generated `.bong/config.json` or docs.
+- A trusted host integration and protected authority are required for installation and managed operations. A JSON observation, project worktree or claimed identity is not that authority.
+- Consult the user-selected advisor for material architecture and escalation. A missing advisor leaves the affected decision open.
 
 ## Verification
 
-Run before declaring changes complete (set up `.venv` as documented in README first):
-
-```bash
-.venv/bin/python scripts/verify.py
-```
-
-This runs the standard suite, skill checker self-test and all-skills check, all four CLI help checks, and the development checks. Use `python3 scripts/verify.py --group standard` for dependency-free verification alone.
+When authorized, create the development environment documented in README and run `.venv/bin/python scripts/verify.py`. This runs the standard suite, skill checker self-test and all-skills check, four public help checks and development checks. `python3 scripts/verify.py --group standard` runs the dependency-free portion. Qualification requires the separate exact-candidate live rehearsals in `tests/evals/smoke.md`.

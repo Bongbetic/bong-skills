@@ -29,7 +29,7 @@ def main():
             run(sys.executable, '-m', 'unittest', 'discover', '-s', 'tests', '-v')
             run(sys.executable, 'tests/check_skill.py', '--self-test')
             run(sys.executable, 'tests/check_skill.py', '--all')
-            for name in ('flow', 'tracker', 'herdr', 'worktree'):
+            for name in ('flow', 'tracker', 'runtime', 'worktree'):
                 run(sys.executable, f'skills/setup-bong-skills/scripts/bong_{name}.py', '--help')
         if args.group in ('all', 'dev'):
             run(sys.executable, '-m', 'ruff', 'check', 'skills', 'tests', 'scripts')

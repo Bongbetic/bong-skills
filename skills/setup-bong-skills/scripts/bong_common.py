@@ -6,11 +6,11 @@ from __future__ import annotations
 import argparse
 import contextlib
 import fnmatch
+import glob
 import json
 import os
 import re
 import shlex
-import shutil
 import subprocess
 from collections.abc import Callable, Iterator
 from functools import lru_cache
@@ -23,56 +23,13 @@ try:
 except ImportError:  # Non-POSIX platform: state updates run unlocked.
     fcntl = None
 
-SCRIPT_VERSION = 9
-
-def _installed_version() -> int:
-    """Report the current version only when every capability-bearing script was upgraded together."""
-    for name in ("bong_flow.py", "bong_tracker.py", "bong_worktree.py", "bong_herdr.py"):
-        try:
-            text = (Path(__file__).resolve().parent / name).read_text(encoding="utf-8")
-        except OSError:
-            return SCRIPT_VERSION - 1
-        match = re.search(r"(?m)^SCRIPT_VERSION = (\d+)\s*$", text)
-        if not match or int(match.group(1)) < SCRIPT_VERSION:
-            return SCRIPT_VERSION - 1
-    return SCRIPT_VERSION
-
-
-BONG_VERSION = _installed_version()
+SCRIPT_VERSION = 10
+BONG_VERSION = SCRIPT_VERSION
 DEFAULT_CONFIG_PATH = ".bong/config.json"
 DEFAULT_STATE_PATH = ".bong/state.json"
 DEFAULT_WORKER_TIMEOUT_MS = 1800000
 CONFIG_PLATFORMS = ("github", "gitea", "gitlab")
-CONFIG_RUNTIME_MODES = ("herdr", "subagents", "single")
-# Verified harness flags per role setting. A harness or setting missing here has no flag: the setting is
-# reported as dropped (known harness) or refused (unknown harness), never guessed.
-# Checked against the --help of the interactive command Herdr starts, per CLI version:
-#   claude 2.1.339: --model, --effort
-#   codex 0.174.0: -m, -c key=value (model_reasoning_effort)
-#   pi 1.7.0: --model <pattern>, --thinking <level> (off, minimal, low, medium, high, xhigh, max)
-#   opencode 2.3.2: no model or effort flag on the interactive command (-m exists only under `run` and `mini`),
-#     so both are dropped; a user who needs a flag passes it through extra_args.
-# Recheck an entry before relying on it with another version of that CLI.
-HARNESS_ADAPTERS: dict[str, dict[str, Callable[[str], list[str]]]] = {
-    "claude": {"model": lambda v: ["--model", v], "effort": lambda v: ["--effort", v]},
-    "codex": {"model": lambda v: ["-m", v], "effort": lambda v: ["-c", f"model_reasoning_effort={v}"]},
-    "opencode": {},
-    "pi": {"model": lambda v: ["--model", v], "effort": lambda v: ["--thinking", v]},
-}
-# Harnesses whose version flag was checked to print a version and exit without starting a session. Any other
-# harness is never run for its version: an unknown flag could open an interactive session.
-HARNESS_VERSION_ARGS: dict[str, list[str]] = {
-    "claude": ["--version"],
-    "codex": ["--version"],
-    "opencode": ["--version"],
-    "pi": ["--version"],
-}
-HARNESS_VERSION_TIMEOUT_S = 3.0
-# Roles whose panes are tracked like a worker's: recorded before the agent starts, kept on an unconfirmed
-# start, and prompted through attempt tracking (ask, observe, --retry).
-TRACKED_ROLES = ("worker", "reviewer")
-# Roles that may run without their own roles.<name> entry, and the role whose settings they then use.
-INHERITED_ROLES = {"reviewer": "worker"}
+CONFIG_RUNTIME_MODES = ("subagents", "single")
 DISPATCH_SCHEMA = 1
 # Machine-readable fields of an unavailable route: the orchestrator asks the user, never substitutes.
 ROUTE_NEXT_ACTION = "ask_user"
@@ -381,21 +338,32 @@ def normalize_remote_url(url: str) -> str:
 
 
 def normalize_pattern(pattern: str) -> str:
-    """Normalize a file path or glob pattern to clean POSIX form."""
-    cleaned = pattern.strip().replace("\\", "/")
+    """Normalize a selector; ``literal:`` means every character is a filename character."""
+    cleaned = pattern.strip()
+    literal = cleaned.startswith("literal:")
+    if literal:
+        cleaned = cleaned[len("literal:"):]
+    elif cleaned.startswith("glob:"):
+        cleaned = cleaned[len("glob:"):]
     while cleaned.startswith("./"):
         cleaned = cleaned[2:]
-    cleaned = cleaned.lstrip("/")
-    if cleaned.endswith("/") and not cleaned.endswith("**/"):
+    if cleaned.endswith("/") and not cleaned.endswith("**/") and not literal:
         cleaned = cleaned + "**"
-    return cleaned
+    return ("literal:" if literal else "") + cleaned
 
 
 def _split_segments(pattern: str) -> tuple[str, ...]:
     norm = normalize_pattern(pattern)
-    if not norm:
+    literal = norm.startswith("literal:")
+    if literal:
+        norm = norm[len("literal:"):]
+    if not norm or norm.startswith("/"):
         return ()
     parts = [p for p in norm.split("/") if p and p != "."]
+    if ".." in parts:
+        return ()
+    if literal:
+        return tuple(glob.escape(part) for part in parts)
     collapsed: list[str] = []
     for part in parts:
         if part == "**" and collapsed and collapsed[-1] == "**":
@@ -530,18 +498,32 @@ def _expand_dir_variants(pattern: str) -> list[tuple[str, ...]]:
         return []
     variants = [segs]
     # A bare directory name (including dot-directories like .github) without extension or wildcards may represent dir/**.
-    if segs and segs[-1] != "**" and "*" not in segs[-1] and "?" not in segs[-1] and "." not in segs[-1].lstrip("."):
+    if not pattern.strip().startswith("literal:") and segs and segs[-1] != "**" and "*" not in segs[-1] and "?" not in segs[-1] and "." not in segs[-1].lstrip("."):
         variants.append(segs + ("**",))
     return variants
 
 
 def pattern_matches_file(pattern: str, filepath: str) -> bool:
-    """Return True if filepath is covered by pattern (supports **, *, and directory prefixes)."""
-    file_segs = _split_segments(filepath)
-    if not file_segs:
+    """Match a selector against literal Git path components, never interpreting the filename as a glob."""
+    if not isinstance(filepath, str) or not filepath or filepath.startswith("/"):
         return False
+    file_segs = tuple(filepath.split("/"))
+    if any(part in ("", ".", "..") for part in file_segs):
+        return False
+
+    def matches(pats: tuple[str, ...]) -> bool:
+        @lru_cache(maxsize=None)
+        def visit(i: int, j: int) -> bool:
+            if i == len(pats):
+                return j == len(file_segs)
+            if pats[i] == "**":
+                return visit(i + 1, j) or (j < len(file_segs) and visit(i, j + 1))
+            return j < len(file_segs) and fnmatch.fnmatchcase(file_segs[j], pats[i]) and visit(i + 1, j + 1)
+
+        return visit(0, 0)
+
     for pat_segs in _expand_dir_variants(pattern):
-        if _segments_overlap(pat_segs, file_segs):
+        if matches(pat_segs):
             return True
     return False
 
@@ -557,16 +539,21 @@ def patterns_overlap(pat_a: str, pat_b: str) -> bool:
     return False
 
 
-def exclusive_group(pattern: str) -> str | None:
-    """Return exclusive lock group if pattern targets a manifest or migration chain."""
-    norm = normalize_pattern(pattern)
+def exclusive_groups(pattern: str) -> set[str]:
+    """All manifest and migration groups the selector may reach, conservatively across directories."""
+    groups: set[str] = set()
     for group, paths in EXCLUSIVE_GROUPS.items():
-        if any(patterns_overlap(norm, p) for p in paths):
-            return group
+        if any(patterns_overlap(pattern, f"**/{p}") for p in paths):
+            groups.add(group)
     for prefix in EXCLUSIVE_PREFIXES:
-        if patterns_overlap(norm, prefix + "**"):
-            return f"migrations:{prefix}"
-    return None
+        if patterns_overlap(pattern, "**/" + prefix + "**"):
+            groups.add("migrations")
+    return groups
+
+
+def exclusive_group(pattern: str) -> str | None:
+    """Compatibility helper; scheduling must use every group from ``exclusive_groups``."""
+    return next(iter(sorted(exclusive_groups(pattern))), None)
 
 
 def paths_conflict(touches_a: list[str] | tuple[str, ...], touches_b: list[str] | tuple[str, ...]) -> bool:
@@ -584,11 +571,11 @@ def paths_conflict(touches_a: list[str] | tuple[str, ...], touches_b: list[str] 
         return True
 
     for pat_a in list_a:
-        group_a = exclusive_group(pat_a)
+        group_a = exclusive_groups(pat_a)
         for pat_b in list_b:
             if patterns_overlap(pat_a, pat_b):
                 return True
-            if group_a is not None and group_a == exclusive_group(pat_b):
+            if group_a & exclusive_groups(pat_b):
                 return True
 
     return False
@@ -620,8 +607,8 @@ def _check_min_int(section: dict[str, Any], dotted: str, minimum: int, problems:
 
 
 def runtime_mode(config: dict[str, Any]) -> str:
-    """Normalised runtime.mode: herdr, subagents or single. A missing mode means subagents, as in validate_config."""
-    raw = (config.get("runtime") or {}).get("mode", "subagents")
+    """Return the explicit execution mode; a missing choice remains serial."""
+    raw = (config.get("runtime") or {}).get("mode", "single")
     mode = raw.lower() if isinstance(raw, str) else None
     if mode not in CONFIG_RUNTIME_MODES:
         raise ValueError(f"runtime.mode must be one of {', '.join(CONFIG_RUNTIME_MODES)} (got {raw!r})")
@@ -658,276 +645,14 @@ class RouteUnavailableError(RuntimeError):
         }
 
 
-def _is_set(value: Any) -> bool:
-    """A role setting counts as set when it is not None and not blank; "" means the harness default."""
-    return value is not None and bool(str(value).strip())
-
-
-def _unmapped_settings(role: dict[str, Any]) -> list[str]:
-    """model/effort set on a role whose agent has no verified flag mapping (empty for a mapped agent)."""
-    if str(role.get("agent") or "").strip().lower() in HARNESS_ADAPTERS:
-        return []
-    return [setting for setting in ("model", "effort") if _is_set(role.get(setting))]
-
-
-def _unmapped_message(role: str, kind: str, unmapped: list[str]) -> str:
-    settings = " and ".join(unmapped)
-    # Suggest only harnesses that map every unmapped setting (opencode maps none).
-    mapped = [name for name, adapter in HARNESS_ADAPTERS.items() if all(s in adapter for s in unmapped)]
-    return (
-        f"roles.{role}: harness {kind!r} has no verified flag mapping for {settings}; clear "
-        f"{' and '.join(f'roles.{role}.{s}' for s in unmapped)} (extra_args are passed as given) "
-        f"or use one of {', '.join(mapped)}"
-    )
-
-
-def harness_flags(
-    kind: str,
-    model: Any = None,
-    effort: Any = None,
-    extra_args: Any = None,
-) -> tuple[list[str], list[str], list[str]]:
-    """(flags, dropped, unmapped) for a harness kind.
-
-    dropped: settings a known harness has no flag for. unmapped: settings given to a harness with no verified
-    mapping. Neither is ever turned into a guessed flag. Raises ValueError on a malformed effort or extra_args.
-    """
-    if effort is not None and not isinstance(effort, str):
-        raise ValueError(f"effort must be a string (got {effort!r})")
-    if extra_args is not None:
-        if not isinstance(extra_args, list) or not all(isinstance(item, str) for item in extra_args):
-            raise ValueError(f"extra_args must be a list of strings (got {extra_args!r})")
-    adapter = HARNESS_ADAPTERS.get((kind or "").strip().lower())
-    flags: list[str] = []
-    dropped: list[str] = []
-    unmapped: list[str] = []
-    for setting, value in (("model", model), ("effort", effort)):
-        if not _is_set(value):
-            continue
-        if adapter is None:
-            unmapped.append(setting)
-        elif setting in adapter:
-            flags.extend(adapter[setting](str(value)))
-        else:
-            dropped.append(setting)
-    flags.extend(item for item in extra_args or [] if item.strip())
-    return flags, dropped, unmapped
-
-
-def harness_on_path(binary: str) -> bool:
-    """True when the harness executable is on PATH. herdr agent start --kind names the canonical executable."""
-    return bool(binary) and shutil.which(binary) is not None
-
-
-def harness_route(role: str, role_cfg: dict[str, Any]) -> dict[str, Any]:
-    """What Herdr mode would run for a role: binary, flags, dropped settings, and whether the route is available.
-
-    An unavailable route carries reason (unknown_harness_settings or binary_missing) and error.
-    """
-    kind = str(role_cfg.get("agent") or "").strip()
-    binary = kind.lower()
-    flags, dropped, unmapped = harness_flags(
-        kind, role_cfg.get("model"), role_cfg.get("effort"), role_cfg.get("extra_args")
-    )
-    route: dict[str, Any] = {
-        "binary": binary,
-        "binary_on_path": harness_on_path(binary),
-        "flags": flags,
-        "dropped": dropped,
-        "route": "available",
-    }
-    if unmapped:
-        route.update(route="unavailable", reason="unknown_harness_settings", error=_unmapped_message(role, kind, unmapped))
-    elif not route["binary_on_path"]:
-        route.update(
-            route="unavailable",
-            reason="binary_missing",
-            error=f"roles.{role}: harness binary {binary!r} is not on PATH; Herdr cannot start it",
-        )
-    return route
-
-
-def harness_version(binary: str, timeout_s: float = HARNESS_VERSION_TIMEOUT_S) -> str:
-    """The harness's own version line, or "unknown". Never fails and never starts an agent session.
-
-    Only harnesses in HARNESS_VERSION_ARGS are run, with stdin closed and a short timeout. A missing binary,
-    a non-zero exit, empty output, a timeout or any OS error gives "unknown".
-    """
-    args = HARNESS_VERSION_ARGS.get((binary or "").strip().lower())
-    path = shutil.which(binary) if args and binary else None
-    if not args or not path:
-        return "unknown"
-    try:
-        proc = subprocess.run(
-            [path, *args], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout_s
-        )
-    except (OSError, subprocess.SubprocessError, ValueError):
-        return "unknown"
-    lines = [line.strip() for line in (proc.stdout or "").splitlines() if line.strip()]
-    if proc.returncode != 0 or not lines:
-        return "unknown"
-    return lines[0][:200]
-
-
-def role_settings(config: dict[str, Any], role: str) -> tuple[dict[str, Any] | None, str]:
-    """(settings, source role) for a role. A reviewer without roles.reviewer uses roles.worker.
-
-    settings is None when neither the role nor the role it inherits from is configured.
-    """
-    roles = config.get("roles") if isinstance(config.get("roles"), dict) else {}
-    own = roles.get(role)
-    if isinstance(own, dict):
-        return own, role
-    parent = INHERITED_ROLES.get(role)
-    if parent and role not in roles and isinstance(roles.get(parent), dict):
-        return roles[parent], parent
-    return None, role
-
-
-def reviewer_pane_required(config: dict[str, Any]) -> bool:
-    """True in runtime.mode herdr with roles.reviewer set: the review then runs only in a spawn reviewer pane."""
-    roles = config.get("roles") if isinstance(config.get("roles"), dict) else {}
-    return runtime_mode(config) == "herdr" and isinstance(roles.get("reviewer"), dict)
-
-
-def _advisor_off(name: str, role: dict[str, Any]) -> bool:
-    return name == "advisor" and role.get("enabled") is not True
-
-
-def native_subagent_request(config: dict[str, Any], role: str) -> dict[str, str] | None:
-    runtime = config.get("runtime") or {}
-    native = runtime.get("native_subagents") or {}
-    if runtime_mode(config) != "subagents" or not isinstance(native, dict) or native.get("enabled") is not True:
-        return None
-    if role == "advisor" and (config.get("roles") or {}).get("advisor", {}).get("enabled") is not True:
-        return None
-    roles = native.get("roles") or {}
-    request = roles.get(role) if isinstance(roles, dict) else None
-    return {key: request.get(key, "") for key in ("model", "effort")} if isinstance(request, dict) else None
-
-
 def resolve_runtime(config: dict[str, Any]) -> dict[str, Any]:
-    """What each configured role requests and what takes effect in the configured runtime mode.
-
-    Only herdr mode launches a harness and applies agent/model/effort/extra_args. In subagents and single
-    mode Herdr settings are not applied; opt-in native requests are separate. A reviewer without roles.reviewer is listed with
-    inherited true and settings_from roles.worker; its warnings are the worker's and are not repeated. In
-    herdr mode such a reviewer is a host subagent (applied false, runs_on host), and the worker-settings pane
-    used only when the host has no subagents is under fallback_pane. A configured reviewer always reviews in
-    its own pane.
-    """
-    mode = runtime_mode(config)
-    applied = mode == "herdr"
-    roles = config.get("roles") if isinstance(config.get("roles"), dict) else {}
-    out: dict[str, Any] = {}
-    warnings: list[str] = []
-    active: list[dict[str, Any]] = []
-    entries: list[tuple[str, Any, str]] = [(name, role, name) for name, role in roles.items()]
-    for name in INHERITED_ROLES:
-        settings, source = role_settings(config, name)
-        if settings is not None and source != name:
-            entries.append((name, settings, source))
-    for name, role, source in entries:
-        if not isinstance(role, dict):
-            continue
-        if source != name:
-            requested = {
-                "agent": role.get("agent", ""),
-                "model": role.get("model", ""),
-                "effort": role.get("effort", ""),
-                "extra_args": role.get("extra_args", []),
-            }
-            entry = {
-                **requested,
-                "inherited": True,
-                "settings_from": f"roles.{source}",
-                "note": f"roles.{name} is not set; the {name} uses the roles.{source} settings",
-            }
-            if applied:
-                # The review runs in a host reviewer subagent on the host model; the worker's harness runs it
-                # only in the fallback pane, when the host has no subagents. Never shown as what reviews.
-                route = harness_route(source, role)
-                entry.update(
-                    applied=False,
-                    runs_on="host",
-                    fallback_pane={"when": "the host has no subagents", **route},
-                )
-                entry["note"] = (
-                    f"roles.{name} is not set: the review runs in a host reviewer subagent on the host agent's "
-                    f"model; only when the host has no subagents does bong_herdr.py spawn {name} start a pane "
-                    f"with the roles.{source} settings (fallback_pane)"
-                )
-            else:
-                entry.update(applied=False, runs_on="host")
-                entry["note"] += f"; it runs on the host agent's model in {mode} mode"
-            out[name] = entry
-            continue
-        requested = {
-            "agent": role.get("agent", ""),
-            "model": role.get("model", ""),
-            "effort": role.get("effort", ""),
-            "extra_args": role.get("extra_args", []),
-        }
-        if _advisor_off(name, role):
-            out[name] = {**requested, "enabled": False, "applied": False, "note": "the Advisor is off"}
-            continue
-        active.append(role)
-        if not applied:
-            out[name] = {
-                **requested,
-                "applied": False,
-                "runs_on": "host",
-                "note": f"runs on the host agent's model; agent, model, effort and extra_args are not applied in {mode} mode",
-            }
-            if unmapped := _unmapped_settings(role):
-                warnings.append(
-                    f"{_unmapped_message(name, str(role.get('agent')).strip(), unmapped)}; no effect in {mode} mode, "
-                    "but herdr mode would refuse it (config validation and spawn)"
-                )
-            continue
-        route = harness_route(name, role)
-        out[name] = {**requested, "applied": route["route"] == "available", "runs_on": "harness", **route}
-        if name in INHERITED_ROLES:
-            out[name]["note"] = f"the review always runs in a pane started with bong_herdr.py spawn {name}"
-        if name == "orchestrator":
-            out[name]["note"] = (
-                "applies only to an orchestrator started with bong_herdr.py spawn orchestrator; "
-                "the running session keeps its own model"
-            )
-        for setting in route["dropped"]:
-            warnings.append(
-                f"roles.{name}: harness {requested['agent']!r} has no flag for {setting}; "
-                f"{setting} {requested[setting]!r} is not applied"
-            )
-        if route["route"] == "unavailable":
-            warnings.append(route["error"])
-    for name in ("worker", "reviewer", "researcher", "advisor"):
-        request = native_subagent_request(config, name)
-        if request is not None:
-            entry = out.setdefault(name, {"applied": False, "runs_on": "host"})
-            entry["native_request"] = request
-            entry["note"] = "Native override requested; host support and effective model and effort are unverified."
-            entry["effective"] = {"model": "unverified", "effort": "unverified"}
-    for name in INHERITED_ROLES:
-        if isinstance(out.get(name), dict) and "inherited" not in out[name]:
-            out[name].update(inherited=False, settings_from=f"roles.{name}")
-    if not applied:
-        agents = sorted({str(role.get("agent") or "").strip().lower() for role in active})
-        models = sorted({str(role.get("model") or "").strip() or "(default)" for role in active})
-        differ = [
-            f"{label} ({', '.join(values)})" for label, values in (("harnesses", agents), ("models", models)) if len(values) > 1
-        ]
-        if differ:
-            warnings.append(
-                f"runtime.mode is {mode!r}: Herdr role settings are not applied, so the roles' different "
-                f"{' and '.join(differ)} are not applied; use herdr mode to run them, or make the roles match"
-            )
+    """Describe configuration without claiming a host, model, permission or route was verified."""
     return {
-        "mode": mode,
-        "herdr_env": os.environ.get("HERDR_ENV", "") == "1",
-        "role_settings_applied": applied,
-        "roles": out,
-        "warnings": warnings,
+        "mode": runtime_mode(config),
+        "route": "unverified",
+        "role_settings_applied": False,
+        "roles": {},
+        "warnings": ["Live host evidence and current user choices are required before delegation."],
     }
 
 
@@ -1092,9 +817,6 @@ def validate_config(config: Any) -> None:
                         problems.append(f"unsupported native subagent role {name!r}")
                     if not isinstance(request, dict) or any(k not in {"model", "effort"} or not isinstance(v, str) for k, v in request.items()):
                         problems.append(f"runtime.native_subagents.roles.{name} must contain only string model and effort")
-    # Unknown-harness model/effort is refused only in herdr mode; elsewhere it has no effect and
-    # resolve_runtime warns instead.
-    herdr_mode = isinstance(runtime.get("mode"), str) and runtime["mode"].lower() == "herdr"
     if "mode" in runtime:
         mode = runtime["mode"]
         normalized_mode = mode.lower() if isinstance(mode, str) else None
@@ -1114,16 +836,7 @@ def validate_config(config: Any) -> None:
         if "effort" in role and role["effort"] is not None and not isinstance(role["effort"], str):
             problems.append(f"roles.{name}.effort must be a string (got {role['effort']!r})")
         if "extra_args" in role:
-            extra_args = role["extra_args"]
-            if not isinstance(extra_args, list) or not all(isinstance(item, str) for item in extra_args):
-                problems.append(f"roles.{name}.extra_args must be a list of strings (got {extra_args!r})")
-        if _advisor_off(name, role):
-            continue  # The advisor needs an agent only when it is enabled.
-        agent = role.get("agent")
-        if not isinstance(agent, str) or not agent.strip():
-            problems.append(f"roles.{name}.agent must be a non-empty string")
-        elif herdr_mode and (unmapped := _unmapped_settings(role)):
-            problems.append(_unmapped_message(name, agent.strip(), unmapped))
+            problems.append(f"roles.{name}.extra_args is not an active setting; reconcile the legacy configuration")
 
     advisor = roles.get("advisor")
     if isinstance(advisor, dict):
@@ -1154,10 +867,9 @@ def validate_id(value: Any) -> str:
 
 HANDOFFS_DIR = ".bong/handoffs"
 _VERDICT_LINES = {"Verdict: PASS": "PASS", "Verdict: BLOCKED": "BLOCKED"}
-_HEAD_LINE = re.compile(r"Head: ([0-9a-fA-F]{7,64})")
+_HEAD_LINE = re.compile(r"Head: ([0-9a-fA-F]{40}|[0-9a-fA-F]{64})")
 _CONTEXT_LINE = re.compile(r"Context: ([0-9a-f]{64})")
 _RULE_ITEM = re.compile(r"(R[0-9]+) (ok|fail)")
-_REVIEW_HEAD_MIN_CHARS = 7
 
 
 def checks_evidence_path(repo_root: Path, ticket_id: str | int) -> Path:
@@ -1287,12 +999,13 @@ def _lens_problems(name: str, text: str, required_lenses: tuple[str, ...] | list
 
 
 def review_head_matches(review_head: str | None, head_sha: str) -> bool:
-    """True when the review's Head equals head_sha, or is a prefix of it of at least 7 characters."""
-    if not review_head or not head_sha:
-        return False
-    if review_head == head_sha:
-        return True
-    return len(review_head) >= _REVIEW_HEAD_MIN_CHARS and head_sha.startswith(review_head)
+    """Only an exact full Git object ID can bind evidence to a revision."""
+    return bool(
+        isinstance(review_head, str)
+        and isinstance(head_sha, str)
+        and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", review_head)
+        and review_head == head_sha
+    )
 
 
 def _short_sha(sha: Any) -> str:
@@ -1324,8 +1037,28 @@ def _checks_problems(path: Path, head_sha: str) -> list[str]:
         )
     if record.get("gate") is not True:
         problems.append(f"checks file {name} was not written by gate-ticket; rerun gate-ticket")
-    if record.get("dirty") is True:
+    if record.get("dirty") is not False:
         problems.append(f"checks file {name} ran on uncommitted changes; commit, then rerun gate-ticket")
+    results = record.get("results")
+    if not isinstance(results, list) or not results:
+        problems.append(f"checks file {name} has no observed check results")
+    else:
+        for result in results:
+            if (not isinstance(result, dict) or not isinstance(result.get("name"), str)
+                    or not isinstance(result.get("cmd"), str) or not result["cmd"].strip()):
+                problems.append(f"checks file {name} has a malformed check result")
+                continue
+            label = result["name"]
+            if isinstance(result.get("exit"), bool) or not isinstance(result.get("exit"), int) or result["exit"] != 0:
+                problems.append(f"checks file {name} records a failed or unobserved check {label}")
+            if result.get("skipped") is True or result.get("test_count") == 0:
+                problems.append(f"checks file {name} records a skipped or empty check {label}")
+            tail = result.get("tail", [])
+            if isinstance(tail, list) and any(
+                re.search(r"\bran\s+0\s+tests?\b|\b0\s+tests?\s+(?:collected|run)\b", str(line), re.I)
+                for line in tail
+            ):
+                problems.append(f"checks file {name} records zero tests in {label}")
     return problems
 
 
@@ -1389,6 +1122,9 @@ def review_criteria_problems(repo_root: Path, ticket_id: str | int, criteria: li
             problems.append(f"review file {name} needs exactly one evidence row for criterion {criterion!r}")
         elif any(not value.strip() or value.strip().lower() in placeholders or re.fullmatch(r"<[^<>]+>", value.strip()) for value in entries[0]):
             problems.append(f"review file {name} needs a specific command and observed result for criterion {criterion!r}")
+        elif re.search(r"\b(?:exit(?:ed)?(?: code)?\s*[=:]?\s*[1-9]\d*|not run|skipped|zero tests|0 tests)\b",
+                       entries[0][1], re.IGNORECASE):
+            problems.append(f"review file {name} records a failed, skipped or empty result for criterion {criterion!r}")
     return problems
 
 def checks_problems(repo_root: Path, ticket_id: str | int, head_sha: str) -> list[str]:

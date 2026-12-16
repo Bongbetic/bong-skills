@@ -75,9 +75,47 @@ class TestReviewCriterionEvidence(unittest.TestCase):
             self.assertTrue(bong_common.review_criteria_problems(root, 1, [criteria[0]]))
             path.write_text("Evidence:\n- Criterion: First outcome | Command: go | Result: exit 0\n")
             self.assertEqual(bong_common.review_criteria_problems(root, 1, [criteria[0]]), [])
+            path.write_text("Evidence:\n- Criterion: First outcome | Command: go | Result: exit 1\n")
+            self.assertTrue(bong_common.review_criteria_problems(root, 1, [criteria[0]]))
 
 
 class TestCommonAndConflicts(unittest.TestCase):
+    def test_literal_bracketed_paths_match_as_filenames(self) -> None:
+        self.assertTrue(bong_common.pattern_matches_file("literal:pages/[id].tsx", "pages/[id].tsx"))
+        self.assertFalse(bong_common.pattern_matches_file("literal:pages/[id].tsx", "pages/i.tsx"))
+        self.assertFalse(bong_common.pattern_matches_file("pages/[id].tsx", "pages/[id].tsx"))
+        self.assertTrue(bong_common.pattern_matches_file("pages/[id].tsx", "pages/i.tsx"))
+        self.assertFalse(bong_common.pattern_matches_file("src/**", "../src/a.py"))
+        self.assertTrue(bong_common.pattern_matches_file("glob:src/**", "src/x.py"))
+        self.assertTrue(bong_common.paths_conflict(["glob:src/**"], ["literal:src/x.py"]))
+        self.assertFalse(bong_common.paths_conflict(["glob:src/**"], ["literal:docs/x.py"]))
+
+    def test_all_applicable_exclusive_groups_are_considered(self) -> None:
+        self.assertTrue(bong_common.paths_conflict(["**/*"], ["uv.lock"]))
+        self.assertTrue(bong_common.paths_conflict(["**/package.json"], ["apps/a/package-lock.json"]))
+        self.assertTrue(bong_common.paths_conflict(["glob:apps/**/package.json"], ["literal:apps/a/package-lock.json"]))
+        self.assertTrue(bong_common.paths_conflict(["**/migrations/**"], ["db/migrate/004.sql"]))
+        self.assertFalse(bong_common.paths_conflict(["src/a.py"], ["src/b.py"]))
+
+    def test_review_requires_full_exact_revision(self) -> None:
+        full = "a" * 40
+        self.assertFalse(bong_common.review_head_matches(full[:7], full))
+        self.assertTrue(bong_common.review_head_matches(full, full))
+
+    def test_pass_summary_cannot_override_failed_or_empty_results(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = bong_common.checks_evidence_path(Path(temporary), 1)
+            path.parent.mkdir(parents=True)
+            full = "a" * 40
+            base = {"status": "pass", "head_sha": full, "gate": True, "dirty": False}
+            for results in ([], [{"name": "test", "cmd": "pytest", "exit": 1, "tail": []}],
+                            [{"name": "test", "cmd": "pytest", "exit": 0, "tail": ["Ran 0 tests"]}]):
+                path.write_text(json.dumps({**base, "results": results}))
+                self.assertTrue(bong_common.checks_problems(Path(temporary), 1, full))
+            path.write_text(json.dumps({**base, "results": [{"name": "test", "cmd": "pytest", "exit": 0,
+                                                              "tail": ["Ran 2 tests"]}]}))
+            self.assertEqual(bong_common.checks_problems(Path(temporary), 1, full), [])
+
     def test_normalize_remote_url_variants(self) -> None:
         expected = "github.com/bongbetic/bong-skills"
         self.assertEqual(
@@ -350,276 +388,42 @@ class TestValidateConfig(unittest.TestCase):
     def example(self) -> dict[str, Any]:
         return json.loads(helpers.CONFIG_TEMPLATE.read_text(encoding="utf-8"))
 
-    def test_example_config_passes(self) -> None:
-        bong_common.validate_config(self.example())
-
-    def test_empty_model_is_accepted_for_every_role(self) -> None:
-        config = self.example()
-        for role in config["roles"].values():
-            role["model"] = ""
-        bong_common.validate_config(config)
-
-    def test_advisor_turned_on_with_agent_and_empty_model_validates(self) -> None:
-        config = self.example()
-        config["roles"]["advisor"].update(enabled=True, agent="claude", model="")
-        bong_common.validate_config(config)
-
-    def test_bogus_mode_and_missing_agent_are_reported_together(self) -> None:
-        config = self.example()
-        config["runtime"]["mode"] = "bogus"
-        del config["roles"]["worker"]["agent"]
-        with self.assertRaises(ValueError) as ctx:
+    def test_example_and_explicit_modes_validate(self) -> None:
+        for mode in ("single", "subagents", "SINGLE"):
+            config = self.example()
+            config["runtime"]["mode"] = mode
             bong_common.validate_config(config)
-        message = str(ctx.exception)
-        self.assertIn("runtime.mode", message)
-        self.assertIn("bogus", message)
-        self.assertIn("roles.worker.agent", message)
 
-    def test_every_problem_is_listed(self) -> None:
+    def test_serial_default_and_no_host_or_model_claim(self) -> None:
+        config = self.example()
+        del config["runtime"]["mode"]
+        result = bong_common.resolve_runtime(config)
+        self.assertEqual(result["mode"], "single")
+        self.assertEqual(result["route"], "unverified")
+        self.assertFalse(result["role_settings_applied"])
+        self.assertEqual(result["roles"], {})
+
+    def test_invalid_fields_are_reported_together(self) -> None:
         config = self.example()
         config["remote"]["platform"] = "svn"
-        config["runtime"]["max_parallel_workers"] = 0
-        config["roles"]["advisor"]["trigger_after_failures"] = 0
-        with self.assertRaises(ValueError) as ctx:
-            bong_common.validate_config(config)
-        message = str(ctx.exception)
-        for fragment in ("remote.platform", "runtime.max_parallel_workers", "roles.advisor.trigger_after_failures"):
-            self.assertIn(fragment, message)
-
-    def test_bool_is_not_an_integer(self) -> None:
-        config = self.example()
+        config["runtime"]["mode"] = "unsupported"
         config["runtime"]["max_parallel_workers"] = True
-        with self.assertRaisesRegex(ValueError, "max_parallel_workers"):
+        config["checks"]["test"] = 3
+        config["roles"] = {"advisor": {"trigger_after_failures": 0}, "worker": {"extra_args": ["--unsafe"]}}
+        with self.assertRaises(ValueError) as error:
             bong_common.validate_config(config)
+        for name in ("remote.platform", "runtime.mode", "runtime.max_parallel_workers", "checks.test",
+                     "roles.advisor.trigger_after_failures", "roles.worker.extra_args"):
+            self.assertIn(name, str(error.exception))
 
-    def test_advisor_disabled_needs_no_agent(self) -> None:
+    def test_invalid_section_types_are_rejected(self) -> None:
         config = self.example()
-        config["roles"]["advisor"]["enabled"] = False
-        del config["roles"]["advisor"]["agent"]
-        bong_common.validate_config(config)
-
-    def test_advisor_enabled_needs_agent(self) -> None:
-        config = self.example()
-        config["roles"]["advisor"]["enabled"] = True
-        del config["roles"]["advisor"]["agent"]
-        with self.assertRaisesRegex(ValueError, "roles.advisor.agent"):
-            bong_common.validate_config(config)
-
-    def test_advisor_integers_are_checked_even_when_disabled(self) -> None:
-        config = self.example()
-        config["roles"]["advisor"]["enabled"] = False
-        config["roles"]["advisor"]["max_post_advisor_retries"] = -1
-        with self.assertRaisesRegex(ValueError, "max_post_advisor_retries"):
-            bong_common.validate_config(config)
-
-    def test_optional_keys_may_be_absent(self) -> None:
-        config = self.example()
-        for key in ("mode", "max_parallel_workers", "worker_timeout_ms"):
-            del config["runtime"][key]
-        bong_common.validate_config(config)
-
-    def test_mode_and_platform_match_case_insensitively_and_unknown_keys_pass(self) -> None:
-        config = self.example()
-        config["runtime"]["mode"] = "HERDR"
-        config["remote"]["platform"] = " GitHub "
-        config["roles"]["researcher"]["spawn"] = "lazy"
-        config["roles"]["researcher"]["readonly"] = True
-        config["legacy_key"] = {"anything": 1}
-        bong_common.validate_config(config)
-
-    def test_unknown_harness_with_model_or_effort_is_rejected_in_herdr_mode(self) -> None:
-        for setting, value in (("model", "gemini-3"), ("effort", "high")):
-            config = self.example()
-            config["runtime"]["mode"] = "HERDR"
-            config["roles"]["worker"].update(agent="gemini", model="", effort="")
-            config["roles"]["worker"][setting] = value
-            with self.subTest(setting=setting), self.assertRaisesRegex(
-                ValueError, rf"roles\.worker: harness 'gemini' has no verified flag mapping for {setting}"
-            ):
-                bong_common.validate_config(config)
-
-    def test_unknown_harness_with_model_or_effort_is_accepted_outside_herdr_mode(self) -> None:
-        for mode in ("subagents", "single", None):
-            config = self.example()
-            if mode is None:
-                del config["runtime"]["mode"]  # a missing mode means subagents
-            else:
-                config["runtime"]["mode"] = mode
-            config["roles"]["worker"].update(agent="gemini", model="gemini-3", effort="high")
-            with self.subTest(mode=mode):
-                bong_common.validate_config(config)
-
-    def test_unknown_harness_without_model_or_effort_is_accepted(self) -> None:
-        config = self.example()
-        config["roles"]["worker"].update(agent="gemini", model="", effort=" ", extra_args=["--yolo"])
-        bong_common.validate_config(config)
-
-    def test_disabled_advisor_with_unknown_harness_settings_is_accepted(self) -> None:
-        config = self.example()
-        config["roles"]["advisor"].update(enabled=False, agent="gemini", model="gemini-3")
-        bong_common.validate_config(config)
-
-    def test_non_object_role_is_reported(self) -> None:
-        config = self.example()
-        config["roles"]["worker"] = "codex"
-        with self.assertRaisesRegex(ValueError, "roles.worker must be an object"):
-            bong_common.validate_config(config)
-
-    def test_non_object_config_is_rejected(self) -> None:
+        config["checks"] = []
+        config["context7"] = "on"
         with self.assertRaises(ValueError):
-            bong_common.validate_config(["not", "an", "object"])
-
-    def test_extended_config_fields_are_validated(self) -> None:
-        config = self.example()
-        config["remote"]["branch"] = ""
-        config["checks"] = {"test": 5}
-        config["context7"] = {"enabled": "yes", "cmd": 123}
-        config["roles"]["worker"]["effort"] = 3
-        config["roles"]["worker"]["extra_args"] = "--verbose"
-        with self.assertRaises(ValueError) as ctx:
             bong_common.validate_config(config)
-        msg = str(ctx.exception)
-        for fragment in (
-            "remote.branch",
-            "checks.test",
-            "context7.enabled",
-            "context7.cmd",
-            "roles.worker.effort",
-            "roles.worker.extra_args",
-        ):
-            self.assertIn(fragment, msg)
-
-        bad_types = self.example()
-        bad_types["checks"] = ["test"]
-        bad_types["context7"] = "on"
-        bad_types["roles"]["worker"]["extra_args"] = ["--ok", 42]
-        with self.assertRaises(ValueError) as ctx2:
-            bong_common.validate_config(bad_types)
-        msg2 = str(ctx2.exception)
-        self.assertIn("checks must be an object", msg2)
-        self.assertIn("context7 must be an object", msg2)
-        self.assertIn("roles.worker.extra_args", msg2)
-
-
-class TestResolveRuntime(unittest.TestCase):
-    """The runtime block: requested role settings and what takes effect in the configured mode."""
-
-    def config(self, mode: str) -> dict[str, Any]:
-        config = json.loads(helpers.CONFIG_TEMPLATE.read_text(encoding="utf-8"))
-        config["runtime"]["mode"] = mode
-        return config
-
-    def resolve(self, config: dict[str, Any], on_path: set[str], herdr_env: str = "1") -> dict[str, Any]:
-        with mock.patch.object(bong_common, "harness_on_path", side_effect=lambda binary: binary in on_path), \
-                mock.patch.dict(os.environ, {"HERDR_ENV": herdr_env}):
-            return bong_common.resolve_runtime(config)
-
-    def test_herdr_mode_gives_exact_flags_and_dropped_effort(self) -> None:
-        config = self.config("herdr")
-        config["roles"]["worker"].update(agent="codex", model="gpt-5.4", effort="medium", extra_args=["--search"])
-        config["roles"]["researcher"].update(agent="opencode", model="sonnet-4", effort="high")
-        runtime = self.resolve(config, {"claude", "codex", "opencode"})
-        self.assertEqual((runtime["mode"], runtime["herdr_env"], runtime["role_settings_applied"]), ("herdr", True, True))
-        self.assertEqual(
-            runtime["roles"]["worker"],
-            {
-                "agent": "codex", "model": "gpt-5.4", "effort": "medium", "extra_args": ["--search"],
-                "applied": True, "runs_on": "harness", "binary": "codex", "binary_on_path": True,
-                "flags": ["-m", "gpt-5.4", "-c", "model_reasoning_effort=medium", "--search"],
-                "dropped": [], "route": "available",
-            },
-        )
-        researcher = runtime["roles"]["researcher"]
-        # opencode 2.3.2 has no model or effort flag on its interactive command: both are dropped, not guessed.
-        self.assertEqual((researcher["flags"], researcher["dropped"]), ([], ["model", "effort"]))
-        for setting, value in (("model", "sonnet-4"), ("effort", "high")):
-            self.assertIn(
-                f"roles.researcher: harness 'opencode' has no flag for {setting}; {setting} {value!r} is not applied",
-                runtime["warnings"],
-            )
-
-    def test_herdr_mode_reports_a_missing_binary_as_unavailable(self) -> None:
-        runtime = self.resolve(self.config("herdr"), {"claude"})
-        worker = runtime["roles"]["worker"]
-        self.assertEqual(
-            (worker["applied"], worker["binary_on_path"], worker["route"], worker["reason"]),
-            (False, False, "unavailable", "binary_missing"),
-        )
-        self.assertIn("roles.worker: harness binary 'codex' is not on PATH; Herdr cannot start it", runtime["warnings"])
-        self.assertTrue(runtime["roles"]["orchestrator"]["applied"])
-
-    def test_herdr_mode_orchestrator_entry_notes_the_running_session_keeps_its_model(self) -> None:
-        runtime = self.resolve(self.config("herdr"), {"claude", "codex"})
-        orchestrator = runtime["roles"]["orchestrator"]
-        self.assertEqual(
-            orchestrator["note"],
-            "applies only to an orchestrator started with bong_herdr.py spawn orchestrator; "
-            "the running session keeps its own model",
-        )
-        self.assertEqual((orchestrator["applied"], orchestrator["binary"]), (True, "claude"))
-        self.assertIn("flags", orchestrator)
-        self.assertNotIn("note", runtime["roles"]["worker"])
-
-    def test_herdr_mode_unknown_harness_gets_only_extra_args(self) -> None:
-        config = self.config("herdr")
-        config["roles"]["worker"].update(agent="gemini", model="", effort="", extra_args=["--yolo"])
-        worker = self.resolve(config, {"claude", "gemini"})["roles"]["worker"]
-        self.assertEqual((worker["flags"], worker["route"], worker["binary"]), (["--yolo"], "available", "gemini"))
-
-    def test_herdr_mode_unknown_harness_with_model_is_unavailable(self) -> None:
-        config = self.config("herdr")
-        config["roles"]["worker"].update(agent="gemini", model="gemini-3")
-        worker = self.resolve(config, {"claude", "gemini"})["roles"]["worker"]
-        self.assertEqual((worker["route"], worker["reason"]), ("unavailable", "unknown_harness_settings"))
-
-    def test_non_herdr_modes_mark_every_role_not_applied_and_warn_on_differing_roles(self) -> None:
-        for mode in ("subagents", "single"):
-            with self.subTest(mode=mode):
-                runtime = self.resolve(self.config(mode), set(), herdr_env="")
-                self.assertEqual((runtime["mode"], runtime["herdr_env"], runtime["role_settings_applied"]), (mode, False, False))
-                for name in ("orchestrator", "worker", "researcher"):
-                    role = runtime["roles"][name]
-                    self.assertEqual((role["applied"], role["runs_on"]), (False, "host"), name)
-                    self.assertNotIn("flags", role)
-                self.assertIn(f"not applied in {mode} mode", runtime["roles"]["worker"]["note"])
-                self.assertEqual(
-                    runtime["roles"]["advisor"],
-                    {"agent": "claude", "model": "", "effort": "max", "extra_args": [], "enabled": False,
-                     "applied": False, "note": "the Advisor is off"},
-                )
-                self.assertEqual(
-                    runtime["warnings"],
-                    [
-                        f"runtime.mode is '{mode}': Herdr role settings are not applied, so the roles' "
-                        "different harnesses (claude, codex) are not applied; use herdr mode to run them, "
-                        "or make the roles match"
-                    ],
-                )
-
-    def test_non_herdr_mode_warns_that_herdr_would_refuse_unknown_harness_settings(self) -> None:
-        for mode in ("subagents", "single"):
-            config = self.config(mode)
-            for name in ("orchestrator", "worker", "reviewer", "researcher"):
-                config["roles"][name].update(agent="gemini", model="gemini-3", effort="")
-            with self.subTest(mode=mode):
-                warnings = self.resolve(config, set(), herdr_env="")["warnings"]
-                self.assertEqual(len(warnings), 4, warnings)
-                self.assertTrue(
-                    warnings[1].startswith("roles.worker: harness 'gemini' has no verified flag mapping for model;")
-                )
-                self.assertTrue(
-                    warnings[1].endswith(
-                        f"; no effect in {mode} mode, but herdr mode would refuse it (config validation and spawn)"
-                    )
-                )
-
-    def test_non_herdr_mode_warns_on_differing_models_and_not_on_matching_roles(self) -> None:
-        config = self.config("subagents")
-        for name in ("orchestrator", "worker", "researcher"):
-            config["roles"][name].update(agent="claude", model="")
-        self.assertEqual(self.resolve(config, set())["warnings"], [])
-        config["roles"]["worker"]["model"] = "opus"
-        self.assertIn("different models ((default), opus)", self.resolve(config, set())["warnings"][0])
+        with self.assertRaises(ValueError):
+            bong_common.validate_config([])
 
 
 class TestValidateId(unittest.TestCase):
@@ -663,7 +467,7 @@ class TestCommonArgs(unittest.TestCase):
         return parser
 
     def test_version_constant(self) -> None:
-        self.assertEqual(bong_common.BONG_VERSION, 9)
+        self.assertEqual(bong_common.BONG_VERSION, 10)
 
     def test_pretty_flag(self) -> None:
         self.assertTrue(self.make_parser().parse_args(["--pretty"]).pretty)
@@ -682,9 +486,9 @@ class TestExampleConfig(unittest.TestCase):
         config = json.loads(helpers.CONFIG_TEMPLATE.read_text(encoding="utf-8"))
         self.assertEqual(config["runtime"]["worker_timeout_ms"], 1800000)
         self.assertEqual(bong_common.DEFAULT_WORKER_TIMEOUT_MS, 1800000)
-        for name, role in config["roles"].items():
-            self.assertNotIn("spawn", role, name)
-            self.assertNotIn("readonly", role, name)
+        self.assertEqual(config["runtime"]["mode"], "single")
+        self.assertEqual(config["runtime"]["max_parallel_workers"], 1)
+        self.assertNotIn("roles", config)
 
 
 class TestStateLockProbe(_StateTempDir):
@@ -707,7 +511,9 @@ class TestStateLockProbe(_StateTempDir):
 HEAD = "0123456789abcdef0123456789abcdef01234567"
 OLD_HEAD = "fedcba9876543210fedcba9876543210fedcba98"
 CHECKS_PASS = json.dumps(
-    {"ticket": "7", "head_sha": HEAD, "status": "pass", "results": [], "dirty": False, "gate": True},
+    {"ticket": "7", "head_sha": HEAD, "status": "pass",
+     "results": [{"name": "test", "cmd": "test", "exit": 0, "tail": ["Ran 2 tests"]}],
+     "dirty": False, "gate": True},
     indent=2,
 )
 REVIEW_PASS = f"Verdict: PASS\nHead: {HEAD}\nRules: none\n"
@@ -830,9 +636,9 @@ class TestParseReviewEvidence(unittest.TestCase):
 
 
 class TestReviewHeadMatches(unittest.TestCase):
-    def test_equal_and_prefix_of_seven_or_more(self) -> None:
+    def test_only_exact_full_revision_matches(self) -> None:
         self.assertTrue(bong_common.review_head_matches(HEAD, HEAD))
-        self.assertTrue(bong_common.review_head_matches(HEAD[:7], HEAD))
+        self.assertFalse(bong_common.review_head_matches(HEAD[:7], HEAD))
 
     def test_short_prefix_other_sha_and_missing_are_refused(self) -> None:
         self.assertFalse(bong_common.review_head_matches(HEAD[:6], HEAD))
@@ -849,6 +655,15 @@ class TestEvidenceProblems(unittest.TestCase):
         self.handoffs.mkdir(parents=True)
 
     def write_checks(self, text: str) -> None:
+        try:
+            record = json.loads(text)
+            if isinstance(record, dict) and not record.get("results"):
+                record["results"] = [{"name": "test", "cmd": "test", "exit": 0, "tail": ["Ran 2 tests"]}]
+            if isinstance(record, dict):
+                record.setdefault("dirty", False)
+                text = json.dumps(record)
+        except ValueError:
+            pass
         (self.handoffs / "ticket-7-checks.json").write_text(text, encoding="utf-8")
 
     def write_review(self, text: str) -> None:
@@ -967,10 +782,10 @@ class TestEvidenceProblems(unittest.TestCase):
             ],
         )
 
-    def test_review_head_prefix_of_seven_is_accepted(self) -> None:
+    def test_review_head_prefix_of_seven_is_refused(self) -> None:
         self.write_checks(CHECKS_PASS)
         self.write_review(f"Verdict: PASS\nHead: {HEAD[:7]}\nRules: none\n")
-        self.assertEqual(self.problems(), [])
+        self.assertTrue(self.problems())
 
     def test_failed_rule_is_named(self) -> None:
         self.write_checks(CHECKS_PASS)

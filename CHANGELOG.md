@@ -2,7 +2,20 @@
 
 All notable changes to bong-skills are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
+## [Unreleased] - v10 candidate
+
+### Changed
+
+- Separate orchestration and implementation choices, preserve the current session by default, and require verified model identity and scoped host authority before writes.
+- Define a spec-driven, risk-based plan, an independently observed test-first cycle, integrated acceptance, resumable recovery and a human merge decision.
+- Replace the retired Herdr integration with a host-neutral runtime and a complete project-pinned generation. Migration reads old files as data and uses a separately trusted candidate.
+
+### Limitations
+
+- Candidate decisions and synthetic checks do not qualify a live host, cross-harness route or tracker provider. The stock CLI cannot supply the trusted authorizer required for installation and protected operations. Activation, worker dispatch, protected checks, publication and cleanup remain on hold without an integrated trusted host.
+- Release depends on independent qualification of the exact frozen package, migration and rollback cases, real host and provider operations, and the assembled user journey. No production or effectiveness claim is made.
+
+## v9 development (historical)
 
 ### Security
 

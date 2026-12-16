@@ -1,16 +1,12 @@
 """Local plan revisions and safe capability discovery."""
 import contextlib
-import json
 from pathlib import Path
-import subprocess
 import tempfile
 import unittest
 from unittest import mock
 
 import helpers
-import bong_common
 import bong_flow
-import bong_herdr
 import bong_tracker
 
 
@@ -32,7 +28,7 @@ python3 -m unittest
 ### Ticket T1: Save drafts
 - Labels: ticket, ready-for-agent
 - Blocked by: none
-- Touches: src/draft.py
+- Touches: literal:src/draft.py
 - Verification: python3 -m unittest
 - Review depth: standard
 
@@ -62,24 +58,10 @@ class PlanningV2(unittest.TestCase):
         self.assertEqual(bong_tracker.lint_plan(plan().replace('REQ-1: Saving a draft persists it', 'REQ-1: <binary observable outcome>'), strict=True)['status'], 'fail')
         self.assertEqual(bong_tracker.lint_plan(plan().replace('Domain data: resolved | Confirmed in interview', 'Domain data: deferred | owner=A gate=T1 impacts=T1'), strict=True)['status'], 'fail')
 
-    def test_capability_help_is_scoped_to_kind(self):
-        help_text = 'Options:\n      --kind <KIND>\n          [possible values: codex, other]\n      --style <STYLE>\n          [possible values: bad, worse]\n'
-        result = subprocess.CompletedProcess([], 0, stdout=help_text, stderr='')
-        with mock.patch.object(bong_flow.shutil, 'which', return_value='/bin/tool'):
-            with mock.patch.object(bong_flow.subprocess, 'run', return_value=result):
-                self.assertEqual(bong_flow.capabilities()['herdr']['kinds'], ['codex', 'other'])
-        result.stdout = 'Options:\n      --kind <KIND>\n      --style <STYLE>\n          [possible values: bad, worse]\n'
-        with mock.patch.object(bong_flow.shutil, 'which', return_value='/bin/tool'):
-            with mock.patch.object(bong_flow.subprocess, 'run', return_value=result):
-                self.assertIsNone(bong_flow.capabilities()['herdr']['kinds'])
-
-    def test_native_overrides_independent_of_herdr_roles(self):
-        config = {'runtime': {'mode': 'subagents', 'native_subagents': {'enabled': True, 'roles': {'worker': {'model': 'chosen'}, 'reviewer': {'effort': 'high'}}}}, 'roles': {}}
-        runtime = bong_common.resolve_runtime(config)
-        self.assertEqual(runtime['roles']['worker']['native_request']['model'], 'chosen')
-        self.assertEqual(runtime['roles']['reviewer']['native_request']['effort'], 'high')
-        config['runtime']['native_subagents']['enabled'] = False
-        self.assertNotIn('worker', bong_common.resolve_runtime(config)['roles'])
+    def test_capabilities_require_live_host_report_without_probing(self):
+        with mock.patch.object(bong_flow.subprocess, 'run') as probe:
+            self.assertEqual(bong_flow.capabilities()['source'], 'live-host-report-required')
+            probe.assert_not_called()
 
 
 class PublicationSafety(unittest.TestCase):
@@ -93,7 +75,7 @@ class PublicationSafety(unittest.TestCase):
             result = bong_flow.resume({}, Path('.'), 10, 'unused')
             self.assertEqual(result['stage'], 'publication_problem')
             result = bong_flow._start_ticket_locked({}, Path('.'), 10, 11, 'unused')
-            self.assertEqual(result['stage'], 'publication_problem')
+            self.assertEqual(result['stage'], 'authority')
             view.assert_not_called()
         self.assertTrue(bong_tracker._publication_problem(None, [child]))
         self.assertFalse(bong_tracker._publication_problem({'number': 10, 'body': 'legacy parent'}, [child]))
@@ -110,44 +92,22 @@ class PublicationSafety(unittest.TestCase):
             revision = bong_tracker.lint_plan(text, strict=True)['revision']
             with mock.patch.object(bong_tracker, 'verify_remote_lock') as verify:
                 path.write_text(text.replace('Users can', 'Users must'))
-                with self.assertRaises(ValueError):
+                with self.assertRaises(RuntimeError):
                     bong_tracker._publish_plan(path, {}, Path(temp), lint=False, approved_revision=revision)
                 path.write_text(text.replace('Bong plan format: 2', ''))
-                with self.assertRaises(bong_tracker.PlanLintError):
+                with self.assertRaises(RuntimeError):
                     bong_tracker._publish_plan(path, {}, Path(temp), lint=False, approved_revision=revision)
                 verify.assert_not_called()
 
-    def test_approved_snapshot_publishes_and_retries_without_duplicates(self):
-        remote = []
-        def make_command(**kwargs):
-            return ['create', kwargs['title']], kwargs['body_text']
-        def run(argv, cwd, input_text):
-            number = len(remote) + 10
-            remote.append({'number': number, 'title': argv[1], 'body': input_text, 'state': 'open'})
-            return subprocess.CompletedProcess(argv, 0, stdout=f'https://example.test/o/r/issues/{number}', stderr='')
+    def test_publication_without_protected_authority_has_no_effect(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             path = root / 'plan.md'
-            path.write_text(plan().rstrip('\n'))
-            revision = bong_tracker.lint_plan(path, strict=True)['revision']
-            with contextlib.ExitStack() as stack:
-                stack.enter_context(mock.patch.object(bong_tracker, 'verify_remote_lock'))
-                stack.enter_context(mock.patch.object(bong_tracker, 'get_remote_spec', return_value=('github', 'gh', 'o/r', 'main')))
-                stack.enter_context(mock.patch.object(bong_tracker, 'list_issues', side_effect=lambda *a, **k: list(remote)))
-                stack.enter_context(mock.patch.object(bong_tracker, 'build_create_issue_cmd', side_effect=make_command))
-                stack.enter_context(mock.patch.object(bong_tracker, 'run_cmd', side_effect=run))
-                first = bong_tracker._publish_plan(path, {}, root, lint=False, approved_revision=revision)
-                self.assertTrue(first['parent_created'])
-                self.assertEqual(len(remote), 2)
-                second = bong_tracker._publish_plan(path, {}, root, lint=False, approved_revision=revision)
-                self.assertFalse(second['parent_created'])
-                self.assertEqual(len(remote), 2)
-                changed = path.read_text().replace('Users can', 'Users must')
-                path.write_text(changed)
-                fresh = bong_tracker.lint_plan(path, strict=True)['revision']
+            path.write_text(plan())
+            with mock.patch.object(bong_tracker, 'run_cmd') as run:
                 with self.assertRaises(RuntimeError):
-                    bong_tracker._publish_plan(path, {}, root, lint=False, approved_revision=fresh)
-                self.assertEqual(len(remote), 2)
+                    bong_tracker.publish_plan(path, {}, root)
+                run.assert_not_called()
 
     def test_v2_metadata_requires_single_valid_revision_and_is_preserved(self):
         key, revision = 'a' * 32, 'b' * 64
@@ -160,42 +120,13 @@ class PublicationSafety(unittest.TestCase):
         for changed in (body.replace(revision, 'bad'), body + f'\n<!-- bong-approved-revision: {revision} -->',
                         body.replace(f'<!-- bong-publication: {key}:parent -->', '').replace('<!-- bong-expected-tickets: ["T1"] -->', '')):
             self.assertTrue(bong_tracker._publication_problem({'body': changed}, [child]))
-        with contextlib.ExitStack() as stack:
-            stack.enter_context(mock.patch.object(bong_tracker, 'verify_remote_lock'))
-            stack.enter_context(mock.patch.object(bong_tracker, 'get_remote_spec', return_value=('github', 'gh', 'o/r', 'main')))
-            stack.enter_context(mock.patch.object(bong_tracker, 'ticket_view', return_value=parent))
-            build = stack.enter_context(mock.patch.object(bong_tracker, 'build_issue_edit_cmd', return_value=(['edit'], 'body')))
-            stack.enter_context(mock.patch.object(bong_tracker, 'run_cmd'))
-            bong_tracker.ticket_edit({}, Path('.'), '10', body_text='new body')
-            self.assertIn(f'<!-- bong-approved-revision: {revision} -->', build.call_args.kwargs['body_text'])
-            with self.assertRaises(ValueError):
-                bong_tracker.ticket_edit({}, Path('.'), '10', body_text=body.replace(revision, 'c' * 64))
+        with mock.patch.object(bong_tracker, 'run_cmd') as run:
+            with self.assertRaises(RuntimeError):
+                bong_tracker.ticket_edit({}, Path('.'), '10', body_text='new body')
+            run.assert_not_called()
 
 
 class MoreCoverage(unittest.TestCase):
-    def test_discovery_absence_and_timeout(self):
-        with mock.patch.object(bong_flow.shutil, 'which', return_value=None):
-            self.assertEqual(bong_flow.capabilities()['herdr']['source'], 'herdr_not_found')
-        with mock.patch.object(bong_flow.shutil, 'which', return_value='/bin/herdr'):
-            with mock.patch.object(bong_flow.subprocess, 'run', side_effect=subprocess.TimeoutExpired('herdr', 3)):
-                self.assertIsNone(bong_flow.capabilities()['herdr']['kinds'])
-
-    def test_native_receipt_and_invalid_config(self):
-        config = {'remote': {'platform': 'github'}, 'roles': {}, 'runtime': {'mode': 'subagents',
-                  'native_subagents': {'enabled': True, 'roles': {'reviewer': {'model': 'chosen', 'effort': 'high'}}}}}
-        bong_common.validate_config(config)
-        with tempfile.TemporaryDirectory() as temp:
-            out = bong_herdr.record_host_run(config, 1, 'reviewer', 'host-id', repo_root=Path(temp))
-            receipt = json.loads(Path(out['dispatch_record']).read_text())
-            self.assertEqual(receipt['native_request']['model'], 'chosen')
-            self.assertEqual(receipt['effective']['model'], 'unverified')
-        config['runtime']['native_subagents']['roles']['orchestrator'] = {'model': 'bad'}
-        with self.assertRaises(ValueError):
-            bong_common.validate_config(config)
-        config['runtime']['native_subagents']['roles'] = {'worker': {'effort': 3}}
-        with self.assertRaises(ValueError):
-            bong_common.validate_config(config)
-
     def test_deferred_gate_transitive_and_bare_acceptance(self):
         text = plan().replace('Domain data: resolved | Confirmed in interview',
                               'Domain data: deferred | Retention undecided owner=A gate=T2 impacts=T1')

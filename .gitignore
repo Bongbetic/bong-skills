@@ -1,5 +1,6 @@
 ref/
 .bong/state.json
+.bong/runtime/
 .bong/handoffs/
 .bong/worktrees/
 .bong/prototypes/

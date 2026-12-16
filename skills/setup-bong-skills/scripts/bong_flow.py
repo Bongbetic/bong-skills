@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Composite workflow commands for bong-skills: preflight, resume, start, gate, land and close a wave.
 
-Each command calls the functions of bong_common, bong_tracker, bong_herdr and bong_worktree in one step,
+Each command calls the functions of bong_common, bong_tracker, bong_runtime and bong_worktree in one step,
 so a skill makes one call where it used to make several.
 """
 
@@ -21,48 +21,171 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-SCRIPT_VERSION = 9
+SCRIPT_VERSION = 10
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-# Check the complete installation before imports can fail on a partial upgrade.
-if __name__ == "__main__" and "preflight" in sys.argv[1:]:
-    incomplete = []
-    for _name in ("bong_flow.py", "bong_common.py", "bong_tracker.py", "bong_worktree.py", "bong_herdr.py"):
-        try:
-            _source = (SCRIPT_DIR / _name).read_text(encoding="utf-8")
-            _match = re.search(r"(?m)^SCRIPT_VERSION = (\d+)\s*$", _source)
-            if not _match or int(_match.group(1)) < SCRIPT_VERSION:
-                incomplete.append(_name)
-            compile(_source, _name, "exec")
-        except (OSError, SyntaxError, UnicodeError):
-            incomplete.append(_name)
-    if not incomplete:
-        try:
-            import importlib
-            for _module in ("bong_common", "bong_herdr", "bong_tracker", "bong_worktree"):
-                importlib.import_module(_module)
-            import ast
-            _tree = ast.parse(Path(__file__).read_text(encoding="utf-8"))
-            for _node in _tree.body:
-                if isinstance(_node, ast.ImportFrom) and _node.module == "bong_common":
-                    for _alias in _node.names:
-                        getattr(sys.modules["bong_common"], _alias.name)
-        except Exception:
-            incomplete.append(_module + ".py")
-    if incomplete:
-        try:
-            _need = int(sys.argv[sys.argv.index("--need") + 1])
-        except (ValueError, IndexError):
-            _need = SCRIPT_VERSION
-        print(json.dumps({"status": "fail", "version": SCRIPT_VERSION - 1, "need": _need, "checks": [{"name": "version", "status": "fail", "detail": "Incomplete script upgrade (" + ", ".join(incomplete) + "); run setup-bong-skills to upgrade all scripts and references."}], "warnings": [], "runtime": None}))
-        sys.exit(1)
 
-import bong_common
-import bong_herdr
+
+sys.dont_write_bytecode = True
+
+
+def _read_only_entrypoint(script: str, argv: list[str]) -> bool:
+    """Recognize only documented read-only forms; every ambiguity is an effect."""
+    args = list(argv)
+    if args in (["--help"], ["-h"]):
+        return True
+    while args:
+        if args[0] == "--pretty":
+            args.pop(0)
+        elif args[0] in {"--repo", "--config", "--state"} and len(args) >= 2:
+            del args[:2]
+        elif any(args[0].startswith(name + "=") for name in ("--repo", "--config", "--state")):
+            args.pop(0)
+        else:
+            break
+    if script == "bong_runtime.py":
+        return args == ["authority", "status"] or args == ["host", "pairing"] or (
+            len(args) == 4 and args[:3] == ["host", "pairing", "--snapshot"]
+        )
+    if script == "bong_flow.py":
+        return len(args) == 3 and args[:2] == ["preflight", "--need"] and args[2].isdigit()
+    if script == "bong_tracker.py":
+        return (len(args) in (2, 3) and args[0] == "lint-plan" and not args[1].startswith("-")
+                and (len(args) == 2 or args[2] == "--strict"))
+    return script == "bong_worktree.py" and args == ["status"]
+
+
+def _verify_entrypoint() -> None:
+    """Check the complete project-pinned generation before importing pack modules."""
+    import re
+
+    script = Path(__file__).resolve(strict=True)
+    generation = script.parents[3]
+    runtime = generation.parent.parent
+    if generation.parent.name != "generations" or runtime.name != "runtime" or runtime.parent.name != ".bong":
+        raise ValueError("invoke the project's verified generation; recovery uses the trusted source package")
+    project = runtime.parent.parent
+    if not re.fullmatch(r"[0-9a-f]{64}", generation.name):
+        raise ValueError("invalid generation identity")
+    if any(path.is_symlink() for path in (project / ".bong", runtime, generation.parent, generation,
+                                          runtime / "current.json", runtime / "journal.json",
+                                          generation / ".generation-inventory.json")):
+        raise ValueError("linked installation paths are not trusted")
+    pointer = json.loads((runtime / "current.json").read_text(encoding="utf-8"))
+    journal = json.loads((runtime / "journal.json").read_text(encoding="utf-8"))
+    if (pointer.get("generation") != generation.name or journal.get("generation") != generation.name
+            or journal.get("phase") != "active"):
+        raise ValueError("installation is not active; only recovery is permitted")
+    repositories = []
+    for index, arg in enumerate(sys.argv[1:], 1):
+        if arg == "--repo":
+            repositories.append(sys.argv[index + 1])
+        elif arg.startswith("--repo="):
+            repositories.append(arg[len("--repo="):])
+    if len(repositories) > 1:
+        raise ValueError("only one project selection is allowed")
+    if repositories:
+        selected = Path(repositories[0]).resolve(strict=True)
+        if selected != project:
+            raise ValueError("entry point is not pinned to the selected project")
+    elif not Path.cwd().resolve().is_relative_to(project):
+        raise ValueError("entry point is not pinned to the current project")
+    manifest = json.loads((generation / ".generation-inventory.json").read_text(encoding="utf-8"))
+    canonical = json.dumps(manifest, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    if manifest.get("schema") != 1 or manifest.get("version") != 10 or hashlib.sha256(canonical).hexdigest() != generation.name:
+        raise ValueError("generation inventory does not match the active identity")
+    files = manifest.get("files")
+    if not isinstance(files, dict):
+        raise ValueError("generation inventory has no files")
+    skills = ("setup-bong-skills", "bong-plan", "bong-prototype", "bong-triage", "bong-orchestrate", "bong-review")
+    names = ("bong_common.py", "bong_runtime.py", "bong_flow.py", "bong_tracker.py", "bong_worktree.py",
+             "bong_decisions.py", "bong_hosts.py", "bong_authority.py", "bong_contract.py", "bong_acceptance.py",
+             "bong_migrate.py")
+    required = {f"skills/{name}/SKILL.md" for name in skills} | {
+        f"skills/setup-bong-skills/scripts/{name}" for name in names
+    }
+    required |= {f"skills/setup-bong-skills/references/{name}.md" for name in
+                 ("protocol", "host-tools", "context7", "human-decisions", "interview")}
+    required |= {f"skills/setup-bong-skills/templates/{name}" for name in
+                 ("AGENTS.md", "config.example.json", "design.md", "context.md", "principles.md", "rules.md")}
+    required |= {f"skills/bong-orchestrate/references/{name}.md" for name in
+                 ("runtime", "escalation", "decisions", "learn")}
+    required.add("skills/bong-review/references/depth.md")
+    required.add("skills/bong-plan/references/interview.md")
+    if not required.issubset(files):
+        raise ValueError("generation inventory is incomplete")
+    actual: set[str] = set()
+    for path in (generation / "skills").rglob("*"):
+        if path.is_symlink() or "__pycache__" in path.parts or path.suffix in {".pyc", ".pyo"}:
+            raise ValueError("generation contains unverified links or bytecode")
+        if path.is_file():
+            rel = path.relative_to(generation).as_posix()
+            actual.add(rel)
+            if files.get(rel) != hashlib.sha256(path.read_bytes()).hexdigest():
+                raise ValueError(f"generation content mismatch: {rel}")
+    if actual != set(files):
+        raise ValueError("generation inventory and installed files differ")
+    if _read_only_entrypoint(script.name, sys.argv[1:]):
+        sys.dont_write_bytecode = True
+        return
+    # Checkpoint every potentially consequential entry before a pack import.
+    import fcntl
+    import os
+    import uuid
+
+    descriptor = os.open(runtime / "migration.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        pointer = json.loads((runtime / "current.json").read_text(encoding="utf-8"))
+        journal_path = runtime / "journal.json"
+        journal = json.loads(journal_path.read_text(encoding="utf-8"))
+        if (pointer.get("generation") != generation.name or journal.get("generation") != generation.name
+                or journal.get("phase") != "active"):
+            raise ValueError("installation changed during verification")
+        effects = journal.get("effects")
+        if not isinstance(effects, list):
+            raise ValueError("installation effect history is invalid")
+        if not any(isinstance(item, dict) and item.get("kind") == "possible-invocation" for item in effects):
+            effects.append({"kind": "possible-invocation", "reference": "normal-entry"})
+            temporary = runtime / f".journal.{uuid.uuid4().hex}.tmp"
+            try:
+                with temporary.open("xb") as out:
+                    out.write(json.dumps(journal, sort_keys=True, separators=(",", ":")).encode() + b"\n")
+                    out.flush()
+                    os.fsync(out.fileno())
+                os.replace(temporary, journal_path)
+                directory_fd = os.open(runtime, os.O_RDONLY)
+                try:
+                    os.fsync(directory_fd)
+                finally:
+                    os.close(directory_fd)
+            finally:
+                temporary.unlink(missing_ok=True)
+    finally:
+        fcntl.flock(descriptor, fcntl.LOCK_UN)
+        os.close(descriptor)
+    sys.dont_write_bytecode = True
+
+
+if __name__ == "__main__":
+    try:
+        _source_help = sys.argv[1:] in (["--help"], ["-h"]) and ".bong" not in Path(__file__).resolve().parts
+        if _source_help:
+            sys.dont_write_bytecode = True
+        else:
+            _verify_entrypoint()
+    except (ImportError, OSError, ValueError, KeyError, TypeError, IndexError) as _entry_error:
+        print(json.dumps({"status": "refused", "error": str(_entry_error), "next_action": "recover installation"}))
+        raise SystemExit(1) from _entry_error
+
+import bong_runtime
+import bong_contract
+import bong_hosts
 import bong_tracker
 import bong_worktree
+from bong_authority import Authority
 from bong_common import (
     BONG_VERSION,
     DEFAULT_CONFIG_PATH,
@@ -75,7 +198,6 @@ from bong_common import (
     evidence_problems,
     find_repo_root,
     has_unwrapped_shell_syntax,
-    label_lenses,
     lens_label,
     load_config,
     load_state,
@@ -90,9 +212,7 @@ from bong_common import (
     review_criteria_problems,
     review_floor_lenses,
     review_head_matches,
-    reviewer_pane_required,
     run_cmd,
-    worker_handoff_path,
     save_json_atomic,
     ticket_head_sha,
     update_state,
@@ -102,8 +222,8 @@ from bong_common import (
 
 HUMAN_STATES = frozenset({"needs-human", "needs-grilling", "blocked"})
 START_STATES = frozenset({"ready-for-agent", "in-progress", "in-review"})
-WARNED_PATHS = ("AGENTS.md", "docs/rules.md", ".bong/scripts", ".bong/config.json")
-OPTIONAL_WARNED_PATHS = ("docs/principles.md", "docs/design.md", ".bong/refs")
+WARNED_PATHS = ("AGENTS.md", "docs/rules.md", ".bong/config.json")
+OPTIONAL_WARNED_PATHS = ("docs/principles.md", "docs/design.md")
 OK_STATUSES = frozenset({"ok", "pass", "merged"})
 _DECISION_KEY_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}")
 _DECISION_REVISION_RE = re.compile(r"[^\s\x00-\x1f\x7f]{1,128}")
@@ -124,8 +244,6 @@ ESCALATION_NOTE = (
     "at the human-escalation point with no recorded approval, so land-ticket refuses it; open this row's decision "
     "with decision-open, ask the user (Retry, Release or Abandon) and record the answer with decision-answer"
 )
-# How far a reviewer dispatch record's timestamp may lie after the review file's mtime (coarse file system clocks).
-REVIEW_RECORD_SLACK_S = 2.0
 GATE_NO_RUN_REASON = "no verification ran: every configured check is none and the ticket has no Verification command"
 CLOSE_NO_RUN_REASON = "no verification ran: every configured check is none; pass a command with --cmd"
 _VERIFICATION_RE = re.compile(r"^[ \t]*(?:-[ \t]*)?Verification:[ \t]*(.*?)[ \t]*$", re.IGNORECASE | re.MULTILINE)
@@ -155,7 +273,6 @@ TOOL_HINTS: dict[str, tuple[str, str]] = {
     "gh": ("GitHub CLI", "https://cli.github.com"),
     "gt": ("Gitea CLI, version 2 or later", "https://gitea.com/gitea/cli"),
     "glab": ("GitLab CLI", "https://gitlab.com/gitlab-org/cli"),
-    "herdr": ("", "https://herdr.dev"),
     "npx": ("Node.js", "https://nodejs.org"),
     "node": ("Node.js", "https://nodejs.org"),
 }
@@ -175,28 +292,22 @@ def _issue_body(issue: dict[str, Any]) -> str:
 
 def _workflow_state(labels: set[str]) -> str:
     """The one workflow state label a ticket carries, or 'none'."""
-    for label in bong_tracker.TICKET_STATE_LABELS:
-        if label in labels:
-            return label
-    return "none"
+    return bong_contract.validate_labels(labels)
 
 
 def parse_verification(body: str) -> str:
     """Command on the body's Verification line; '' when the line is absent or says none, -, n/a."""
-    masked = "\n".join(masked_lines(body.splitlines()))
-    match = _VERIFICATION_RE.search(masked)
-    if match is None:
+    value = bong_contract.parse_body(body)["fields"].get("verification")
+    if value is None:
         return ""
-    value = match.group(1).strip()
     if len(value) >= 2 and value[0] == value[-1] == "`":
         value = value[1:-1].strip()
     return "" if value.lower() in EMPTY_VERIFICATION else value
 
 
 def parse_acceptance_criteria(body: str) -> list[str]:
-    """Text of every '- [ ]' and '- [x]' checkbox line in the body outside fenced blocks, in order."""
-    masked = "\n".join(masked_lines(body.splitlines()))
-    return [match.group(1) for match in _CRITERION_RE.finditer(masked)]
+    """Return stable, individually identified conditions from the acceptance section."""
+    return [f"{item['id']}: {item['text']}" for item in bong_contract.parse_body(body)["criteria"]]
 
 
 def _error(line: int, code: str, message: str) -> dict[str, Any]:
@@ -359,9 +470,13 @@ def parse_rules(text: str, *, require_interview: bool = False) -> dict[str, Any]
 
 
 def load_rules(repo_root: Path, *, require_interview: bool = False) -> dict[str, Any]:
-    """Parsed <repo_root>/docs/rules.md, the main checkout's file. Without the file there are no rules."""
+    """Read current project rules; missing rules in an initialized project need reconciliation."""
     path = repo_root / RULES_RELPATH
-    text = path.read_text(encoding="utf-8", errors="replace") if path.is_file() else ""
+    if not path.is_file() and (repo_root / ".bong" / "config.json").exists():
+        return {"rules": [], "warnings": [], "errors": [
+            _error(0, "rules-missing", "initialized project has no rules file; reconcile the rules decision")
+        ]}
+    text = path.read_text(encoding="utf-8") if path.is_file() else ""
     return parse_rules(text, require_interview=require_interview)
 
 
@@ -485,53 +600,9 @@ def _checks_record_or_none(repo_root: Path, ticket: int) -> dict[str, Any] | Non
     return record if isinstance(record, dict) else None
 
 
-def _record_time(stamp: Any) -> float | None:
-    """POSIX time of a dispatch record's ISO timestamp; None when it is missing or cannot be read."""
-    try:
-        parsed = datetime.datetime.fromisoformat(stamp) if isinstance(stamp, str) else None
-    except ValueError:
-        return None
-    if parsed is None:
-        return None
-    return (parsed if parsed.tzinfo else parsed.replace(tzinfo=datetime.timezone.utc)).timestamp()
-
-
 def _reviewer_dispatch_problems(config: dict[str, Any], repo_root: Path, ticket: int) -> list[str]:
-    """Why land-ticket finds no configured reviewer pane behind the review file; [] when it does or needs none.
-
-    Only in runtime.mode herdr with roles.reviewer set. It looks for a dispatch record ticket-<T>-dispatch-*.json
-    that spawn wrote for a reviewer pane of this ticket with the roles.reviewer settings (start confirmed or
-    unconfirmed), timestamped no later than the review file's last write. The record is not bound to a head or a
-    gate, so a reused pane started before the last fix counts. It proves that a configured reviewer pane was started
-    for the ticket (or its start was issued and left unconfirmed) before the review file was last written, not that
-    this pane wrote the file. A missing review file is left to evidence_problems.
-    """
-    if not reviewer_pane_required(config):
-        return []
-    review = review_evidence_path(repo_root, ticket)
-    try:
-        written = review.stat().st_mtime
-    except OSError:
-        return []
-    for path in sorted((repo_root / HANDOFFS_DIR).glob(f"ticket-{ticket}-dispatch-*.json")):
-        try:
-            record = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        if not isinstance(record, dict):
-            continue
-        identity = (record.get("source"), record.get("role"), record.get("ticket"), record.get("settings_from"))
-        if identity != ("herdr_spawn", "reviewer", str(ticket), "roles.reviewer"):
-            continue
-        started = _record_time(record.get("timestamp"))
-        if started is not None and started <= written + REVIEW_RECORD_SLACK_S:
-            return []
-    return [
-        f"runtime.mode is herdr with roles.reviewer set, so the review must come from a reviewer pane, but no "
-        f"reviewer dispatch record for ticket #{ticket} (ticket-{ticket}-dispatch-*.json from spawn reviewer "
-        f"--name reviewer-{ticket}, with the roles.reviewer settings) was written before "
-        f"{HANDOFFS_DIR}/{review.name}; spawn reviewer-{ticket}, have it review, then land again"
-    ]
+    """A launch record alone cannot establish an independent review."""
+    return [f"ticket #{ticket} needs a protected independent review bound to the exact head"]
 
 
 def _review_context(ticket: int, brief: dict[str, Any], definitions: list[dict[str, Any]]) -> str:
@@ -638,7 +709,7 @@ def _forget_brief(state_path: str, repo_root: Path, ticket: int) -> None:
     """Drop a closed ticket's brief record and its lesson evidence in one state update."""
 
     def drop(state: dict[str, Any]) -> None:
-        for name in ("briefs", bong_herdr.LESSON_EVIDENCE_KEY):
+        for name in ("briefs", bong_runtime.LESSON_EVIDENCE_KEY):
             store = state.get(name)
             if isinstance(store, dict):
                 store.pop(str(ticket), None)
@@ -822,13 +893,6 @@ def _auth_detail(config: dict[str, Any], repo_root: Path) -> str:
     return f"{info['cli']} auth status ok"
 
 
-def _herdr_detail(config: dict[str, Any], repo_root: Path) -> str:
-    result = bong_herdr.check_runtime(config, repo_root)
-    if result.get("herdr") == "not required":
-        return f"not required in {result.get('mode')} mode"
-    return "Herdr session reachable"
-
-
 def _version_check(need: int) -> dict[str, str]:
     if BONG_VERSION < need:
         return _check(
@@ -895,7 +959,7 @@ def _missing_item(tool: str, extra: str = "") -> str:
 
 
 def _tools_check(config: dict[str, Any] | None) -> dict[str, str]:
-    """Python 3.10 or later and git; with a valid config also the tracker CLI, and Herdr in herdr mode."""
+    """Check Python, git and the configured tracker CLI without probing a host."""
     found: list[str] = []
     missing: list[str] = []
     major, minor = _running_python()
@@ -906,8 +970,6 @@ def _tools_check(config: dict[str, Any] | None) -> dict[str, str]:
     tools = ["git"]
     if config is not None:
         tools.append(bong_tracker.get_remote_spec(config)[1])
-        if bong_herdr.runtime_mode(config) == "herdr":
-            tools.append("herdr")
     for tool in tools:
         if _on_path(tool):
             found.append(tool)
@@ -934,14 +996,6 @@ def _tracker_cli(config: dict[str, Any]) -> str | None:
         return None
 
 
-def _herdr_mode(config: dict[str, Any]) -> str | None:
-    """Runtime mode of the config; None when the config cannot say, so the Herdr check reports that itself."""
-    try:
-        return bong_herdr.runtime_mode(config)
-    except ValueError:
-        return None
-
-
 def _context7_warnings(config: dict[str, Any]) -> list[str]:
     """Warn when Context7 is on but the first word of its command is not on PATH. A warning only: a fallback exists."""
     context7 = config.get("context7")
@@ -964,7 +1018,7 @@ def _context7_warnings(config: dict[str, Any]) -> list[str]:
 
 def preflight(need: int, config_path: str, repo_root: Path) -> dict[str, Any]:
     """Start-up checks for a skill: scripts version, external tools (tools row), config, rules, remote lock,
-    tracker auth and Herdr. A check whose tool is not on PATH is skipped and names that tool.
+    tracker auth. A check whose tool is not on PATH is skipped and names that tool.
 
     runtime (None without a valid config) shows, per role, what is requested and what takes effect in the mode.
     """
@@ -972,15 +1026,13 @@ def preflight(need: int, config_path: str, repo_root: Path) -> dict[str, Any]:
     valid_config = config if config_check["status"] == "ok" else None
     checks = [_version_check(need), _tools_check(valid_config), config_check, _rules_check(repo_root)]
     if config is None:
-        checks.extend(_check(name, "skipped", "needs a readable config") for name in ("remote", "auth", "herdr"))
+        checks.extend(_check(name, "skipped", "needs a readable config") for name in ("remote", "auth"))
     else:
         checks.append(_needs_tools("remote", ("git",), lambda: _remote_detail(config, repo_root)))
         cli = _tracker_cli(config)
         checks.append(
             _needs_tools("auth", ("git",) if cli is None else ("git", cli), lambda: _auth_detail(config, repo_root))
         )
-        herdr_tools = ("herdr",) if _herdr_mode(config) == "herdr" else ()
-        checks.append(_needs_tools("herdr", herdr_tools, lambda: _herdr_detail(config, repo_root)))
     failed = any(check["status"] == "fail" for check in checks)
     warnings = _path_warnings(repo_root)
     runtime = None
@@ -1095,10 +1147,13 @@ def _blocker_closed(num: int, by_num: dict[int, dict[str, Any]], config: dict[st
 def _blockers_closed(
     issue: dict[str, Any], by_num: dict[int, dict[str, Any]], config: dict[str, Any], repo_root: Path
 ) -> bool:
-    return not issue.get("_bong_external_blockers") and all(
+    return (issue.get("_bong_blockers_complete") is True
+            and ("blockedBy" in issue or "blocked_by" in issue)
+            and not issue.get("_bong_blocker_error")
+            and not issue.get("_bong_external_blockers") and all(
         _blocker_closed(num, by_num, config, repo_root)
         for num in bong_tracker._extract_blockers_from_issue(issue)
-    )
+    ))
 
 
 def next_action(facts: dict[str, Any]) -> str:
@@ -1342,7 +1397,9 @@ def resume(config: dict[str, Any], repo_root: Path, parent: int, state_path: str
     for issue in sorted(children, key=bong_tracker._issue_num):
         labels = bong_tracker._extract_labels(issue)
         if (labels.intersection({"ready-for-agent", "in-progress", "in-review", "needs-human"})
-                and (platform == "gitlab" or ("blockedBy" not in issue and "blocked_by" not in issue))):
+                and (platform == "gitlab" or issue.get("_bong_blockers_complete") is not True
+                     or issue.get("_bong_blocker_error")
+                     or ("blockedBy" not in issue and "blocked_by" not in issue))):
             try:
                 latest = bong_tracker.ticket_view(config, repo_root, str(bong_tracker._issue_num(issue)))
                 if bong_tracker._issue_state(latest) == "closed" or bong_tracker._extract_parent_from_issue(latest) != parent:
@@ -1367,8 +1424,8 @@ def resume(config: dict[str, Any], repo_root: Path, parent: int, state_path: str
             row["note"] = "Cannot read native blockers: " + issue["_bong_blocker_error"]
         if row["action"] == "review":
             row.update(facts["review_inputs"])
-        if decision := bong_herdr.human_decision(config, state_data, number):
-            row["decision"] = {**bong_herdr.decision_fields(decision), "approved": decision["approved"]}
+        if decision := bong_runtime.human_decision(config, state_data, number, scope=str(parent)):
+            row["decision"] = {**bong_runtime.decision_fields(decision), "approved": decision["approved"]}
             if row["action"] == "land" and not decision["approved"]:
                 # land-ticket refuses this ticket until the user decides, so the row routes to the decision.
                 row["action"] = "human"
@@ -1412,7 +1469,7 @@ def _depth_lowering(
         f"Ticket #{ticket} {origin} ({', '.join(before)}); its brief now asks for {now}, "
         f"dropping {', '.join(dropped)}. Approve to lower the review depth; reject to keep it."
     )
-    if bong_herdr._approved(load_state(state_path, repo_root), key, revision):
+    if bong_runtime._approved(load_state(state_path, repo_root), key, revision, scope=str(parent)):
         return None
     action = "the refresh" if refresh else "starting the ticket"
     labels = [lens_label(lens) for lens in dropped if lens in approved]
@@ -1457,10 +1514,11 @@ def _verification_refusal(
 
 
 def _human_decision_refusal(
-    config: dict[str, Any], state_path: str, repo_root: Path, ticket: int, before: str, command: str
+    config: dict[str, Any], state_path: str, repo_root: Path, parent: int, ticket: int, before: str, command: str
 ) -> dict[str, Any] | None:
     """The stage human-decision refusal for a ticket at the human-escalation point without a recorded approval."""
-    decision = bong_herdr.human_decision(config, load_state(state_path, repo_root), ticket)
+    decision = bong_runtime.human_decision(config, load_state(state_path, repo_root), ticket,
+                                          scope=str(parent), action="retry")
     if decision is None or decision["approved"]:
         return None
     return {
@@ -1472,7 +1530,7 @@ def _human_decision_refusal(
             f"{before}. Open decision {decision['key']} revision {decision['revision']} with "
             f"decision-open, ask the user and record the answer; approve lets {command} continue"
         ),
-        "decision": bong_herdr.decision_fields(decision),
+        "decision": bong_runtime.decision_fields(decision),
     }
 
 
@@ -1482,11 +1540,10 @@ def _start_refusal(state: str, touches: list[str]) -> str:
     if not touches:
         return "ticket has no Touches; add the paths it may change before starting it"
     for entry in touches:
-        if matches_no_path(entry):
-            return (
-                f"Touches entry {entry!r} matches no path; "
-                "fix the issue's Touches so every entry names real paths or globs"
-            )
+        try:
+            bong_contract.validate_selector(entry)
+        except ValueError as exc:
+            return f"invalid Touches selector {entry!r}: {exc}"
     return ""
 
 
@@ -1509,54 +1566,109 @@ def _read_claims(path: Path) -> dict[str, Any]:
 def _claim_start(
     config: dict[str, Any], repo_root: Path, issue: dict[str, Any], ticket: int, from_wave: bool = False
 ) -> str:
-    """Reserve capacity and paths while holding the repository-wide start lock."""
-    _, path = _claim_paths(repo_root)
-    claims = _read_claims(path)
-    if from_wave and (str(ticket) in claims or _workflow_state(bong_tracker._extract_labels(issue)) != "ready-for-agent"):
-        return f"ticket #{ticket} is already claimed or no longer ready; use resume or release to recover"
-    issues = bong_tracker.list_issues(config, repo_root, state="open")
-    by_num = {bong_tracker._issue_num(item): item for item in issues}
-    by_num[ticket] = issue
-    if not _blockers_closed(issue, by_num, config, repo_root):
-        return "ticket has open or unresolved blockers"
-    # A claim survives a failed tracker update or a process interruption. Explicit release clears it.
-    for key in list(claims):
-        current = by_num.get(int(key))
-        if current is None:
-            try:
-                current = bong_tracker.ticket_view(config, repo_root, key)
-            except (RuntimeError, ValueError, OSError):
-                continue  # An unreadable reservation remains protected.
-        if bong_tracker._issue_state(current) == "closed":
-            del claims[key]
-    active = bong_tracker.active_reservations(list(by_num.values()), claims, bong_tracker.issue_lookup(config, repo_root))
-    existing = active.pop(str(ticket), None)
-    touches = bong_tracker._extract_touches_from_issue(issue)
-    for key, item in active.items():
-        if bong_common.paths_conflict(touches, item["touches"]):
-            return f"Touches conflict with active ticket #{key}"
-    limit = int(config.get("runtime", {}).get("max_parallel_workers", 3))
-    if (existing is None or not existing["working"]) and sum(
-        item["working"] for item in active.values()
-    ) >= limit:
-        return f"worker capacity reached ({limit})"
-    previous = claims.get(str(ticket), {}).get("touches", [])
-    claims[str(ticket)] = {"touches": list(dict.fromkeys(previous + touches))}
-    save_json_atomic(path, claims)
-    return ""
+    """Legacy claim files cannot establish authority or writer settlement."""
+    return "protected reservation required"
+
+
+def reserve_assignment(authority: Authority, tracker: Any, repo_root: Path, parent: int, ticket: int,
+                       attempt_key: str, phase: str, decision_snapshot: dict[str, Any],
+                       selected_host: dict[str, Any], current_host: dict[str, Any],
+                       workspace: dict[str, Any], work_grant_id: str, *,
+                       host_request_digest: str | None = None) -> dict[str, Any]:
+    """Reserve after host-injected current detail, scope, policy and role evidence.
+
+    This creates no worker and grants no access. The trusted host independently
+    authenticates its reports, workspace observation and provider adapter.
+    """
+    if not isinstance(authority, Authority):
+        raise ValueError("protected authority required")
+    parent_id, ticket_id = str(_num(str(parent))), str(_num(str(ticket)))
+    project = authority.project_id
+    tracker_observation = bong_hosts._fresh_tracker(
+        tracker, authority, {"project": project, "parent": parent_id, "assignment": ticket_id})
+    approved = authority.load_intent(project, parent_id, ticket_id)
+    if approved is None:
+        raise ValueError("approved intent is missing; reconcile before reserving")
+    qualification = current_host.get("qualification") if isinstance(current_host, dict) else None
+    selected_qualification = selected_host.get("qualification") if isinstance(selected_host, dict) else None
+    direction = qualification.get("direction") if isinstance(qualification, dict) else None
+    status = qualification.get("status") if isinstance(qualification, dict) else None
+    selected_status = selected_qualification.get("status") if isinstance(selected_qualification, dict) else None
+    if (direction not in {"native", "codex_to_claude_code"} or status not in {"automatic", "supervised"}
+            or selected_status != status
+            or bong_hosts.evaluate_at_elevation(selected_host, current_host, direction=direction,
+                                                 automatic=status == "automatic").decision != "Allow"):
+        raise ValueError("current host identity, selection or access is unverified")
+    policy = bong_worktree._verified_policy(authority, repo_root)
+    request = decision_snapshot.get("request", {})
+    report = current_host.get("report", {})
+    if (not isinstance(workspace, dict) or workspace.get("clean") is not True
+            or workspace.get("assurance") not in {"enforced", "witnessed"} or not workspace.get("evidence")
+            or workspace.get("resources_complete") is not True
+            or not isinstance(workspace.get("head"), str)
+            or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", workspace["head"])
+            or workspace.get("head") != request.get("revision")
+            or workspace.get("checkout") != request.get("checkout")
+            or workspace.get("checkout") != report.get("checkout")
+            or report.get("policy_revision") != policy.get("revision")
+            or request.get("policy_revision") != policy.get("revision")):
+        raise ValueError("workspace, revision or policy evidence is incomplete or stale")
+    content = approved["content"]
+    if (not isinstance(content.get("spec_revision"), str) or not content["spec_revision"].strip()
+            or workspace.get("spec_revision") != content["spec_revision"]
+            or decision_snapshot.get("spec_revision") != content["spec_revision"]):
+        raise ValueError("approved specification revision is missing or stale")
+    condition_id = decision_snapshot.get("condition_id")
+    conditions = [item for item in content.get("criteria", []) if item.get("id") == condition_id]
+    if len(conditions) != 1:
+        raise ValueError("current condition is not in the approved intent")
+    condition_fingerprint = bong_contract.fingerprint(conditions[0])
+    if decision_snapshot.get("condition") != {"approved": condition_fingerprint, "current": condition_fingerprint}:
+        raise ValueError("condition proof is stale")
+    if phase != "test":
+        raise ValueError("initial reservation must begin with a test-only phase")
+    # Serial is the default. A trusted observer may provide a complete,
+    # bounded capacity/resource report; include it in the snapshot checked by
+    # Authority's independently controlled phase-grant verifier.
+    limits = workspace.get("limits")
+    user_capacity, host_capacity, groups, isolated = 1, 1, [], True
+    if limits is not None:
+        if (not isinstance(limits, dict) or type(limits.get("user_capacity")) is not int
+                or type(limits.get("host_capacity")) is not int
+                or not 1 <= limits["user_capacity"] <= 64 or not 1 <= limits["host_capacity"] <= 64
+                or not isinstance(limits.get("resource_groups"), list)
+                or len(limits["resource_groups"]) > 128
+                or any(not isinstance(group, str) or not group.strip() or len(group) > 256
+                       for group in limits["resource_groups"])
+                or len(set(limits["resource_groups"])) != len(limits["resource_groups"])
+                or not isinstance(limits.get("evidence"), str) or not limits["evidence"].strip()
+                or limits.get("isolation_verified") is not True
+                or report.get("capacity") != limits["host_capacity"]
+                or selected_host.get("report", {}).get("capacity") != limits["host_capacity"]
+                or decision_snapshot.get("resources") != limits):
+            raise ValueError("current capacity, isolation or exclusive resources are unverified")
+        user_capacity, host_capacity = limits["user_capacity"], limits["host_capacity"]
+        groups = limits["resource_groups"]
+        isolated = limits["isolation_verified"]
+    # The witness checks this exact, fresh detail alongside all caller-supplied
+    # holds; a tracker read cannot silently clear a separate hold.
+    decision_snapshot = {**decision_snapshot, "tracker_observation": tracker_observation}
+    generation = authority.owner_generation()
+    return authority.reserve(project, parent_id, ticket_id, attempt_key, generation, approved["fingerprint"],
+                             workspace["checkout"], workspace["head"], phase, ["edit_test"],
+                             selectors=content["touches"], resource_groups=groups, user_capacity=user_capacity,
+                             host_capacity=host_capacity, isolation_verified=isolated, resources_complete=True,
+                             decision_snapshot=decision_snapshot,
+                             work_grant_id=work_grant_id, host_request_digest=host_request_digest)
 
 
 def start_ticket(
     config: dict[str, Any], repo_root: Path, parent: int, ticket: int, config_path: str,
     state_path: str = DEFAULT_STATE_PATH, refresh: bool = False, from_wave: bool = False,
 ) -> dict[str, Any]:
-    # A separate lock avoids nesting the state lock used by brief recording and decisions.
-    try:
-        lock, _ = _claim_paths(repo_root)
-        with bong_common.operation_lock(lock):
-            return _start_ticket_locked(config, repo_root, parent, ticket, config_path, state_path, refresh, from_wave)
-    except (RuntimeError, ValueError, OSError) as exc:
-        return {"status": "fail", "ticket": ticket, "parent": parent, "reason": _one_line(exc)}
+    """Hold legacy dispatch; use the host-injected reservation interface."""
+    return {"status": "refused", "ticket": ticket, "parent": parent, "stage": "authority",
+            "reason": "A protected reservation and current trusted host evidence are required before starting work."}
 
 
 def _start_ticket_locked(
@@ -1569,110 +1681,8 @@ def _start_ticket_locked(
     refresh: bool = False,
     from_wave: bool = False,
 ) -> dict[str, Any]:
-    """Create the ticket worktree, record its brief, set in-progress and return the brief.
-
-    The record is what gate-ticket and land-ticket compare the live issue with. refresh replaces it.
-    A closed issue is refused first, before any write, refresh included.
-    """
-    issues = bong_tracker.list_issues(config, repo_root, state="all")
-    parent_issue = next((item for item in issues if bong_tracker._issue_num(item) == parent), None)
-    children = [item for item in issues if bong_tracker._extract_parent_from_issue(item) == parent]
-    problem = bong_tracker._publication_problem(parent_issue, children)
-    if problem:
-        return {"status": "fail", "ticket": ticket, "parent": parent, "stage": "publication_problem", "reason": problem}
-    issue = bong_tracker.ticket_view(config, repo_root, str(ticket))
-    closed = _closed_reason(issue, ticket)
-    if closed:
-        return {"status": "fail", "ticket": ticket, "parent": parent, "reason": closed}
-    wrong = _wrong_parent_reason(issue, parent)
-    if wrong:
-        return {"status": "fail", "ticket": ticket, "parent": parent, "reason": wrong}
-    labels = bong_tracker._extract_labels(issue)
-    states = labels.intersection(bong_tracker.TICKET_STATE_LABELS)
-    if len(states) != 1 or "needs-triage" in labels:
-        return {"status": "fail", "ticket": ticket, "parent": parent, "reason": "ticket needs exactly one workflow state and no needs-triage label"}
-    touches = bong_tracker._extract_touches_from_issue(issue)
-    refusal = _start_refusal(next(iter(states)), touches)
-    if refusal:
-        return {"status": "fail", "ticket": ticket, "parent": parent, "reason": refusal}
-    parsed = load_rules(repo_root)
-    if parsed["errors"]:
-        return {"status": "fail", "ticket": ticket, "parent": parent, "reason": _first_rules_error(parsed)}
-    applied = _applying_must(parsed, touches)
-    live = _issue_brief(issue, config)
-    recorded = _brief_record(state_path, repo_root, ticket)
-    if not refresh and recorded is not None and _brief_changed(recorded, live):
-        return {"status": "fail", "ticket": ticket, "parent": parent, "stage": "ticket-changed", "reason": _brief_change_reason(parent, ticket)}
-    depth_error = _review_depth_error(live)
-    if depth_error:
-        return {"status": "fail", "ticket": ticket, "parent": parent, "stage": "review-depth", "reason": depth_error}
-    approved = label_lenses(bong_tracker._extract_labels(issue))
-    lowering = _depth_lowering(state_path, repo_root, parent, ticket, live, approved, refresh)
-    if lowering is not None:
-        return lowering
-    escalation = _human_decision_refusal(config, state_path, repo_root, ticket, "a worker starts", "start-ticket")
-    if escalation is not None:
-        return {**escalation, "parent": parent}
-
-    verification_refusal = _verification_refusal(
-        config, state_path, repo_root, parent, f"verification-{ticket}", [live["verification"]],
-    )
-    if verification_refusal is not None:
-        return {**verification_refusal, "parent": parent, "ticket": ticket}
-    refusal = _claim_start(config, repo_root, issue, ticket, from_wave)
-    if refusal:
-        return {"status": "fail", "ticket": ticket, "parent": parent, "reason": refusal}
-
-    recovery = f"reservation retained; rerun start-ticket or release-ticket {ticket} --to blocked"
-    try:
-        bong_worktree.prepare_spec(str(parent), None, config_path, repo_root)
-        wt = bong_worktree.create_ticket_worktree(str(parent), str(ticket), repo_root)
-    except bong_worktree.WorktreeError as err:
-        return {"status": err.status, "ticket": ticket, "parent": parent, "error": f"{err}; {recovery}"}
-    except (RuntimeError, ValueError, OSError) as err:
-        return {"status": "fail", "ticket": ticket, "parent": parent, "reason": f"{_one_line(err)}; {recovery}"}
-    base = {
-        "ticket": ticket,
-        "parent": parent,
-        "title": issue.get("title", ""),
-        "worktree_path": wt["worktree_path"],
-        "branch": wt["branch"],
-    }
-    body, verification = live["body"], live["verification"]
-    _record_brief(state_path, repo_root, ticket, live, refresh)
-    # A lowering the user approved: drop the labels of the lenses it removed, so the tracker records the depth now
-    # approved and a fresh clone, which has no recorded decision, does not refuse it again.
-    lowered = [lens_label(lens) for lens in approved if lens not in _review_lenses(live)]
-    try:
-        if lowered:
-            bong_tracker.ticket_label(config, repo_root, str(ticket), [], lowered)
-        bong_tracker.ticket_state(config, repo_root, str(ticket), "in-progress")
-    except (RuntimeError, ValueError, OSError) as exc:
-        return {"status": "fail", "stage": "label", "error": f"{_one_line(exc)}; {recovery}", **base}
-
-    handoff = worker_handoff_path(repo_root, ticket)
-    handoff.parent.mkdir(parents=True, exist_ok=True)
-    lessons, lesson_warnings = _brief_lessons(repo_root, parent, touches)
-    out = {
-        "status": "ok",
-        **base,
-        "touches": touches,
-        "verification": verification,
-        "acceptance_criteria": parse_acceptance_criteria(body),
-        "body": body,
-        "handoff_path": str(handoff.resolve()),
-        "rules": [{"id": rule["id"], "text": rule["text"]} for rule in applied],
-        "learnings": lessons,
-        **_depth_fields(live),
-    }
-    if lesson_warnings:
-        out["learnings_warnings"] = lesson_warnings
-    if refresh:
-        _, path = _claim_paths(repo_root)
-        claims = _read_claims(path)
-        claims[str(ticket)] = {"touches": touches}
-        save_json_atomic(path, claims)
-    return out
+    """Legacy entry follows the same protected reservation hold."""
+    return start_ticket(config, repo_root, parent, ticket, config_path, state_path, refresh, from_wave)
 
 
 def _failed_results(record: dict[str, Any]) -> list[dict[str, Any]]:
@@ -1702,7 +1712,7 @@ def _gate_fail(
 ) -> dict[str, Any]:
     """Record the failure (the label stays in-progress) and return the fail object with the escalation flags."""
     text = _one_line(reason)
-    failure = bong_herdr.record_failure(
+    failure = bong_runtime.record_failure(
         config, str(ticket), f"{stage}: {text}", state_path=state_path, repo_root=repo_root
     )
     return {"status": "fail", "ticket": ticket, "stage": stage, "reason": text, **extra, "failure": failure}
@@ -1769,7 +1779,7 @@ def gate_ticket(
     # a worker went on without the decision. Refused before any check runs, and no failure is recorded: that would
     # change the escalation revision the user is asked about.
     escalation = _human_decision_refusal(
-        config, state_path, repo_root, ticket, "another attempt is gated", "gate-ticket"
+        config, state_path, repo_root, parent, ticket, "another attempt is gated", "gate-ticket"
     )
     if escalation is not None:
         return escalation
@@ -1894,7 +1904,7 @@ def gate_ticket(
         return {"status": "fail", "ticket": ticket, "stage": "ticket-changed", "reason": "ticket changed during checks; rerun gate-ticket"}
     if not _blockers_closed(latest, {}, config, repo_root):
         return {"status": "fail", "ticket": ticket, "stage": "state", "reason": "ticket has open or unresolved blockers"}
-    escalation = _human_decision_refusal(config, state_path, repo_root, ticket, "another attempt is gated", "gate-ticket")
+    escalation = _human_decision_refusal(config, state_path, repo_root, parent, ticket, "another attempt is gated", "gate-ticket")
     if escalation is not None:
         return escalation
     if started_brief is not None and live.keys() - started_brief.keys():
@@ -1947,7 +1957,7 @@ def land_ticket(
     # Past the human-escalation point nothing moves the ticket forward until the user decides, so a PASS review
     # of the same commit does not land it either. Refused before the merge, so nothing is merged, labelled or
     # recorded; the shape stays land-ticket's own (refused, problems) with the decision to open.
-    escalation = _human_decision_refusal(config, state_path, repo_root, ticket, "it lands", "land-ticket")
+    escalation = _human_decision_refusal(config, state_path, repo_root, parent, ticket, "it lands", "land-ticket")
     if escalation is not None:
         return {
             "status": "refused",
@@ -2050,7 +2060,7 @@ def _cleanup_closed(repo_root: Path, parent: int, ticket: int, state_path: str) 
         bong_worktree.cleanup_ticket(str(ticket), repo_root, parent_id=str(parent))
     except RuntimeError as exc:
         error = f"closed, but cleanup failed: {_one_line(exc)}"
-    bong_herdr.reset_failures(str(ticket), state_path=state_path, repo_root=repo_root)
+    bong_runtime.reset_failures(str(ticket), state_path=state_path, repo_root=repo_root)
     _forget_brief(state_path, repo_root, ticket)
     return error
 
@@ -2176,7 +2186,7 @@ def close_wave(
     close_errors: list[dict[str, Any]] = []
     candidates: list[dict[str, Any]] = []
     # Read before the loop: closing a ticket resets its failures and drops its lesson evidence.
-    evidence = load_state(state_path, repo_root).get(bong_herdr.LESSON_EVIDENCE_KEY)
+    evidence = load_state(state_path, repo_root).get(bong_runtime.LESSON_EVIDENCE_KEY)
     comment_tail = f"spec checks pass at {spec['head_sha'][:12]}."
     for ticket in tickets:
         reason = _not_closable(config, repo_root, parent, ticket, parsed, spec["head_sha"])
@@ -2197,7 +2207,7 @@ def close_wave(
             candidates.append(candidate)
         if close_result.get("labels") == "failed":
             label_error = _one_line(close_result.get("labels_error", ""))
-            fix = f"remove them with: python3 .bong/scripts/bong_tracker.py ticket-label {ticket} --remove in-review"
+            fix = "reconcile them with an authorized tracker operation"
             close_errors.append(
                 {"ticket": ticket, "error": f"closed, but its state labels were not removed: {label_error}; {fix}"}
             )
@@ -2223,15 +2233,53 @@ IN_FLIGHT_RELEASE_STATES = frozenset({"in-progress", "in-review"})
 def release_ticket(
     config: dict[str, Any], repo_root: Path, ticket: int, to: str, reason: str | None,
     state_path: str = DEFAULT_STATE_PATH,
+    *, authority: Authority | None = None, parent: int | None = None, attempt_key: str | None = None,
+    disposition: str | None = None, operation_id: str | None = None, grant_id: str | None = None,
+    verify_observation: Any = None,
 ) -> dict[str, Any]:
-    lock, path = _claim_paths(repo_root)
-    with bong_common.operation_lock(lock):
-        result = _release_ticket_locked(config, repo_root, ticket, to, reason, state_path)
-        if result.get("status") == "ok":
-            claims = _read_claims(path)
-            claims.pop(str(ticket), None)
-            save_json_atomic(path, claims)
-        return result
+    """Release a protected claim only after settlement and an exact release grant."""
+    if authority is None:
+        return {"status": "refused", "ticket": ticket, "stage": "settlement",
+                "reason": "Release requires a protected owner record and independently verified writer settlement."}
+    project, generation = bong_worktree._delivery_context(authority, repo_root, operation_id, grant_id,
+                                                           verify_observation)
+    if (parent is None or not isinstance(attempt_key, str) or not attempt_key
+            or disposition not in {"integrated", "reconciled-release"}
+            or to not in {"ready-for-agent", "blocked"} or not isinstance(reason, str) or not reason.strip()):
+        raise ValueError("parent, attempt, disposition, target and reason are required")
+    pid, tid = str(_num(str(parent))), str(_num(str(ticket)))
+    payload = release_payload(pid, tid, attempt_key, disposition, to, reason)
+    with bong_worktree._delivery_lock(authority):
+        authority.require_no_pending_effects(project, generation, except_operation=(pid, operation_id))
+        attempt = authority.get_reservation(project, pid, tid, attempt_key)
+        approved = authority.load_intent(project, pid, tid)
+        if (not isinstance(attempt, dict) or attempt.get("state") not in {"settled", "released"}
+                or not approved or attempt.get("fingerprint") != approved.get("fingerprint")):
+            raise ValueError("current approved scope and independently settled writer are required")
+        bong_worktree._trusted_delivery(verify_observation, "release-claim", payload, "before")
+        operation = authority.begin_operation(project, pid, operation_id, "release-claim", payload, generation,
+                                              grant_id=grant_id)
+        state = operation["state"]
+        if state not in {"new", "pending", "completed"}:
+            raise ValueError("claim release requires reconciliation")
+        if state != "completed":
+            authority.require_effect(project, pid, operation_id, "release-claim", payload, generation,
+                                     grant_id=grant_id)
+        if authority.load_intent(project, pid, tid) != approved:
+            raise ValueError("approved scope changed before claim release")
+        bong_worktree._trusted_delivery(verify_observation, "release-claim", payload, "readback")
+        authority.finish_operation(project, pid, operation_id, "completed", generation,
+                                   proof={"release": payload, "verified": True})
+        result = authority.release(project, pid, tid, attempt_key, generation, operation_id=operation_id,
+                                   grant_id=grant_id, payload=payload)
+        return {"status": result["state"], "ticket": ticket, "parent": parent, "attempt": attempt_key,
+                "disposition": disposition, "operation_id": operation_id}
+
+
+def release_payload(parent: str, ticket: str, attempt_key: str, disposition: str, to: str, reason: str) -> dict[str, str]:
+    """Return the exact protected request for a local claim release."""
+    return {"parent": parent, "ticket": ticket, "attempt": attempt_key, "disposition": disposition,
+            "to": to, "reason": reason}
 
 
 def _release_ticket_locked(
@@ -2242,25 +2290,9 @@ def _release_ticket_locked(
     reason: str | None,
     state_path: str = DEFAULT_STATE_PATH,
 ) -> dict[str, Any]:
-    """Move a stuck ticket to ready-for-agent or blocked. The worktree and branch stay.
-
-    An in-progress or in-review ticket, or a blocked one that start-ticket started (a recorded brief), goes back to
-    ready-for-agent on the user's Release choice or the resume release action without a ready-<T> decision. Any
-    other ticket needs that decision, as ticket-state ready-for-agent does: anyone can set blocked, so a blocked
-    label alone does not show that the ticket was ever cleared for a worker.
-    """
-    approved = False
-    if to == bong_tracker.READY_STATE:
-        state = _workflow_state(bong_tracker._extract_labels(bong_tracker.ticket_view(config, repo_root, str(ticket))))
-        started = _brief_record(state_path, repo_root, ticket) is not None
-        approved = state in IN_FLIGHT_RELEASE_STATES or (state == "blocked" and started)
-    try:
-        bong_tracker.ticket_state(config, repo_root, str(ticket), to, state_path=state_path, approved=approved)
-    except bong_tracker.DecisionRequiredError as exc:
-        return {"status": "refused", "ticket": ticket, "problems": exc.problems, "decision": exc.decision}
-    if reason:
-        bong_tracker.ticket_comment(config, repo_root, str(ticket), reason)
-    return {"status": "ok", "ticket": ticket, "state": to}
+    """Retain ownership until a protected settlement is independently confirmed."""
+    return {"status": "refused", "ticket": ticket, "stage": "settlement",
+            "reason": "Release requires a protected owner record and independently verified writer settlement."}
 
 
 def _public_rule(rule: dict[str, Any]) -> dict[str, Any]:
@@ -2518,32 +2550,9 @@ def learnings_listing(repo_root: Path, parent: int | None, touches: list[str] | 
 
 
 def capabilities() -> dict[str, Any]:
-    """Inspect Herdr help only; no config, authentication or agent session is needed."""
-    executable = shutil.which("herdr")
-    kinds: list[str] | None = None
-    reason = "herdr_not_found" if not executable else "help_unavailable"
-    if executable:
-        try:
-            result = subprocess.run([executable, "agent", "start", "--help"], capture_output=True,
-                                    stdin=subprocess.DEVNULL, text=True, timeout=3, check=False)
-            if result.returncode == 0:
-                match = re.search(r"(?ms)^\s*--kind(?:[ =][^\n]*)?\n((?:(?!\s*--[\w-]+\b).)*?)"
-                                  r"\[possible values:\s*([^\]]+)\]", result.stdout, re.I)
-                if match:
-                    values = [v.strip() for v in match.group(2).split(",")]
-                    if values and all(re.fullmatch(r"[A-Za-z0-9_-]+", v) for v in values):
-                        kinds = values
-                        reason = "help"
-                else:
-                    reason = "values_not_found"
-        except (OSError, subprocess.TimeoutExpired, UnicodeError):
-            pass
-    return {"status": "ok", "herdr": {"on_path": bool(executable), "kinds": kinds, "source": reason},
-            "agents": [{"kind": kind, "on_path": bong_common.harness_on_path(kind),
-                        "adapter": kind.lower() in bong_common.HARNESS_ADAPTERS,
-                        "mapped_settings": sorted(bong_common.HARNESS_ADAPTERS.get(kind.lower(), {}))}
-                       for kind in kinds or []],
-            "models": {"status": "unknown", "note": "Use the selected host or harness's own reliable model listing; no cross-harness catalog is assumed."}}
+    """An executable on PATH does not prove anything about a live session."""
+    return {"status": "unknown", "source": "live-host-report-required",
+            "note": "Ask the live host for current model, permissions, containment and recovery evidence."}
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -2553,10 +2562,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--state", default=DEFAULT_STATE_PATH, help="Path to .bong/state.json")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    sub.add_parser("capabilities", help="Read-only discovery of installed Herdr agent kinds and adapters")
+    sub.add_parser("capabilities", help="Explain the required live host capability report")
 
     p_pre = sub.add_parser(
-        "preflight", help="Check scripts version, external tools, config, remote, tracker auth and Herdr"
+        "preflight", help="Check scripts version, external tools, config, remote and tracker auth"
     )
     p_pre.add_argument("--need", type=int, required=True, help="Scripts version the calling skill needs")
 

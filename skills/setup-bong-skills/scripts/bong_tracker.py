@@ -6,22 +6,172 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import os
 import re
 import subprocess
 import sys
-import tempfile
-import uuid
 from collections import defaultdict, deque
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-SCRIPT_VERSION = 9
+SCRIPT_VERSION = 10
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
+
+
+
+sys.dont_write_bytecode = True
+
+def _read_only_entrypoint(script: str, argv: list[str]) -> bool:
+    """Recognize only documented read-only forms; every ambiguity is an effect."""
+    args = list(argv)
+    if args in (["--help"], ["-h"]):
+        return True
+    while args:
+        if args[0] == "--pretty":
+            args.pop(0)
+        elif args[0] in {"--repo", "--config", "--state"} and len(args) >= 2:
+            del args[:2]
+        elif any(args[0].startswith(name + "=") for name in ("--repo", "--config", "--state")):
+            args.pop(0)
+        else:
+            break
+    if script == "bong_runtime.py":
+        return args == ["authority", "status"] or args == ["host", "pairing"] or (
+            len(args) == 4 and args[:3] == ["host", "pairing", "--snapshot"]
+        )
+    if script == "bong_flow.py":
+        return len(args) == 3 and args[:2] == ["preflight", "--need"] and args[2].isdigit()
+    if script == "bong_tracker.py":
+        return (len(args) in (2, 3) and args[0] == "lint-plan" and not args[1].startswith("-")
+                and (len(args) == 2 or args[2] == "--strict"))
+    return script == "bong_worktree.py" and args == ["status"]
+
+
+def _verify_entrypoint() -> None:
+    """Check the complete project-pinned generation before importing pack modules."""
+    import re
+
+    script = Path(__file__).resolve(strict=True)
+    generation = script.parents[3]
+    runtime = generation.parent.parent
+    if generation.parent.name != "generations" or runtime.name != "runtime" or runtime.parent.name != ".bong":
+        raise ValueError("invoke the project's verified generation; recovery uses the trusted source package")
+    project = runtime.parent.parent
+    if not re.fullmatch(r"[0-9a-f]{64}", generation.name):
+        raise ValueError("invalid generation identity")
+    if any(path.is_symlink() for path in (project / ".bong", runtime, generation.parent, generation,
+                                          runtime / "current.json", runtime / "journal.json",
+                                          generation / ".generation-inventory.json")):
+        raise ValueError("linked installation paths are not trusted")
+    pointer = json.loads((runtime / "current.json").read_text(encoding="utf-8"))
+    journal = json.loads((runtime / "journal.json").read_text(encoding="utf-8"))
+    if (pointer.get("generation") != generation.name or journal.get("generation") != generation.name
+            or journal.get("phase") != "active"):
+        raise ValueError("installation is not active; only recovery is permitted")
+    repositories = []
+    for index, arg in enumerate(sys.argv[1:], 1):
+        if arg == "--repo":
+            repositories.append(sys.argv[index + 1])
+        elif arg.startswith("--repo="):
+            repositories.append(arg[len("--repo="):])
+    if len(repositories) > 1:
+        raise ValueError("only one project selection is allowed")
+    if repositories:
+        selected = Path(repositories[0]).resolve(strict=True)
+        if selected != project:
+            raise ValueError("entry point is not pinned to the selected project")
+    elif not Path.cwd().resolve().is_relative_to(project):
+        raise ValueError("entry point is not pinned to the current project")
+    manifest = json.loads((generation / ".generation-inventory.json").read_text(encoding="utf-8"))
+    canonical = json.dumps(manifest, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    if manifest.get("schema") != 1 or manifest.get("version") != 10 or hashlib.sha256(canonical).hexdigest() != generation.name:
+        raise ValueError("generation inventory does not match the active identity")
+    files = manifest.get("files")
+    if not isinstance(files, dict):
+        raise ValueError("generation inventory has no files")
+    skills = ("setup-bong-skills", "bong-plan", "bong-prototype", "bong-triage", "bong-orchestrate", "bong-review")
+    names = ("bong_common.py", "bong_runtime.py", "bong_flow.py", "bong_tracker.py", "bong_worktree.py",
+             "bong_decisions.py", "bong_hosts.py", "bong_authority.py", "bong_contract.py", "bong_acceptance.py",
+             "bong_migrate.py")
+    required = {f"skills/{name}/SKILL.md" for name in skills} | {
+        f"skills/setup-bong-skills/scripts/{name}" for name in names
+    }
+    required |= {f"skills/setup-bong-skills/references/{name}.md" for name in
+                 ("protocol", "host-tools", "context7", "human-decisions", "interview")}
+    required |= {f"skills/setup-bong-skills/templates/{name}" for name in
+                 ("AGENTS.md", "config.example.json", "design.md", "context.md", "principles.md", "rules.md")}
+    required |= {f"skills/bong-orchestrate/references/{name}.md" for name in
+                 ("runtime", "escalation", "decisions", "learn")}
+    required.add("skills/bong-review/references/depth.md")
+    required.add("skills/bong-plan/references/interview.md")
+    if not required.issubset(files):
+        raise ValueError("generation inventory is incomplete")
+    actual: set[str] = set()
+    for path in (generation / "skills").rglob("*"):
+        if path.is_symlink() or "__pycache__" in path.parts or path.suffix in {".pyc", ".pyo"}:
+            raise ValueError("generation contains unverified links or bytecode")
+        if path.is_file():
+            rel = path.relative_to(generation).as_posix()
+            actual.add(rel)
+            if files.get(rel) != hashlib.sha256(path.read_bytes()).hexdigest():
+                raise ValueError(f"generation content mismatch: {rel}")
+    if actual != set(files):
+        raise ValueError("generation inventory and installed files differ")
+    if _read_only_entrypoint(script.name, sys.argv[1:]):
+        sys.dont_write_bytecode = True
+        return
+    # Checkpoint every potentially consequential entry before a pack import.
+    import fcntl
+    import os
+    import uuid
+
+    descriptor = os.open(runtime / "migration.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        pointer = json.loads((runtime / "current.json").read_text(encoding="utf-8"))
+        journal_path = runtime / "journal.json"
+        journal = json.loads(journal_path.read_text(encoding="utf-8"))
+        if (pointer.get("generation") != generation.name or journal.get("generation") != generation.name
+                or journal.get("phase") != "active"):
+            raise ValueError("installation changed during verification")
+        effects = journal.get("effects")
+        if not isinstance(effects, list):
+            raise ValueError("installation effect history is invalid")
+        if not any(isinstance(item, dict) and item.get("kind") == "possible-invocation" for item in effects):
+            effects.append({"kind": "possible-invocation", "reference": "normal-entry"})
+            temporary = runtime / f".journal.{uuid.uuid4().hex}.tmp"
+            try:
+                with temporary.open("xb") as out:
+                    out.write(json.dumps(journal, sort_keys=True, separators=(",", ":")).encode() + b"\n")
+                    out.flush()
+                    os.fsync(out.fileno())
+                os.replace(temporary, journal_path)
+                directory_fd = os.open(runtime, os.O_RDONLY)
+                try:
+                    os.fsync(directory_fd)
+                finally:
+                    os.close(directory_fd)
+            finally:
+                temporary.unlink(missing_ok=True)
+    finally:
+        fcntl.flock(descriptor, fcntl.LOCK_UN)
+        os.close(descriptor)
+    sys.dont_write_bytecode = True
+
+
+if __name__ == "__main__":
+    try:
+        _source_help = sys.argv[1:] in (["--help"], ["-h"]) and ".bong" not in Path(__file__).resolve().parts
+        if _source_help:
+            sys.dont_write_bytecode = True
+        else:
+            _verify_entrypoint()
+    except (ImportError, OSError, ValueError, KeyError, TypeError, IndexError) as _error:
+        print(json.dumps({"status": "refused", "error": str(_error), "next_action": "recover installation"}))
+        raise SystemExit(1) from _error
 
 from bong_common import (
     DEFAULT_CONFIG_PATH,
@@ -44,13 +194,14 @@ from bong_common import (
     ordered_lenses,
     parse_review_depth,
     paths_conflict,
-    resolve_repo_path,
     review_floor_lenses,
     run_cmd,
     ticket_head_sha,
     validate_config,
     validate_id,
 )
+import bong_contract
+from bong_authority import Authority
 
 STANDARD_LABELS: list[tuple[str, str, str]] = [
     ("spec", "1d76db", "Parent specification issue"),
@@ -214,19 +365,39 @@ def build_label_create_cmd(platform: str, cli: str, repo: str, name: str, color:
     raise ValueError(f"Unsupported platform: {platform}")
 
 
-def ensure_labels(config: dict[str, Any], repo_root: Path | None = None) -> list[str]:
-    """Ensure standard workflow labels exist on the locked tracker."""
+def _managed_inputs(authority: Authority | None, tracker: Any, repo_root: Path) -> Authority:
+    if not isinstance(authority, Authority) or tracker is None:
+        raise RuntimeError("a protected authority and trusted tracker adapter are required")
+    if Path(repo_root).resolve() != authority.repo_root.resolve():
+        raise ValueError("tracker authority belongs to a different checkout")
+    return authority
+
+
+def _current_issue(tracker: Any, ticket: int, parent: str, revision: str) -> dict[str, Any]:
+    observed = tracker.current_issue(ticket)
+    if not isinstance(observed, dict) or observed.get("complete") is not True or not isinstance(observed.get("issue"), dict):
+        raise ValueError("fresh complete tracker detail is required")
+    issue = observed["issue"]
+    if _issue_num(issue) != ticket or _issue_state(issue) not in {"open", "closed"} or issue.get("revision") != revision:
+        raise ValueError("tracker detail identity, state or revision changed")
+    if parent.isdigit() and ticket != int(parent) and _extract_parent_from_issue(issue) != int(parent):
+        raise ValueError("tracker issue moved to another parent")
+    return issue
+
+
+def ensure_labels(config: dict[str, Any], repo_root: Path | None = None, *, authority: Authority | None = None,
+                  tracker: Any = None, parent: str = "labels", operations: dict[str, dict[str, str]] | None = None) -> list[str]:
+    """Create each standard label under a separate grant and readback."""
     root = repo_root or find_repo_root()
-    verify_remote_lock(config, root)
-    platform, cli, repo, _ = get_remote_spec(config)
-    ensured: list[str] = []
-    for name, color, desc in STANDARD_LABELS:
-        cmd = build_label_create_cmd(platform, cli, repo, name, color, desc)
-        proc = run_cmd(cmd, cwd=root, check=False)
-        if proc.returncode != 0:
-            msg = (proc.stderr or proc.stdout or "").lower()
-            if "already exists" not in msg and "has already been taken" not in msg:
-                raise RuntimeError(f"Failed creating label '{name}': {error_detail(proc)}")
+    authority = _managed_inputs(authority, tracker, root)
+    if not isinstance(operations, dict) or set(operations) != {item[0] for item in STANDARD_LABELS}:
+        raise ValueError("each standard label requires its own operation and grant")
+    ensured = []
+    for name, color, description in STANDARD_LABELS:
+        operation = operations[name]
+        payload = {"name": name, "color": color, "description": description}
+        _authorized_effect(authority, tracker, parent, operation["operation_id"], operation["grant_id"],
+                           "create-label", payload, lambda obj, expected=payload: obj == expected)
         ensured.append(name)
     return ensured
 
@@ -242,6 +413,295 @@ def parse_csv_items(raw: str) -> list[str]:
         if item and item.lower() not in {"none", "n/a", "-"}:
             out.append(item)
     return out
+
+
+def _stable_dependencies(values: list[str]) -> list[str]:
+    if not isinstance(values, list) or any(not isinstance(value, str) or not value.strip() for value in values):
+        raise ValueError("dependency references must be nonempty strings")
+    result = [f"#{int(value.lstrip('#'))}" if value.lstrip("#").isdigit() else value for value in values]
+    if any(item == "#0" for item in result) or len(result) != len(set(result)):
+        raise ValueError("duplicate or invalid dependency reference")
+    return result
+
+
+def approved_plan_intents(tickets: list[dict[str, Any]], spec_revision: str) -> dict[str, dict[str, Any]]:
+    """Create immutable content to be approved before any tracker publication."""
+    if not isinstance(spec_revision, str) or not re.fullmatch(r"[0-9a-f]{64}", spec_revision):
+        raise ValueError("a full approved spec revision digest is required")
+    if not tickets:
+        raise ValueError("the approved plan must contain assignments")
+    intents: dict[str, dict[str, Any]] = {}
+    for ticket in tickets:
+        ident = str(ticket["id"])
+        if not re.fullmatch(r"[A-Za-z0-9._-]+", ident) or ident == "parent" or ident.isdigit():
+            raise ValueError("invalid or reserved assignment ID")
+        if ident in intents:
+            raise ValueError(f"duplicate assignment {ident}")
+        if "labels" in ticket:
+            state = bong_contract.validate_labels(ticket["labels"])
+        else:
+            fields = bong_contract.parse_body(ticket["raw_body"])["fields"]
+            state = bong_contract.validate_labels(parse_csv_items(fields.get("labels", "")))
+        dependencies = _stable_dependencies(ticket.get("blocked_by", []))
+        fields = bong_contract.parse_body(ticket["raw_body"])["fields"]
+        if "labels" in fields and bong_contract.validate_labels(parse_csv_items(fields["labels"])) != state:
+            raise ValueError(f"assignment {ident} has inconsistent workflow state")
+        if _stable_dependencies(parse_csv_items(fields.get("blocked_by", ""))) != dependencies:
+            raise ValueError(f"assignment {ident} has inconsistent dependency declarations")
+        content = bong_contract.canonical_intent(f"[{ident}] {ticket['title']}", ticket["raw_body"], dependencies)
+        content["initial_state"] = state
+        content["spec_revision"] = spec_revision
+        if state == "ready-for-agent" and (not content["touches"] or not content["criteria"]
+                                            or content["verification"].lower() in EMPTY_FIELD_VALUES):
+            raise ValueError(f"assignment {ident} needs selectors, identified conditions and verification")
+        intents[ident] = {"fingerprint": bong_contract.fingerprint(content), "content": content}
+    topological_sort_tickets(tickets)
+    return intents
+
+
+def prepare_approved_plan(authority: Authority, parent: str, tickets: list[dict[str, Any]],
+                          approval_id: str, spec_revision: str) -> dict[str, Any]:
+    """Persist the complete, approved graph before any publication effect."""
+    if not isinstance(authority, Authority):
+        raise ValueError("protected authority required")
+    if not isinstance(parent, str) or not parent.strip():
+        raise ValueError("publication identity required")
+    intents = approved_plan_intents(tickets, spec_revision)
+    generation = authority.owner_generation()
+    return authority.save_intents(authority.project_id, parent, intents, generation, approval=approval_id)
+
+
+def canonical_issue_intent(issue: dict[str, Any], lookup: Callable[[int], str | None],
+                           expected_state: str | None = None) -> dict[str, Any]:
+    """Read complete provider detail and resolve numeric blockers to stable local references."""
+    state = bong_contract.validate_labels(_extract_labels(issue))
+    if expected_state is not None and state != expected_state:
+        raise ValueError(f"workflow state {state} is not {expected_state}")
+    if issue.get("_bong_external_blockers") or issue.get("_bong_blocker_error"):
+        raise ValueError("provider reports an unresolved blocker")
+    if issue.get("_bong_blockers_complete") is not True or ("blockedBy" not in issue and "blocked_by" not in issue):
+        raise ValueError("provider detail did not establish native blocker completeness")
+    blockers = _extract_blockers_from_issue(issue)
+    references = [lookup(number) or f"#{number}" for number in blockers]
+    body = str(issue.get("body") or issue.get("description") or "")
+    return bong_contract.canonical_intent(str(issue.get("title") or ""), body, references)
+
+
+def compare_approved_intent(approved: dict[str, Any], issue: dict[str, Any],
+                            lookup: Callable[[int], str | None], expected_state: str | None = None) -> dict[str, Any]:
+    content = approved.get("content")
+    if not isinstance(content, dict) or approved.get("fingerprint") != bong_contract.fingerprint(content):
+        raise ValueError("approved intent is missing or corrupt")
+    current = canonical_issue_intent(issue, lookup, expected_state)
+    # The initial state is approved for publication. Later state transitions
+    # have their own protected grants and are checked independently above.
+    scope = {key: value for key, value in content.items() if key not in {"initial_state", "spec_revision"}}
+    return bong_contract.intent_delta(scope, current)
+
+
+def publication_request(parent: str, ticket: dict[str, Any], dependency_numbers: dict[str, int],
+                        operation_id: str) -> dict[str, Any]:
+    """Describe the exact tracker effect for a protected approval and grant."""
+    if not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", operation_id):
+        raise ValueError("invalid operation ID")
+    parent = validate_id(parent)
+    local_ref = str(ticket["id"])
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", local_ref):
+        raise ValueError("invalid local assignment reference")
+    state = bong_contract.validate_labels(ticket["labels"])
+    if state not in {"ready-for-agent", "needs-human", "needs-grilling"}:
+        raise ValueError("assignment has no publishable initial state")
+    blockers: list[int] = []
+    for reference in ticket.get("blocked_by", []):
+        number = dependency_numbers.get(reference)
+        if number is None and str(reference).lstrip("#").isdigit():
+            number = int(str(reference).lstrip("#"))
+        if not isinstance(number, int) or isinstance(number, bool) or number < 1:
+            raise ValueError(f"unresolved dependency {reference!r}")
+        blockers.append(number)
+    marker = f"<!-- bong-operation: {operation_id} -->"
+    assignment_marker = f"<!-- bong-v10-assignment: {local_ref} -->"
+    intent = bong_contract.canonical_intent(f"[{local_ref}] {ticket['title']}", ticket["raw_body"],
+                                             _stable_dependencies(ticket.get("blocked_by", [])))
+    visible = "\n".join(_masked_lines(ticket["raw_body"].splitlines()))
+    if re.search(r"(?m)^<!-- bong-(?:operation|v10-assignment):", visible):
+        raise ValueError("assignment body contains reserved operation metadata")
+    supplied = ticket.get("touches")
+    if supplied is not None and (not isinstance(supplied, list) or sorted(supplied) != intent["touches"]):
+        raise ValueError("rendered selectors differ from approved intent")
+    rendered = {**ticket, "touches": intent["touches"]}
+    return {"title": f"[{local_ref}] {ticket['title']}", "parent": int(parent),
+            "labels": list(ticket["labels"]), "blocked_by": blockers,
+            "body": format_ticket_issue_body(rendered, parent, blockers) + "\n" + assignment_marker + "\n" + marker + "\n"}
+
+
+def _authorized_effect(authority: Authority, tracker: Any, parent: str, operation_id: str, grant_id: str,
+                       kind: str, payload: dict[str, Any], validate: Callable[[dict[str, Any]], bool],
+                       before_submit: Callable[[], None] | None = None,
+                       after_readback: Callable[[], None] | None = None) -> dict[str, Any]:
+    """Submit once and settle only a complete, independently verified readback.
+
+    The host supplies the protected authority and trusted adapter. On an
+    exception after preparation, subsequent calls only reconcile; no second
+    submission is attempted even if the remote object is not yet visible.
+    """
+    if not isinstance(authority, Authority) or tracker is None:
+        raise RuntimeError("a protected authority and trusted tracker adapter are required")
+    if not isinstance(parent, str) or not parent or not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", operation_id or ""):
+        raise ValueError("invalid operation or parent identity")
+    project, generation = authority.project_id, authority.owner_generation()
+    operation = authority.begin_operation(project, parent, operation_id, kind, payload, generation, grant_id=grant_id)
+    status = operation.get("state")
+    if status == "new":
+        if before_submit is not None:
+            before_submit()
+        authority.require_effect(project, parent, operation_id, kind, payload, generation, grant_id=grant_id)
+        tracker.submit(kind, payload, operation_id)
+    elif status not in {"pending", "completed"}:
+        raise RuntimeError("unexpected protected operation state")
+    result = tracker.readback(kind, payload, operation_id)
+    if not isinstance(result, dict) or result.get("complete") is not True or not isinstance(result.get("matches"), list):
+        raise RuntimeError("tracker readback incomplete; operation remains pending")
+    matches = result["matches"]
+    if len(matches) != 1 or not isinstance(matches[0], dict) or not validate(matches[0]):
+        raise RuntimeError("tracker effect missing, duplicated or different; operation remains pending")
+    def identity(obj: dict[str, Any]) -> Any:
+        if kind == "create-label":
+            return obj.get("name")
+        if kind == "create-proposal":
+            return obj.get("url")
+        if kind == "comment":
+            return obj.get("id")
+        return obj.get("number", obj.get("iid"))
+    if not identity(matches[0]):
+        raise RuntimeError("tracker readback lacks a stable remote identity")
+    if after_readback is not None:
+        after_readback()
+    if status == "completed":
+        recorded = authority.load_operation(project, parent, operation_id)
+        proof = recorded.get("proof") if isinstance(recorded, dict) else None
+        if (not isinstance(recorded, dict) or recorded.get("outcome") != "completed"
+                or not isinstance(proof, dict) or not isinstance(proof.get("object"), dict)
+                or identity(proof["object"]) != identity(matches[0])):
+            raise RuntimeError("reconciled readback conflicts with protected history")
+        return matches[0]
+    authority.require_effect(project, parent, operation_id, kind, payload, generation, grant_id=grant_id)
+    proof = {"complete": True, "operation_id": operation_id, "kind": kind, "object": matches[0]}
+    authority.finish_operation(project, parent, operation_id, "completed", generation, proof=proof)
+    return matches[0]
+
+
+def publish_approved_assignment(authority: Authority, tracker: Any, parent: str, ticket: dict[str, Any],
+                                dependency_numbers: dict[str, int], approval_id: str, grant_id: str,
+                                operation_id: str, spec_revision: str) -> dict[str, Any]:
+    """Publish a member of an already-saved plan; bind only verified readback."""
+    if not isinstance(authority, Authority):
+        raise ValueError("a verified protected authority is required")
+    parent = validate_id(parent)
+    project, local_ref = authority.project_id, str(ticket["id"])
+    approved = authority.load_intent_by_ref(project, parent, local_ref)
+    if approved is None or approved.get("approval_id") != approval_id:
+        raise ValueError("the current protected plan approval is missing")
+    state = bong_contract.validate_labels(ticket["labels"])
+    dependencies = _stable_dependencies(ticket.get("blocked_by", []))
+    fields = bong_contract.parse_body(ticket["raw_body"])["fields"]
+    if _stable_dependencies(parse_csv_items(fields.get("blocked_by", ""))) != dependencies:
+        raise ValueError("assignment dependencies differ from the approved body")
+    candidate = bong_contract.canonical_intent(f"[{local_ref}] {ticket['title']}", ticket["raw_body"], dependencies)
+    candidate["initial_state"] = state
+    candidate["spec_revision"] = spec_revision
+    if approved["fingerprint"] != bong_contract.fingerprint(candidate) or approved["content"] != candidate:
+        raise ValueError("assignment differs from the protected plan")
+    expected_mapping: dict[str, int] = {}
+    for reference in ticket.get("blocked_by", []):
+        if str(reference).lstrip("#").isdigit():
+            number = int(str(reference).lstrip("#"))
+        else:
+            bound = authority.lookup_ticket_id(project, parent, str(reference))
+            if bound is None:
+                raise ValueError(f"approved dependency {reference!r} is not bound")
+            number = int(bound)
+            expected_mapping[str(reference)] = number
+        if number < 1:
+            raise ValueError("invalid dependency number")
+    if dependency_numbers != expected_mapping:
+        raise ValueError("dependency mapping differs from protected bindings")
+    request = publication_request(parent, ticket, expected_mapping, operation_id)
+    marker = f"<!-- bong-operation: {operation_id} -->"
+    def fresh() -> None:
+        current = authority.load_intent_by_ref(project, parent, local_ref)
+        revision = tracker.current_spec_revision(parent)
+        if (not current or current.get("approval_id") != approval_id or current.get("fingerprint") != approved["fingerprint"]
+                or not isinstance(revision, dict) or revision.get("complete") is not True
+                or revision.get("revision") != spec_revision):
+            raise ValueError("protected plan approval or trusted current spec revision changed")
+    def matches(issue: dict[str, Any]) -> bool:
+        try:
+            def lookup(number: int) -> str | None:
+                return authority.lookup_local_ref(project, parent, str(number))
+            return (_masked_issue_body(issue).splitlines().count(marker) == 1
+                    and _masked_issue_body(issue).splitlines().count(f"<!-- bong-v10-assignment: {local_ref} -->") == 1
+                    and _extract_parent_from_issue(issue) == int(parent) and _issue_state(issue) == "open"
+                    and not compare_approved_intent(approved, issue, lookup, expected_state=state))
+        except (KeyError, TypeError, ValueError):
+            return False
+    issue = _authorized_effect(authority, tracker, parent, operation_id, grant_id, "create-assignment", request, matches, fresh, fresh)
+    number = _issue_num(issue)
+    authority.bind_ticket(project, parent, local_ref, str(number), approved["fingerprint"], authority.owner_generation())
+    return {"status": "ok", "parent": parent, "ticket": number, "local_ref": local_ref,
+            "fingerprint": approved["fingerprint"], "operation_id": operation_id}
+
+
+def parent_publication_request(title: str, body: str, assignments: list[str], spec_revision: str,
+                               operation_id: str) -> dict[str, Any]:
+    if (not isinstance(title, str) or not title.strip() or not isinstance(body, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", spec_revision or "")
+            or not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", operation_id or "")
+            or not isinstance(assignments, list) or not assignments
+            or any(not isinstance(ref, str) or not re.fullmatch(r"[A-Za-z0-9._-]+", ref) for ref in assignments)
+            or len(set(assignments)) != len(assignments)):
+        raise ValueError("parent publication requires title, revision, assignments and operation identity")
+    if re.search(r"(?m)^<!-- bong-(?:operation|v10-intents|v10-spec-revision):", "\n".join(_masked_lines(body.splitlines()))):
+        raise ValueError("parent body contains reserved publication metadata")
+    manifest = json.dumps(sorted(assignments), separators=(",", ":"), ensure_ascii=True)
+    suffix = (f"<!-- bong-v10-intents: {manifest} -->\n<!-- bong-v10-spec-revision: {spec_revision} -->\n"
+              f"<!-- bong-operation: {operation_id} -->\n")
+    return {"title": title, "body": body.rstrip() + "\n\n" + suffix, "assignments": sorted(assignments)}
+
+
+def publish_approved_parent(authority: Authority, tracker: Any, publication_key: str, tickets: list[dict[str, Any]],
+                            title: str, body: str, approval_id: str, grant_id: str,
+                            operation_id: str, spec_revision: str) -> dict[str, Any]:
+    """Create and bind a parent after all child intent has been approved."""
+    if not isinstance(authority, Authority):
+        raise ValueError("protected authority required")
+    expected = approved_plan_intents(tickets, spec_revision)
+    saved_set = authority.load_parent_intents(authority.project_id, publication_key)
+    if set(saved_set) != set(expected):
+        raise ValueError("parent manifest must name the complete approved plan")
+    for ref, content in expected.items():
+        saved = saved_set[ref]
+        if not saved or saved["approval_id"] != approval_id or saved["fingerprint"] != content["fingerprint"]:
+            raise ValueError("complete plan approval must precede parent publication")
+    payload = parent_publication_request(title, body, list(expected), spec_revision, operation_id)
+    def fresh() -> None:
+        current = authority.load_parent_intents(authority.project_id, publication_key)
+        revision = tracker.current_spec_revision(publication_key)
+        if (set(current) != set(expected) or any(current[ref]["fingerprint"] != item["fingerprint"]
+                or current[ref]["approval_id"] != approval_id for ref, item in expected.items())
+                or not isinstance(revision, dict) or revision.get("complete") is not True
+                or revision.get("revision") != spec_revision):
+            raise ValueError("protected plan approval or trusted current spec revision changed")
+    def matches(issue: dict[str, Any]) -> bool:
+        try:
+            return (_issue_num(issue) > 0 and _issue_state(issue) == "open" and issue.get("title") == title
+                    and str(issue.get("body") or issue.get("description") or "") == payload["body"])
+        except (KeyError, ValueError, TypeError):
+            return False
+    issue = _authorized_effect(authority, tracker, publication_key, operation_id, grant_id, "create-parent", payload, matches, fresh, fresh)
+    number = str(_issue_num(issue))
+    authority.bind_parent(authority.project_id, publication_key, number, authority.owner_generation())
+    return {"status": "ok", "parent": number, "operation_id": operation_id}
 
 
 _fenced_lines = fenced_lines
@@ -287,6 +747,11 @@ def parse_plan_markdown(text: str) -> dict[str, Any]:
         block_lines = lines[start_idx + 1 : end_idx]
         block_masked = masked[start_idx + 1 : end_idx]
         block_text = "\n".join(block_lines).strip()
+        contract_error = ""
+        try:
+            bong_contract.parse_body(block_text)
+        except ValueError as exc:
+            contract_error = str(exc)
 
         issue_num: int | None = None
         m_issue = re.search(r"<!--\s*bong-issue:\s*#?(\d+)\s*-->", "\n".join(block_masked))
@@ -341,6 +806,7 @@ def parse_plan_markdown(text: str) -> dict[str, Any]:
                 "verification": verification,
                 "field_lines": field_lines,
                 "raw_body": block_text,
+                "contract_error": contract_error,
             }
         )
 
@@ -497,94 +963,10 @@ def build_create_issue_cmd(
     raise ValueError(f"Unsupported platform: {platform}")
 
 
-def _link_gitlab_blockers(cli: str, repo: str, issue_num: int, blocker_nums: list[int], cwd: Path) -> str:
-    """Link each blocker to the issue with glab. Return "none", "linked", "skipped: ..." or "failed: ..."."""
-    if not blocker_nums:
-        return "none"
-    if not repo:
-        return "skipped: remote.repo is not set"
-    encoded_repo = quote(repo, safe="")
-    failures: list[str] = []
-    for b_num in blocker_nums:
-        proc = run_cmd(
-            [
-                cli,
-                "api",
-                "--method",
-                "POST",
-                f"projects/{encoded_repo}/issues/{issue_num}/links",
-                "-f",
-                f"target_project_id={repo}",
-                "-f",
-                f"target_issue_iid={b_num}",
-                "-f",
-                "link_type=is_blocked_by",
-            ],
-            cwd=cwd,
-            check=False,
-        )
-        if proc.returncode != 0:
-            detail = " ".join(error_detail(proc).split()) or "no output"
-            if "already exists" in detail.lower() or "already been taken" in detail.lower():
-                continue
-            failures.append(f"#{b_num}: exit {proc.returncode}: {detail}")
-    if failures:
-        return "failed: " + "; ".join(failures)
-    return "linked"
-
-
-def _insert_marker_after_heading(plan_path: Path, heading_re: re.Pattern[str], key: str, marker: str) -> None:
-    """Insert marker on the line after the heading whose heading_re group 1 equals key, unless marker is present.
-
-    The file is re-read and scanned on every call, so earlier inserts do not shift the search. Fenced lines are
-    skipped, so a marker never lands in a code block.
-    """
-    lines = plan_path.read_text(encoding="utf-8").splitlines()
-    masked = _masked_lines(lines)
-    if any(marker in line for line in masked):
-        return
-    for i, line in enumerate(masked):
-        m = heading_re.match(line)
-        if m and m.group(1) == key:
-            lines.insert(i + 1, marker)
-            fd, tmp = tempfile.mkstemp(dir=plan_path.parent, prefix=f".{plan_path.name}.")
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8") as output:
-                    output.write("\n".join(lines) + "\n")
-                    output.flush()
-                    os.fsync(output.fileno())
-                os.chmod(tmp, plan_path.stat().st_mode)
-                os.replace(tmp, plan_path)
-            finally:
-                if os.path.exists(tmp):
-                    os.unlink(tmp)
-            return
-    raise ValueError(f"Could not find the heading for {key!r} in {plan_path}")
-
-
-def _remove_pending_marker(plan_path: Path, key: str) -> None:
-    marker = f"<!-- bong-pending: {key} -->"
-    lines = plan_path.read_text(encoding="utf-8").splitlines()
-    masked = _masked_lines(lines)
-    if marker not in masked:
-        return
-    fd, tmp = tempfile.mkstemp(dir=plan_path.parent, prefix=f".{plan_path.name}.")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as output:
-            output.write("\n".join(line for line, visible in zip(lines, masked) if visible != marker) + "\n")
-            output.flush()
-            os.fsync(output.fileno())
-        os.chmod(tmp, plan_path.stat().st_mode)
-        os.replace(tmp, plan_path)
-    finally:
-        if os.path.exists(tmp):
-            os.unlink(tmp)
-
-
 def format_ticket_issue_body(
     ticket: dict[str, Any],
     parent_num: int | str,
-    blocker_nums: list[int | str],
+    blocker_nums: Sequence[int | str],
 ) -> str:
     """Build canonical issue body preserving Parent, Blocked by, and Touches headers."""
     lines: list[str] = [f"Parent: #{parent_num}"]
@@ -688,6 +1070,14 @@ def _ticket_errors(ticket: dict[str, Any], ids: set[str]) -> list[dict[str, Any]
     header = ticket["header_line"] + 1
     field_lines = ticket["field_lines"]
     out: list[dict[str, Any]] = []
+    if ticket.get("contract_error"):
+        out.append(_finding(tid, header, "invalid-contract", ticket["contract_error"]))
+    try:
+        bong_contract.validate_labels(set(ticket["labels"]))
+        for selector in ticket["touches"]:
+            bong_contract.validate_selector(selector)
+    except ValueError as exc:
+        out.append(_finding(tid, header, "invalid-contract", str(exc)))
     for label in ticket["labels"]:
         if label.startswith(REVIEW_LENS_LABEL_PREFIX) and label in STANDARD_LABEL_NAMES:
             out.append(
@@ -1019,29 +1409,14 @@ def publish_plan(
 ) -> dict[str, Any]:
     if dry_run:
         return _publish_plan(plan_path, config, repo_root, dry_run, lint, approved_revision)
-    lock_dir = repo_root / ".bong" / "handoffs"
-    lock_dir.mkdir(parents=True, exist_ok=True)
-    lock_name = hashlib.sha256(str(plan_path.resolve()).encode()).hexdigest()
-    from bong_common import operation_lock
-
-    with operation_lock(lock_dir / f"publish-{lock_name}.lock"):
-        return _publish_plan(plan_path, config, repo_root, dry_run, lint, approved_revision)
+    raise RuntimeError("publication requires a trusted authority and tracker adapter; use the managed publisher")
 
 
-def _publish_plan(
-    plan_path: Path,
-    config: dict[str, Any],
-    repo_root: Path,
-    dry_run: bool = False,
-    lint: bool = True,
-    approved_revision: str | None = None,
-) -> dict[str, Any]:
-    """Publish a structured plan markdown file as parent spec + child tickets.
-
-    With lint (the default), lint_plan runs first and any error raises PlanLintError before a command runs.
-    With dry_run, no command runs: a parent without a marker is shown as "<parent>" with its creation command
-    first (parent_cmd), and a blocker without an issue number yet is shown as "<T1>".
-    """
+def _publish_plan(plan_path: Path, config: dict[str, Any], repo_root: Path, dry_run: bool = False,
+                  lint: bool = True, approved_revision: str | None = None) -> dict[str, Any]:
+    """Preview a plan using read-only inputs; publication uses protected effects."""
+    if not dry_run:
+        raise RuntimeError("publication requires a trusted authority and tracker adapter")
     plan_text = plan_path.read_text(encoding="utf-8")
     visible = "\n".join(_masked_lines(plan_text.splitlines()))
     current = bool(re.search(r"(?m)^Bong plan format:", visible))
@@ -1049,202 +1424,41 @@ def _publish_plan(
         result = lint_plan(plan_text, strict=current or approved_revision is not None)
         if result["status"] == "fail":
             raise PlanLintError(result)
-        if (current and not dry_run or approved_revision is not None) and approved_revision != result["revision"]:
-            raise ValueError("Explicit approval of the current plan revision is required; lint and approve it before publishing.")
+        if approved_revision is not None and approved_revision != result["revision"]:
+            raise ValueError("approved plan revision is stale")
     verify_remote_lock(config, repo_root)
     platform, cli, repo, _ = get_remote_spec(config)
     parsed = parse_plan_markdown(plan_text)
-    ordered_tickets = topological_sort_tickets(parsed["tickets"])
-    if any(t["id"] == "parent" for t in ordered_tickets):
-        raise ValueError("Ticket ID 'parent' is reserved for the publication identity; rename it before publishing.")
-
-    key_match = re.search(r"(?m)^<!-- bong-publication-id: ([0-9a-f]{32}) -->$", "\n".join(_masked_lines(plan_text.splitlines())))
-    plan_key = key_match.group(1) if key_match else uuid.uuid4().hex
-    if not key_match and not dry_run:
-        _insert_marker_after_heading(plan_path, PARENT_HEADING_RE, parsed["title"], f"<!-- bong-publication-id: {plan_key} -->")
-    def identity(key: str) -> str:
-        return f"<!-- bong-publication: {plan_key}:{key} -->"
-
-    remote_issues = [] if dry_run else list_issues(config, repo_root, state="all")
-    if not current and any("<!-- bong-approved-revision:" in _masked_issue_body(issue)
-                           and f"<!-- bong-publication: {plan_key}:parent -->" in _masked_issue_body(issue)
-                           for issue in remote_issues):
-        raise ValueError("This publication was approved as format 2; restore the format and approve the current revision.")
-    def validate_reference(number: int, key: str, title: str, parent: int | str | None = None) -> None:
-        issue = next((i for i in remote_issues if _issue_num(i) == number), None)
-        if issue is None:
-            raise RuntimeError(f"Plan references issue #{number}, but it is not visible; inspect the tracker and restore the correct marker before retrying.")
-        body = _masked_issue_body(issue)
-        markers = re.findall(r"(?m)^<!-- bong-publication: ([0-9a-f]{32}):([A-Za-z0-9._-]+) -->$", body)
-        if (issue.get("title") != title or (parent is not None and _extract_parent_from_issue(issue) != parent)
-                or (markers and markers != [(plan_key, key)])):
-            raise RuntimeError(f"Plan reference #{number} has a different title, parent or publication identity; inspect it and restore the correct marker.")
-
-    if not dry_run and parsed["parent_issue"] is not None:
-        validate_reference(parsed["parent_issue"], "parent", parsed["title"])
-    if not dry_run:
-        for ticket in ordered_tickets:
-            if ticket.get("issue_number") is not None:
-                if parsed["parent_issue"] is None:
-                    raise RuntimeError("Plan references a child without a parent marker; inspect the tracker and restore the parent marker first.")
-                validate_reference(ticket["issue_number"], ticket["id"], f"[{ticket['id']}] {ticket['title']}", parsed["parent_issue"])
-    def recover(key: str, expected_title: str, parent: int | str | None = None) -> int | None:
-        marker = identity(key)
-        matches = [issue for issue in remote_issues if marker in _masked_issue_body(issue).splitlines()]
-        if len(matches) > 1:
-            raise RuntimeError(f"Multiple remote issues carry publication identity {key}; resolve duplicates before retrying.")
-        if matches and (matches[0].get("title") != expected_title or
-                        (parent is not None and _extract_parent_from_issue(matches[0]) != parent)):
-            raise RuntimeError(f"Remote publication identity {key} has an unexpected title or parent; inspect it before retrying.")
-        return _issue_num(matches[0]) if matches else None
-
-    def refuse_legacy_collision(title: str, parent: int | str | None = None) -> None:
-        candidates = [issue for issue in remote_issues if issue.get("title") == title and
-                      not re.search(r"(?m)^<!-- bong-publication: [0-9a-f]{32}:[^ ]+ -->$", _masked_issue_body(issue)) and
-                      (parent is None or _extract_parent_from_issue(issue) == parent)]
-        if candidates:
-            raise RuntimeError(f"An issue named {title!r} may belong to an earlier publication without an identity; inspect it and add its marker before retrying.")
-
-    id_to_num: dict[str, int] = {
-        t["id"]: t["issue_number"] for t in ordered_tickets if t.get("issue_number") is not None
-    }
-
-    plan_ids = {t["id"] for t in ordered_tickets}
-
-    parent_num: int | str | None = parsed["parent_issue"]
-    if parent_num is None and not dry_run:
-        parent_num = recover("parent", parsed["title"])
-        if parent_num is not None:
-            _insert_marker_after_heading(plan_path, PARENT_HEADING_RE, parsed["title"], f"<!-- bong-parent: #{parent_num} -->")
-            _remove_pending_marker(plan_path, "parent")
-    created_parent = False
-    parent_cmd: list[str] | None = None
-    if parent_num is None:
-        if not dry_run:
-            refuse_legacy_collision(parsed["title"])
-        cmd, stdin_text = build_create_issue_cmd(
-            platform=platform,
-            cli=cli,
-            repo=repo,
-            title=parsed["title"],
-            labels=[PARENT_SPEC_LABEL],
-            body_text=identity("parent") + (f"\n<!-- bong-approved-revision: {plan_revision(plan_text)} -->" if current else "") + "\n<!-- bong-expected-tickets: " + json.dumps([t["id"] for t in ordered_tickets], separators=(",", ":")) + " -->\n\n" + parsed["spec_body"],
-        )
-        if dry_run:
-            parent_num = "<parent>"
-            parent_cmd = cmd
-        else:
-            if "<!-- bong-pending: parent -->" in _masked_lines(plan_path.read_text(encoding="utf-8").splitlines()):
-                raise RuntimeError("Parent creation was interrupted and its remote result is not visible; inspect the tracker before retrying.")
-            _insert_marker_after_heading(plan_path, PARENT_HEADING_RE, parsed["title"], "<!-- bong-pending: parent -->")
-            proc = run_cmd(cmd, cwd=repo_root, input_text=stdin_text)
-            parent_num = parse_created_issue_number(platform, proc.stdout)
-            _insert_marker_after_heading(
-                plan_path, PARENT_HEADING_RE, parsed["title"], f"<!-- bong-parent: #{parent_num} -->"
-            )
-            _remove_pending_marker(plan_path, "parent")
-            created_parent = True
-
-    if not dry_run and not created_parent:
-        parent_issue = next((i for i in remote_issues if _issue_num(i) == int(parent_num)), None)
-        if parent_issue is not None:
-            body = _masked_issue_body(parent_issue)
-            if current and f"<!-- bong-approved-revision: {plan_revision(plan_text)} -->" not in body.splitlines():
-                raise RuntimeError("Published parent has a different approved revision; reconcile changed scope explicitly before resuming.")
-            manifests = re.findall(r"(?m)^<!-- bong-expected-tickets: (.*?) -->$", body)
-            if manifests:
-                try:
-                    expected = json.loads(manifests[0]) if len(manifests) == 1 else None
-                except ValueError:
-                    expected = None
-                if expected != [t["id"] for t in ordered_tickets]:
-                    raise RuntimeError("Parent ticket manifest differs from the plan; inspect the parent and restore the approved plan before retrying.")
-            elif identity("parent") in body.splitlines():
-                raise RuntimeError("Parent publication manifest is missing; restore the approved ticket IDs on the parent before retrying.")
-
-    results: list[dict[str, Any]] = []
-    warnings: list[str] = []
-    for ticket in ordered_tickets:
+    ordered = topological_sort_tickets(parsed["tickets"])
+    if any(item["id"] == "parent" for item in ordered):
+        raise ValueError("parent is a reserved ticket ID")
+    known = {item["id"]: item["issue_number"] for item in ordered if item.get("issue_number") is not None}
+    ids = {item["id"] for item in ordered}
+    parent = parsed["parent_issue"] if parsed["parent_issue"] is not None else "<parent>"
+    output: dict[str, Any] = {"parent_issue": parent, "parent_created": False, "tickets": [], "warnings": []}
+    if parent == "<parent>":
+        output["parent_cmd"], _ = build_create_issue_cmd(platform, cli, repo, parsed["title"], [PARENT_SPEC_LABEL],
+                                                          body_text=parsed["spec_body"])
+    for ticket in ordered:
         tid = ticket["id"]
-        if ticket.get("issue_number") is None and not dry_run:
-            recovered = recover(tid, f"[{tid}] {ticket['title']}", parent_num)
-            if recovered is not None:
-                ticket["issue_number"] = recovered
-                id_to_num[tid] = recovered
-                _insert_marker_after_heading(plan_path, TICKET_HEADING_RE, tid, f"<!-- bong-issue: #{recovered} -->")
-                _remove_pending_marker(plan_path, tid)
         if ticket.get("issue_number") is not None:
-            existing = {"id": tid, "issue_number": ticket["issue_number"], "status": "existing"}
-            if platform == "gitlab" and not dry_run:
-                blockers = [id_to_num[d] if d in id_to_num else int(d.lstrip("#")) for d in ticket.get("blocked_by", [])]
-                existing["blocker_links"] = _link_gitlab_blockers(cli, repo, ticket["issue_number"], blockers, repo_root)
-                if existing["blocker_links"] not in ("linked", "none"):
-                    warnings.append(f"ticket {tid} (#{ticket['issue_number']}): blocker link {existing['blocker_links']}")
-            results.append(existing)
+            output["tickets"].append({"id": tid, "issue_number": ticket["issue_number"], "status": "existing"})
             continue
-
-        if not dry_run:
-            refuse_legacy_collision(f"[{tid}] {ticket['title']}", parent_num)
-
-        blocker_nums: list[int | str] = []
+        blockers: list[int | str] = []
         for dep in ticket.get("blocked_by", []):
-            dep_clean = dep.lstrip("#")
-            if dep in id_to_num:
-                blocker_nums.append(id_to_num[dep])
-            elif dry_run and dep in plan_ids:
-                # Dry run creates nothing, so a ticket of this plan without an issue number yet is a placeholder.
-                blocker_nums.append(f"<{dep}>")
-            elif dep_clean.isdigit():
-                blocker_nums.append(int(dep_clean))
-
-        body_text = format_ticket_issue_body(ticket, parent_num, blocker_nums) + "\n" + identity(tid) + "\n"
-        review_labels = approved_lens_labels(ticket, config)
-        cmd, stdin_text = build_create_issue_cmd(
-            platform=platform,
-            cli=cli,
-            repo=repo,
-            title=f"[{tid}] {ticket['title']}",
-            labels=[*ticket["labels"], *(label for label in review_labels if label not in ticket["labels"])],
-            parent_num=parent_num,
-            blocked_by_nums=blocker_nums,
-            body_text=body_text,
-        )
-        if dry_run:
-            results.append({"id": tid, "cmd": cmd, "blocked_by": blocker_nums, "status": "dry-run"})
-            continue
-
-        if f"<!-- bong-pending: {tid} -->" in _masked_lines(plan_path.read_text(encoding="utf-8").splitlines()):
-            raise RuntimeError(f"Ticket {tid} creation was interrupted and its remote result is not visible; inspect the tracker before retrying.")
-        _insert_marker_after_heading(plan_path, TICKET_HEADING_RE, tid, f"<!-- bong-pending: {tid} -->")
-        proc = run_cmd(cmd, cwd=repo_root, input_text=stdin_text)
-        issue_num = parse_created_issue_number(platform, proc.stdout)
-        if platform == "gitlab":
-            link_status = _link_gitlab_blockers(cli, repo, issue_num, blocker_nums, repo_root)
-        else:
-            link_status = "linked" if blocker_nums else "none"
-        id_to_num[tid] = issue_num
-        _insert_marker_after_heading(plan_path, TICKET_HEADING_RE, tid, f"<!-- bong-issue: #{issue_num} -->")
-        _remove_pending_marker(plan_path, tid)
-        created = {
-            "id": tid,
-            "issue_number": issue_num,
-            "blocked_by": blocker_nums,
-            "blocker_links": link_status,
-            "status": "created",
-        }
-        if review_labels:
-            created["review_labels"] = review_labels
-        results.append(created)
-        if link_status not in ("linked", "none"):
-            warnings.append(f"ticket {tid} (#{issue_num}): blocker link {link_status}")
-
-    out: dict[str, Any] = {}
-    if parent_cmd is not None:
-        out["parent_cmd"] = parent_cmd
-    out.update(
-        {"parent_issue": parent_num, "parent_created": created_parent, "tickets": results, "warnings": warnings}
-    )
-    return out
+            if dep in known:
+                blockers.append(known[dep])
+            elif dep in ids:
+                blockers.append(f"<{dep}>")
+            elif dep.lstrip("#").isdigit():
+                blockers.append(int(dep.lstrip("#")))
+        labels = [*ticket["labels"], *(label for label in approved_lens_labels(ticket, config)
+                                           if label not in ticket["labels"])]
+        body = format_ticket_issue_body(ticket, parent, blockers)
+        cmd, _ = build_create_issue_cmd(platform, cli, repo, f"[{tid}] {ticket['title']}", labels,
+                                        parent_num=parent, blocked_by_nums=blockers, body_text=body)
+        output["tickets"].append({"id": tid, "cmd": cmd, "blocked_by": blockers, "status": "dry-run"})
+    return output
 
 
 def _extract_labels(issue: dict[str, Any]) -> set[str]:
@@ -1265,45 +1479,54 @@ def _masked_issue_body(issue: dict[str, Any]) -> str:
 
 def _extract_parent_from_issue(issue: dict[str, Any]) -> int | None:
     parent_obj = issue.get("parent")
-    if isinstance(parent_obj, dict) and "number" in parent_obj:
-        return int(parent_obj["number"])
-    if isinstance(parent_obj, int):
-        return parent_obj
-    body = _masked_issue_body(issue)
-    m = re.search(r"^(?:-\s*)?Parent:\s*#?(\d+)\b", body, re.MULTILINE | re.IGNORECASE)
-    return int(m.group(1)) if m else None
+    native = int(parent_obj["number"]) if isinstance(parent_obj, dict) and "number" in parent_obj else parent_obj
+    native = native if isinstance(native, int) and not isinstance(native, bool) else None
+    fields = bong_contract.parse_body(str(issue.get("body") or issue.get("description") or ""))["fields"]
+    value = fields.get("parent")
+    if value is not None and not re.fullmatch(r"#?\d+", value):
+        raise ValueError("invalid Parent field")
+    declared = int(value.lstrip("#")) if value else None
+    if native is not None and declared is not None and native != declared:
+        raise ValueError("provider and issue Parent disagree")
+    return native if native is not None else declared
 
 
 def _extract_blockers_from_issue(issue: dict[str, Any]) -> list[int]:
     blockers: list[int] = []
     for key in ("blockedBy", "blocked_by"):
-        for item in issue.get(key) or []:
-            if isinstance(item, dict) and "number" in item:
-                blockers.append(int(item["number"]))
-            elif isinstance(item, int):
-                blockers.append(item)
-    body = _masked_issue_body(issue)
-    m = re.search(r"^(?:-\s*)?Blocked\s*by:\s*(.+)$", body, re.MULTILINE | re.IGNORECASE)
-    if m:
-        for tok in parse_csv_items(m.group(1)):
+        items = issue.get(key, [])
+        if not isinstance(items, list):
+            raise ValueError("native blockers are not a complete list")
+        for item in items:
+            number = item.get("number", item.get("iid")) if isinstance(item, dict) else item
+            if isinstance(number, bool) or not str(number).isdigit() or int(number) < 1:
+                raise ValueError("native blocker identity is invalid")
+            if int(number) not in blockers:
+                blockers.append(int(number))
+    fields = bong_contract.parse_body(str(issue.get("body") or issue.get("description") or ""))["fields"]
+    if "blocked_by" in fields:
+        for tok in parse_csv_items(fields["blocked_by"]):
             num_str = tok.lstrip("#")
-            if num_str.isdigit():
-                val = int(num_str)
-                if val not in blockers:
-                    blockers.append(val)
+            if not num_str.isdigit():
+                raise ValueError(f"unresolved blocker reference {tok!r}")
+            val = int(num_str)
+            if val not in blockers:
+                blockers.append(val)
     return blockers
 
 
 def _extract_touches_from_issue(issue: dict[str, Any]) -> list[str]:
-    body = _masked_issue_body(issue)
-    m = re.search(r"^(?:-\s*)?Touches:\s*(.+)$", body, re.MULTILINE | re.IGNORECASE)
-    if not m:
+    fields = bong_contract.parse_body(str(issue.get("body") or issue.get("description") or ""))["fields"]
+    if "touches" not in fields:
         return []
-    return [
+    touches = [
         p.strip().strip("`")
-        for p in m.group(1).split(",")
+        for p in fields["touches"].split(",")
         if p.strip() and p.strip().lower() not in {"none", "-"}
     ]
+    for selector in touches:
+        bong_contract.validate_selector(selector)
+    return touches
 
 
 def _issue_num(issue: dict[str, Any]) -> int:
@@ -1311,7 +1534,12 @@ def _issue_num(issue: dict[str, Any]) -> int:
 
 
 def _issue_state(issue: dict[str, Any]) -> str:
-    return str(issue.get("state", "open")).strip().lower()
+    state = str(issue.get("state") or "").strip().lower()
+    if state == "opened":
+        return "open"
+    if state not in {"open", "closed"}:
+        raise ValueError("issue state is missing or unknown")
+    return state
 
 
 BlockerLookup = Callable[[int], dict[str, Any] | None]
@@ -1347,12 +1575,28 @@ def _blocker_issue(
 def _publication_problem(parent_issue: dict[str, Any] | None, children: list[dict[str, Any]]) -> str:
     """Reconcile a published parent's durable ticket identities; unmarked parents are legacy."""
     if parent_issue is None:
-        if any("<!-- bong-publication:" in _masked_issue_body(child) for child in children):
-            return "Published children exist but their parent is missing; inspect the tracker before dispatch."
-        return ""
+        return "The parent issue is missing; inspect the tracker before dispatch."
     body = _masked_issue_body(parent_issue)
     if not body.strip():
         return "Parent issue has an empty body; inspect and restore the approved spec before completion."
+    if "<!-- bong-v10-" in body:
+        manifests = re.findall(r"(?m)^<!-- bong-v10-intents: (.*?) -->$", body)
+        revisions = re.findall(r"(?m)^<!-- bong-v10-spec-revision: ([0-9a-f]{64}) -->$", body)
+        try:
+            expected = json.loads(manifests[0]) if len(manifests) == 1 else None
+        except ValueError:
+            expected = None
+        if (not isinstance(expected, list) or not expected
+                or any(not isinstance(ref, str) or not re.fullmatch(r"[A-Za-z0-9._-]+", ref) for ref in expected)
+                or len(expected) != len(set(expected)) or len(revisions) != 1):
+            return "The v10 parent manifest or revision is incomplete."
+        found = []
+        for child in children:
+            markers = re.findall(r"(?m)^<!-- bong-v10-assignment: ([A-Za-z0-9._-]+) -->$", _masked_issue_body(child))
+            if len(markers) != 1:
+                return "A child has no unique v10 assignment identity."
+            found.extend(markers)
+        return "" if sorted(found) == sorted(expected) else "Children differ from the approved v10 manifest."
     identities = re.findall(r"(?m)^<!-- bong-publication: ([0-9a-f]{32}):parent -->$", body)
     manifests = re.findall(r"(?m)^<!-- bong-expected-tickets: (.*?) -->$", body)
     is_v2 = bool(re.search(r"(?m)^Bong plan format:\s*2\s*$", body) or "<!-- bong-approved-revision:" in body)
@@ -1412,18 +1656,22 @@ def active_reservations(
 def compute_ready_wave(
     all_issues: list[dict[str, Any]],
     parent_id: int,
-    max_workers: int = 3,
+    max_workers: int = 1,
     lookup: BlockerLookup | None = None,
     full: bool = False,
     claims: dict[str, Any] | None = None,
+    complete: bool = False,
 ) -> dict[str, Any]:
     """Compute maximal conflict-free parallel wave for a parent spec issue.
 
     lookup fetches a blocker that is not among all_issues; a blocker it cannot find counts as open.
     """
     by_num: dict[int, dict[str, Any] | None] = {_issue_num(iss): iss for iss in all_issues}
+    blocker_cache: dict[int, dict[str, Any] | None] = {}
+    parent_issue = by_num.get(parent_id)
+    project = parent_issue.get("project") if isinstance(parent_issue, dict) else None
     children = [iss for iss in all_issues if _extract_parent_from_issue(iss) == parent_id]
-    publication_problem = _publication_problem(by_num.get(parent_id), children)
+    publication_problem = _publication_problem(parent_issue, children)
     open_children = [iss for iss in children if _issue_state(iss) != "closed"]
 
     needs_human: list[dict[str, Any]] = []
@@ -1435,10 +1683,31 @@ def compute_ready_wave(
     waiting_on_blockers: list[dict[str, Any]] = []
     ready_candidates: list[dict[str, Any]] = []
     unresolved: set[int] = set()
+    incomplete_detail = False
 
-    for iss in sorted(open_children, key=_issue_num):
+    for listed in sorted(open_children, key=_issue_num):
+        number = _issue_num(listed)
+        try:
+            iss = lookup(number) if lookup is not None else listed
+            if (not isinstance(iss, dict) or _issue_num(iss) != number or _issue_state(iss) == "closed"
+                    or _extract_parent_from_issue(iss) != parent_id):
+                raise ValueError("issue detail is missing, closed or moved")
+            if project is not None and iss.get("project") != project:
+                raise ValueError("issue detail belongs to another project")
+            if listed.get("revision") is not None and iss.get("revision") != listed["revision"]:
+                raise ValueError("issue detail changed since the inventory")
+            if iss.get("_bong_blockers_complete") is not True or ("blockedBy" not in iss and "blocked_by" not in iss):
+                raise ValueError("provider detail did not establish native blocker completeness")
+            if iss.get("_bong_external_blockers") or iss.get("_bong_blocker_error"):
+                raise ValueError("external or unreadable native blockers")
+            bong_contract.validate_labels(_extract_labels(iss))
+            entry = _wave_entry(iss, full)
+            by_num[number] = iss
+        except (RuntimeError, ValueError, OSError, KeyError, TypeError) as exc:
+            incomplete_detail = True
+            not_ready.append({"number": number, "reason": f"detail unavailable or invalid: {exc}"})
+            continue
         labels = _extract_labels(iss)
-        entry = _wave_entry(iss, full)
 
         states = labels.intersection(TICKET_STATE_LABELS)
         if "needs-grilling" in labels or "needs-triage" in labels:
@@ -1463,7 +1732,13 @@ def compute_ready_wave(
         open_blockers = []
         human_blockers = []
         for b_num in entry["blockers"]:
-            b_iss = _blocker_issue(b_num, by_num, lookup)
+            try:
+                b_iss = _blocker_issue(b_num, blocker_cache, lookup)
+                if b_iss is not None and (_issue_num(b_iss) != b_num or _issue_state(b_iss) not in {"open", "closed"}
+                                          or (project is not None and b_iss.get("project") != project)):
+                    b_iss = None
+            except (ValueError, RuntimeError, OSError, KeyError, TypeError):
+                b_iss = None
             if b_iss is None:
                 unresolved.add(b_num)
             if b_iss is None or _issue_state(b_iss) != "closed":
@@ -1486,6 +1761,13 @@ def compute_ready_wave(
         else:
             ready_candidates.append(entry)
 
+    if complete is not True or publication_problem or incomplete_detail:
+        reason = (publication_problem or ("complete refreshed issue details are required" if incomplete_detail
+                                         else "complete paginated issue inventory is required"))
+        not_ready.extend({**item, "reason": reason}
+                         for item in ready_candidates + needs_human)
+        ready_candidates = []
+        needs_human = []
     wave: list[dict[str, Any]] = []
     deferred_conflicts: list[dict[str, Any]] = []
     deferred_capacity: list[dict[str, Any]] = []
@@ -1494,6 +1776,7 @@ def compute_ready_wave(
     active = active_reservations(all_issues, claims or {}, lookup)
     active_touches = [item["touches"] for item in active.values()]
     active_workers = sum(item["working"] for item in active.values())
+    max_workers = min(max_workers, 1)
 
     for cand in ready_candidates:
         conflicts_with_active = str(cand["number"]) in active or any(paths_conflict(cand["touches"], t) for t in active_touches)
@@ -1509,7 +1792,7 @@ def compute_ready_wave(
 
     return {
         "parent": parent_id,
-        "all_children_closed": len(children) > 0 and len(open_children) == 0 and not publication_problem,
+        "all_children_closed": complete is True and len(children) > 0 and len(open_children) == 0 and not publication_problem,
         "publication_problem": publication_problem,
         "total_children": len(children),
         "open_children": len(open_children),
@@ -1529,6 +1812,82 @@ def compute_ready_wave(
     }
 
 
+def collect_provider_snapshot(adapter: Any, *, expected_scope: tuple[str, str] | None = None) -> list[dict[str, Any]]:
+    """Read every page and every blocker detail from a trusted provider adapter.
+
+    The adapter must bind its scope to one canonical project and attest that
+    both open and closed issues are included. Pages carry an explicit cursor
+    and terminal completeness; omission, loops and failed details hold use.
+    """
+    scope = adapter.snapshot_scope()
+    if (not isinstance(scope, dict) or not isinstance(scope.get("project"), str) or not scope["project"].strip()
+            or scope.get("states") != "all"
+            or scope.get("platform") not in {"github", "gitea", "gitlab"}):
+        raise ValueError("canonical project and complete state scope required")
+    if expected_scope is not None and (scope["platform"], scope["project"]) != expected_scope:
+        raise ValueError("provider scope differs from the locked project")
+
+    def pages(fetch: Callable[[Any], dict[str, Any]]) -> list[dict[str, Any]]:
+        cursor: Any = None
+        seen: set[str] = set()
+        items: list[dict[str, Any]] = []
+        while True:
+            page = fetch(cursor)
+            if not isinstance(page, dict) or not isinstance(page.get("items"), list):
+                raise ValueError("invalid provider page")
+            if any(not isinstance(item, dict) for item in page["items"]):
+                raise ValueError("invalid provider page item")
+            items.extend(page["items"])
+            following = page.get("next")
+            if following is None:
+                if page.get("complete") is not True:
+                    raise ValueError("provider did not prove page completeness")
+                return items
+            if not isinstance(following, str) or not following or following in seen or page.get("complete") is True:
+                raise ValueError("invalid or repeated provider cursor")
+            seen.add(following)
+            cursor = following
+
+    listed = pages(adapter.issues_page)
+    out = []
+    numbers: set[int] = set()
+    for item in listed:
+        number = _issue_num(item)
+        if number < 1 or number in numbers:
+            raise ValueError("duplicate or invalid issue identity")
+        numbers.add(number)
+        issue = adapter.issue_detail(number)
+        if (not isinstance(issue, dict) or _issue_num(issue) != number or issue.get("project") != scope["project"]
+                or not isinstance(issue.get("revision"), str) or not issue["revision"].strip()
+                or _issue_state(issue) not in {"open", "closed"} or "labels" not in issue
+                or not isinstance(issue.get("title"), str)
+                or not isinstance(issue.get("body", issue.get("description")), str)):
+            raise ValueError("incomplete issue detail")
+        if item.get("revision") is not None and item["revision"] != issue["revision"]:
+            raise ValueError("provider detail changed since the issue inventory")
+        blockers = pages(lambda cursor: adapter.blockers_page(number, cursor))
+        issue = dict(issue)
+        issue.pop("blockedBy", None)
+        issue.pop("blocked_by", None)
+        identities: set[tuple[str, int]] = set()
+        local, external = [], []
+        for blocker in blockers:
+            project = blocker.get("project")
+            if not isinstance(project, str) or not project:
+                raise ValueError("blocker project identity is missing")
+            identity = (project, _issue_num(blocker))
+            if identity[1] < 1 or identity in identities:
+                raise ValueError("invalid or duplicate blocker identity")
+            identities.add(identity)
+            (local if project == scope["project"] else external).append(blocker)
+        issue["blocked_by"] = local
+        issue["_bong_external_blockers"] = external
+        issue["_bong_blockers_complete"] = True
+        _extract_blockers_from_issue(issue)
+        out.append(issue)
+    return out
+
+
 def _collect_issue_pages(
     fetch_page: Callable[[int], list[dict[str, Any]]],
     limit: int | None,
@@ -1542,9 +1901,16 @@ def _collect_issue_pages(
     seen: dict[int, dict[str, Any]] = {}
     page = 1
     while limit is None or len(seen) < limit:
-        fresh = [iss for iss in fetch_page(page) if _issue_num(iss) not in seen]
-        if not fresh:
+        batch = fetch_page(page)
+        if not isinstance(batch, list):
+            raise ValueError("invalid provider page")
+        if not batch:
             break
+        if len({_issue_num(issue) for issue in batch}) != len(batch):
+            raise RuntimeError("duplicate issue on a page; completeness is unverified")
+        fresh = [iss for iss in batch if _issue_num(iss) not in seen]
+        if len(fresh) != len(batch):
+            raise RuntimeError("repeated page or issue; completeness is unverified")
         for iss in fresh:
             seen[_issue_num(iss)] = iss
         page += 1
@@ -1651,8 +2017,10 @@ def ticket_view(config: dict[str, Any], repo_root: Path, ticket_id: str) -> dict
                 if key not in seen:
                     seen.add(key)
                     fresh.append(link)
-            if not fresh:
+            if not batch:
                 break
+            if len(fresh) != len(batch):
+                raise ValueError("GitLab link pages repeated; blocker completeness is unverified")
             links.extend(fresh)
             page += 1
         local = []
@@ -1672,6 +2040,7 @@ def ticket_view(config: dict[str, Any], repo_root: Path, ticket_id: str) -> dict
                 external.append(link.get("web_url") or f"project {link.get('project_id')} issue {link.get('iid')}")
         issue["blocked_by"] = list(issue.get("blocked_by") or []) + local
         issue["_bong_external_blockers"] = external
+        issue["_bong_blockers_complete"] = True
     return issue
 
 
@@ -1760,22 +2129,38 @@ def build_label_edit_cmd(
     return cmd
 
 
-def ticket_label(
-    config: dict[str, Any],
-    repo_root: Path,
-    ticket_id: str,
-    add_labels: list[str],
-    remove_labels: list[str],
-) -> dict[str, Any]:
-    """Add or remove labels on an issue."""
-    verify_remote_lock(config, repo_root)
-    platform, cli, repo, _ = get_remote_spec(config)
-    tid = ticket_id.lstrip("#")
-    if not add_labels and not remove_labels:
-        raise ValueError("Provide at least one --add or --remove label.")
+def label_edit_request(ticket_id: str, add: list[str], remove: list[str], before_labels: list[str] | None,
+                       expected_revision: str) -> dict[str, Any]:
+    tid = int(validate_id(ticket_id))
+    if (not isinstance(before_labels, list) or not all(isinstance(v, str) and v.strip() for v in before_labels)
+            or not isinstance(expected_revision, str) or not expected_revision.strip()):
+        raise ValueError("prior labels and revision are required")
+    if (not add and not remove) or any(not isinstance(v, str) or not v.strip() for v in add + remove):
+        raise ValueError("provide nonempty label changes")
+    if len(set(before_labels)) != len(before_labels) or set(add) & set(remove):
+        raise ValueError("duplicate or contradictory label changes")
+    desired = (set(before_labels) | set(add)) - set(remove)
+    bong_contract.validate_labels(desired)
+    return {"ticket": tid, "add": sorted(set(add)), "remove": sorted(set(remove)),
+            "before_labels": sorted(before_labels), "expected_revision": expected_revision}
 
-    run_cmd(build_label_edit_cmd(platform, cli, repo, tid, add_labels, remove_labels), cwd=repo_root)
-    return {"ticket": int(tid), "added": add_labels, "removed": remove_labels}
+
+def ticket_label(config: dict[str, Any], repo_root: Path, ticket_id: str, add: list[str], remove: list[str], *,
+                 authority: Authority | None = None, tracker: Any = None, parent: str = "",
+                 operation_id: str = "", grant_id: str = "", before_labels: list[str] | None = None,
+                 expected_revision: str = "") -> dict[str, Any]:
+    """Apply an exact, separately authorized label edit."""
+    authority = _managed_inputs(authority, tracker, repo_root)
+    payload = label_edit_request(ticket_id, add, remove, before_labels, expected_revision)
+    desired = (set(payload["before_labels"]) | set(payload["add"])) - set(payload["remove"])
+    def fresh() -> None:
+        issue = _current_issue(tracker, payload["ticket"], parent, expected_revision)
+        if _extract_labels(issue) != set(payload["before_labels"]):
+            raise ValueError("issue labels changed since approval")
+    def matches(obj: dict[str, Any]) -> bool:
+        return _issue_num(obj) == payload["ticket"] and _extract_labels(obj) == desired
+    _authorized_effect(authority, tracker, parent, operation_id, grant_id, "edit-labels", payload, matches, fresh)
+    return {"ticket": payload["ticket"], "edited": True, "operation_id": operation_id}
 
 
 def ticket_state(
@@ -1857,67 +2242,62 @@ def build_issue_edit_cmd(
     return cmd, stdin_text
 
 
-def ticket_edit(
-    config: dict[str, Any],
-    repo_root: Path,
-    ticket_id: str,
-    title: str | None = None,
-    body_text: str | None = None,
-) -> dict[str, Any]:
-    """Update an issue's title and/or body on the locked tracker."""
-    tid = validate_id(ticket_id)
+def issue_edit_request(ticket_id: str, title: str | None, body_text: str | None,
+                       expected_revision: str) -> dict[str, Any]:
+    tid = int(validate_id(ticket_id))
     if title is None and body_text is None:
-        raise ValueError("Provide --title, --body, or --body-file.")
-    if title is not None and not title.strip():
-        raise ValueError("--title must not be empty.")
-    verify_remote_lock(config, repo_root)
-    platform, cli, repo, _ = get_remote_spec(config)
-    if body_text is not None:
-        old = _masked_issue_body(ticket_view(config, repo_root, tid))
-        managed = re.findall(r"(?m)^<!-- bong-(?:publication|expected-tickets|approved-revision): .*? -->$", old)
-        incoming = re.findall(r"(?m)^<!-- bong-(?:publication|expected-tickets|approved-revision): .*? -->$", "\n".join(_masked_lines(body_text.splitlines())))
-        restored = (len(managed) == 1 and re.fullmatch(r"<!-- bong-publication: [0-9a-f]{32}:parent -->", managed[0])
-                    and len(incoming) == 2 and incoming[0] == managed[0]
-                    and incoming[1].startswith("<!-- bong-expected-tickets: "))
-        if restored:
-            try:
-                ids = json.loads(incoming[1][len("<!-- bong-expected-tickets: "):-4])
-            except ValueError:
-                ids = None
-            if not isinstance(ids, list) or not ids or any(not isinstance(t, str) or t == "parent" or not re.fullmatch(r"[A-Za-z0-9._-]+", t) for t in ids) or len(set(ids)) != len(ids):
-                raise ValueError("The restored parent manifest must contain the approved nonempty list of unique ticket IDs.")
-        restored_child = (not managed and len(incoming) == 1 and
-                          re.fullmatch(r"<!-- bong-publication: [0-9a-f]{32}:(?!parent -->)[A-Za-z0-9._-]+ -->", incoming[0]))
-        if incoming and incoming != managed and not restored and not restored_child:
-            raise ValueError("Publication identity and manifest are managed metadata; preserve the existing markers when editing.")
-        if managed and not incoming:
-            body_text = "\n".join(managed) + "\n\n" + body_text
-    cmd, stdin_text = build_issue_edit_cmd(platform, cli, repo, tid, title=title, body_text=body_text)
-    run_cmd(cmd, cwd=repo_root, input_text=stdin_text)
-    return {"ticket": int(tid), "edited": True}
+        raise ValueError("provide a title or body")
+    if title is not None and (not isinstance(title, str) or not title.strip()):
+        raise ValueError("title must not be empty")
+    if body_text is not None and not isinstance(body_text, str):
+        raise ValueError("body must be text")
+    if not isinstance(expected_revision, str) or not expected_revision.strip():
+        raise ValueError("current issue revision required")
+    return {"ticket": tid, "title": title, "body": body_text, "expected_revision": expected_revision}
 
 
-def ticket_comment(config: dict[str, Any], repo_root: Path, ticket_id: str, body_text: str) -> dict[str, Any]:
-    """Post a comment to an issue."""
-    verify_remote_lock(config, repo_root)
-    platform, cli, repo, _ = get_remote_spec(config)
-    tid = ticket_id.lstrip("#")
-    if platform == "github":
-        cmd = [cli, "issue", "comment", tid, "--body-file", "-"]
-        if repo:
-            cmd.extend(["-R", repo])
-        run_cmd(cmd, cwd=repo_root, input_text=body_text)
-    elif platform == "gitea":
-        cmd = [cli, "issue", "comment", tid, "--no-input", "--body-file", "-"]
-        if repo:
-            cmd.extend(["-R", repo])
-        run_cmd(cmd, cwd=repo_root, input_text=body_text)
-    else:
-        cmd = [cli, "issue", "note", tid, "--message", body_text]
-        if repo:
-            cmd.extend(["-R", repo])
-        run_cmd(cmd, cwd=repo_root)
-    return {"ticket": int(tid), "commented": True}
+def ticket_edit(config: dict[str, Any], repo_root: Path, ticket_id: str, title: str | None = None,
+                body_text: str | None = None, *, authority: Authority | None = None, tracker: Any = None,
+                parent: str = "", operation_id: str = "", grant_id: str = "",
+                expected_revision: str = "") -> dict[str, Any]:
+    """Edit an issue only at the approved current revision."""
+    authority = _managed_inputs(authority, tracker, repo_root)
+    payload = issue_edit_request(ticket_id, title, body_text, expected_revision)
+    def fresh() -> None:
+        issue = _current_issue(tracker, payload["ticket"], parent, expected_revision)
+        if body_text is not None:
+            pattern = r"(?m)^<!-- bong-(?:operation|publication|expected-tickets|approved-revision|v10-assignment|v10-intents|v10-spec-revision): .*? -->$"
+            old = re.findall(pattern, _masked_issue_body(issue))
+            new = re.findall(pattern, "\n".join(_masked_lines(body_text.splitlines())))
+            if old != new:
+                raise ValueError("managed publication markers must be preserved")
+    def matches(obj: dict[str, Any]) -> bool:
+        return (_issue_num(obj) == payload["ticket"] and (title is None or obj.get("title") == title)
+                and (body_text is None or obj.get("body", obj.get("description")) == body_text))
+    _authorized_effect(authority, tracker, parent, operation_id, grant_id, "edit-issue", payload, matches, fresh)
+    return {"ticket": payload["ticket"], "edited": True, "operation_id": operation_id}
+
+
+def comment_request(ticket_id: str, body_text: str, operation_id: str) -> dict[str, Any]:
+    if not isinstance(body_text, str) or not body_text.strip():
+        raise ValueError("comment must not be empty")
+    if not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", operation_id or ""):
+        raise ValueError("invalid operation ID")
+    if re.search(r"(?m)^<!-- bong-operation:", "\n".join(_masked_lines(body_text.splitlines()))):
+        raise ValueError("comment contains reserved operation metadata")
+    return {"ticket": int(validate_id(ticket_id)), "body": body_text.rstrip() + f"\n\n<!-- bong-operation: {operation_id} -->\n"}
+
+
+def ticket_comment(config: dict[str, Any], repo_root: Path, ticket_id: str, body_text: str, *,
+                   authority: Authority | None = None, tracker: Any = None, parent: str = "",
+                   operation_id: str = "", grant_id: str = "") -> dict[str, Any]:
+    """Post one comment with a stable operation marker and verified readback."""
+    authority = _managed_inputs(authority, tracker, repo_root)
+    payload = comment_request(ticket_id, body_text, operation_id)
+    def matches(obj: dict[str, Any]) -> bool:
+        return obj.get("ticket") == payload["ticket"] and obj.get("body") == payload["body"]
+    _authorized_effect(authority, tracker, parent, operation_id, grant_id, "comment", payload, matches)
+    return {"ticket": payload["ticket"], "commented": True, "operation_id": operation_id}
 
 
 class EvidenceError(ValueError):
@@ -1960,15 +2340,14 @@ def require_ticket_decision(
 ) -> None:
     """Raise DecisionRequiredError unless decision <key>-<tid> is approved for the live ticket's revision.
 
-    The decision is looked up under any spec, as bong_herdr._approved does. The refusal names the spec to open it
-    under: the ticket's parent, or the ticket's own number when it has none.
+    The decision belongs to this ticket's parent, or the ticket's own number when it has none.
     """
-    from bong_herdr import _approved
+    from bong_runtime import _approved
 
     key, revision = f"{kind[0]}-{tid}", ticket_revision(kind[1], tid, issue)
-    if _approved(load_state(state_path, repo_root), key, revision):
-        return
     parent = _extract_parent_from_issue(issue) or int(tid)
+    if _approved(load_state(state_path, repo_root), key, revision, scope=str(parent)):
+        return
     problem = (
         f"{command} needs the user's recorded approval for ticket #{tid} as it reads now. Open decision {key} "
         f"revision {revision} under spec #{parent} with decision-open, ask the user and record the answer; "
@@ -2059,21 +2438,6 @@ def _check_ticket_evidence(
     if spec is not None and not _in_spec_branch(repo_root, head, spec):
         raise EvidenceError(tid, [f"ticket branch bong/ticket-{tid} is not merged into {spec}; run land-ticket"])
     return head
-
-
-def _clear_state_labels(config: dict[str, Any], repo_root: Path, tid: str) -> dict[str, str]:
-    """Remove every workflow state label and needs-triage from a closed issue in one edit, and report the outcome.
-
-    The ticket is already closed when this runs, so a failed edit is reported ("labels": "failed") and not raised.
-    The caller has already verified the remote lock.
-    """
-    platform, cli, repo, _ = get_remote_spec(config)
-    cmd = build_label_edit_cmd(platform, cli, repo, tid, [], [*TICKET_STATE_LABELS, "needs-triage"])
-    try:
-        run_cmd(cmd, cwd=repo_root)
-    except (RuntimeError, OSError) as exc:
-        return {"labels": "failed", "labels_error": str(exc)}
-    return {"labels": "cleared"}
 
 
 def _open_prototype_dependents(
@@ -2270,107 +2634,175 @@ def _require_prototype_approval(repo_root: Path, state_path: str, tid: str, issu
                                     {"parent": parent, "key": key, "revision": revision, "question": question})
 
 
-def ticket_close(
-    config: dict[str, Any],
-    repo_root: Path,
-    ticket_id: str,
-    verified: bool,
-    comment_text: str = "",
-    no_evidence: str | None = None,
-    parent: str | int | None = None,
-    approved_design: str | None = None,
-    config_path: str = DEFAULT_CONFIG_PATH,
-    state_path: str = DEFAULT_STATE_PATH,
-) -> dict[str, Any]:
-    """Close an issue ONLY when --verified is asserted and its evidence passes, or no_evidence gives a reason.
+def _verified_build(authority: Authority, tracker: Any, parent: str, acceptance: dict[str, str],
+                    verify_observation: Callable[[str, dict[str, Any]], bool], operation_id: str) -> dict[str, Any]:
+    """Recheck a protected acceptance receipt against current scope and observations."""
+    import bong_acceptance
+    from bong_authority import intent_set_fingerprint
 
-    parent is the spec whose branch must contain the ticket head. Only close_wave passes it, and it has already
-    checked that the issue names that parent (bong_flow._not_closable); without it, the issue's parent is read.
+    if (not isinstance(acceptance, dict) or set(acceptance) != {"ticket", "attempt", "event_id"}
+            or any(not isinstance(value, str) or not value.strip() for value in acceptance.values())):
+        raise ValueError("protected acceptance receipt reference is required")
+    project = authority.project_id
+    generation = authority.owner_generation()
+    authority.require_owner(generation)
+    authority.require_no_pending_effects(project, generation, except_operation=(parent, operation_id))
+    receipt = authority.load_event(project, parent, acceptance["ticket"], acceptance["attempt"], acceptance["event_id"])
+    payload = receipt.get("payload") if isinstance(receipt, dict) else None
+    if not isinstance(payload, dict) or payload.get("kind") != "build-acceptance" or payload.get("parent") != parent:
+        raise ValueError("protected build acceptance receipt is missing")
+    manifest = authority.load_parent_intents(project, parent)
+    approved_set = {ref: {"content": item["content"], "fingerprint": item["fingerprint"]}
+                    for ref, item in manifest.items()}
+    conditions = sorted(condition["id"] for item in manifest.values() for condition in item["content"].get("criteria", []))
+    if not conditions or len(conditions) != len(set(conditions)) or payload.get("conditions") != conditions:
+        raise ValueError("acceptance conditions differ from the approved plan")
+    bindings = payload.get("bindings")
+    if (not isinstance(bindings, list) or not bindings or any(not isinstance(item, dict) for item in bindings)
+            or len(bindings) != len(manifest)
+            or {item.get("ticket") for item in bindings} != {item.get("ticket_id") for item in manifest.values()}):
+        raise ValueError("acceptance does not cover every bound assignment")
+    implementation = [item for item in bindings if "attempt" in item]
+    if (not implementation or implementation[0].get("ticket") != acceptance["ticket"]
+            or implementation[0].get("attempt") != acceptance["attempt"]):
+        raise ValueError("acceptance anchor does not match the protected receipt")
+    policy = authority.load_policy(project)
+    if not isinstance(policy, dict):
+        raise ValueError("current protected policy is required")
+    reviewed = {}
+    for binding in bindings:
+        current_intent = authority.load_intent(project, parent, binding.get("ticket"))
+        if not isinstance(current_intent, dict):
+            raise ValueError("approved assignment is unavailable")
+        bong_acceptance._check_tracker(authority, tracker, parent, binding["ticket"], current_intent,
+                                       policy, verify_observation, allow_closed=True)
+        if "human_operation" in binding:
+            approved = authority.load_intent(project, parent, binding.get("ticket"))
+            operation = authority.load_operation(project, parent, binding["human_operation"])
+            observed = operation.get("payload") if isinstance(operation, dict) else None
+            if (not approved or not isinstance(observed, dict) or operation.get("kind") != "human-observation"
+                    or operation.get("state") != "completed" or operation.get("outcome") != "completed"
+                    or operation.get("proof") != {"kind": "human-observation", "observation": observed}
+                    or observed.get("ticket") != binding.get("ticket") or observed.get("parent") != parent
+                    or observed.get("scope_fingerprint") != approved["fingerprint"]
+                    or not callable(verify_observation) or verify_observation("human", observed) is not True):
+                raise ValueError("human decision or its current observation is missing")
+            continue
+        ticket, attempt = binding.get("ticket"), binding.get("attempt")
+        approved = authority.load_intent(project, parent, ticket)
+        reservation = authority.get_reservation(project, parent, ticket, attempt)
+        review = authority.load_event(project, parent, ticket, attempt, binding.get("review_event"))
+        if (not approved or not reservation or reservation.get("state") not in {"settled", "released"}
+                or reservation.get("phase") != "review" or reservation.get("fingerprint") != approved["fingerprint"]
+                or not review or review.get("payload", {}).get("kind") != "independent-review"):
+            raise ValueError("protected assignment or review is no longer current")
+        record = review["payload"].get("record")
+        current = payload.get("current")
+        if (not isinstance(record, dict) or not isinstance(current, dict)
+                or record.get("project") != project or record.get("parent") != parent
+                or record.get("assignment") != ticket or record.get("attempt") != attempt
+                or record.get("scope_fingerprint") != approved["fingerprint"]
+                or record.get("verdict") != "pass" or record.get("independent") is not True
+                or not record.get("reviewer") or record.get("reviewer") == record.get("implementer")
+                or any(record.get(key) != current.get(key) for key in ("spec_revision", "policy_revision", "rules_fingerprint"))
+                or record.get("head") in reviewed):
+            raise ValueError("protected component review is stale or inconsistent")
+        authority.require_delivery(project, parent, ticket, attempt, generation, record)
+        reviewed[record["head"]] = record
+    current = payload.get("current")
+    observation = tracker.current_build_context(parent)
+    if (not isinstance(current, dict) or current.get("project") != project or current.get("parent") != parent
+            or current.get("scope_fingerprint") != intent_set_fingerprint(approved_set)
+            or any(item["content"].get("spec_revision") != current.get("spec_revision") for item in manifest.values())
+            or not isinstance(policy, dict) or policy.get("revision") != current.get("policy_revision")
+            or policy.get("rules_fingerprint") != current.get("rules_fingerprint")
+            or not isinstance(observation, dict) or observation.get("complete") is not True
+            or observation.get("current") != current):
+        raise ValueError("accepted build, approved scope or policy is stale")
+    record = payload.get("record")
+    if not isinstance(record, dict) or not bong_acceptance.evaluate(record, current, conditions)["eligible"]:
+        raise ValueError("protected acceptance is no longer eligible")
+    if set(current.get("component_heads", [])) != set(reviewed) or any(
+            not isinstance(component, dict) or component.get("head") not in reviewed
+            or component.get("reviewer") != reviewed[component["head"]].get("reviewer")
+            or component.get("evidence") != reviewed[component["head"]].get("evidence")
+            for component in record.get("component_reviews", [])):
+        raise ValueError("accepted components differ from protected reviews")
+    witness = {key: payload[key] for key in ("parent", "bindings", "record", "current", "conditions")}
+    if not callable(verify_observation) or verify_observation("build", witness) is not True:
+        raise ValueError("current independent build observation is required")
+    return current
 
-    no_evidence on a prototype ticket rests on the approved design check. On any other ticket it needs the user's
-    approved decision human-<T> for the ticket's current revision (require_ticket_decision).
 
-    The close command runs first; a failed close leaves no label edit and no comment. Then one label edit removes
-    every workflow state label and needs-triage, and the closing comment goes last. A failed label edit is reported
-    in the result ("labels": "failed", with "labels_error") and not raised. A failed comment is reported in the
-    result ("comment": "failed") and not raised. The ticket is already closed by then, and a raise would make the
-    caller retry the close.
+def close_request(ticket_id: str, expected_revision: str, acceptance: dict[str, str]) -> dict[str, Any]:
+    if not isinstance(expected_revision, str) or not expected_revision.strip():
+        raise ValueError("current issue revision required")
+    return {"ticket": int(validate_id(ticket_id)), "expected_revision": expected_revision, "acceptance": dict(acceptance)}
+
+
+def ticket_close(config: dict[str, Any], repo_root: Path, ticket_id: str, verified: bool,
+                 comment_text: str = "", no_evidence: str | None = None, parent: str | int | None = None,
+                 approved_design: str | None = None, config_path: str = DEFAULT_CONFIG_PATH,
+                 state_path: str = DEFAULT_STATE_PATH, *, authority: Authority | None = None, tracker: Any = None,
+                 operation_id: str = "", grant_id: str = "", expected_revision: str = "",
+                 acceptance: dict[str, str] | None = None, verify_observation: Any = None) -> dict[str, Any]:
+    """Close a child only with protected exact-build acceptance and an effect grant.
+
+    Comments and label changes are separate operations, never implicit effects.
     """
-    if not verified:
-        raise ValueError("Refusing to close ticket without --verified flag after passing checks and bong-review.")
-    tid = validate_id(ticket_id)
-    reason = None
-    if no_evidence is not None:
-        reason = no_evidence.strip()
-        if not reason:
-            raise ValueError(f"--no-evidence needs a non-empty reason; got {no_evidence!r}.")
-    verify_remote_lock(config, repo_root)
-    platform, cli, repo, _ = get_remote_spec(config)
-    issue, read_error = _issue_or_error(config, repo_root, tid)
-    if issue is None:
-        raise EvidenceError(tid, [f"cannot read ticket #{tid}: {read_error}"])
-    if _is_parent_spec(issue):
-        raise EvidenceError(tid, [PARENT_SPEC_REFUSAL.format(number=tid)])
+    authority = _managed_inputs(authority, tracker, repo_root)
+    if not verified or comment_text or no_evidence is not None or approved_design is not None:
+        raise ValueError("close needs verified acceptance; comments and exceptions require separate decisions")
+    parent_id = validate_id(parent)
+    payload = close_request(ticket_id, expected_revision, acceptance or {})
+    def fresh() -> None:
+        _verified_build(authority, tracker, parent_id, payload["acceptance"], verify_observation, operation_id)
+        issue = _current_issue(tracker, payload["ticket"], parent_id, expected_revision)
+        if _issue_state(issue) != "open" or _is_parent_spec(issue) or payload["ticket"] == int(parent_id):
+            raise ValueError("only an open child may be closed")
+        if authority.load_intent(authority.project_id, parent_id, str(payload["ticket"])) is None:
+            raise ValueError("child is not in the current approved plan")
+    def matches(obj: dict[str, Any]) -> bool:
+        return _issue_num(obj) == payload["ticket"] and _issue_state(obj) == "closed"
+    def recheck() -> None:
+        _verified_build(authority, tracker, parent_id, payload["acceptance"], verify_observation, operation_id)
+    _authorized_effect(authority, tracker, parent_id, operation_id, grant_id, "close-issue", payload, matches, fresh, recheck)
+    return {"ticket": payload["ticket"], "closed": True, "verified": True, "operation_id": operation_id}
 
-    design = None
-    if "prototype" in _extract_labels(issue):
-        try:
-            design = _verify_prototype_design(config, repo_root, tid, issue, approved_design, config_path)
-            _require_prototype_approval(repo_root, state_path, tid, issue, approved_design, design["blob"])
-        except EvidenceError:
-            raise
-        except (RuntimeError, ValueError, OSError) as exc:
-            raise EvidenceError(tid, [f"Cannot verify approved design: {exc}"]) from exc
-    elif approved_design is not None:
-        raise EvidenceError(tid, ["--approved-design only applies to prototype tickets."])
-    elif reason is not None:
-        # Outside the prototype gate, only the user can say a ticket is done without evidence.
-        # The question carries no tracker text: it is passed on a command line and shown to the user as is.
-        question = (
-            f"Close ticket #{tid}, as ticket-view {tid} --full shows it, as verified without evidence files? "
-            "Approve only if its work is done and checked another way: a human step, a duplicate, a fix in "
-            "another commit, or a landed merge whose evidence is missing."
-        )
-        require_ticket_decision(
-            repo_root, state_path, tid, issue, CLOSE_DECISION, question, "ticket-close --no-evidence"
-        )
 
-    if reason is None:
-        evidence: dict[str, Any] = {
-            "evidence": "checked",
-            "head_sha": _check_ticket_evidence(config, repo_root, tid, parent, issue, read_error),
-        }
-    else:
-        evidence = {"evidence": "skipped"}
+def proposal_request(parent: str, proposal: dict[str, Any], acceptance: dict[str, str], operation_id: str) -> dict[str, Any]:
+    if not isinstance(proposal, dict) or set(proposal) != {"head", "base", "destination", "title", "body", "draft"}:
+        raise ValueError("complete proposal details are required")
+    if (any(not isinstance(proposal[key], str) or not proposal[key].strip() for key in ("head", "base", "destination", "title", "body"))
+            or type(proposal["draft"]) is not bool or not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", operation_id or "")):
+        raise ValueError("invalid proposal details or operation identity")
+    return {"parent": int(validate_id(parent)), **proposal,
+            "body": proposal["body"].rstrip() + f"\n\n<!-- bong-operation: {operation_id} -->\n",
+            "acceptance": dict(acceptance)}
 
-    if platform == "github":
-        cmd = [cli, "issue", "close", tid]
-    elif platform == "gitea":
-        cmd = [cli, "issue", "close", tid, "--no-input"]
-    else:
-        cmd = [cli, "issue", "close", tid]
-    if repo:
-        cmd.extend(["-R", repo])
-    run_cmd(cmd, cwd=repo_root)
 
-    result: dict[str, Any] = {"ticket": int(tid), "closed": True, "verified": True, **evidence}
-    result.update(_clear_state_labels(config, repo_root, tid))
-    lines = [comment_text] if comment_text else []
-    if reason is not None:
-        lines.append(f"Closed without evidence files: {reason}")
-    if design is not None:
-        result["prototype_design"] = design
-        refs = ", ".join(design["refs"])
-        worktrees = f" and {len(design['worktrees'])} checked-out worktree(s)" if design["worktrees"] else ""
-        lines.append(f"Verified approved docs/design.md (blob {design['blob']}) on {refs}{worktrees}.")
-    body = "\n".join(lines)
-    if not body:
-        return {**result, "comment": "none"}
-    try:
-        ticket_comment(config, repo_root, tid, body)
-    except Exception as exc:
-        return {**result, "comment": "failed", "comment_error": str(exc)}
-    return {**result, "comment": "posted"}
+def publish_accepted_proposal(authority: Authority, tracker: Any, parent: str, proposal: dict[str, Any],
+                              acceptance: dict[str, str], verify_observation: Any,
+                              operation_id: str, grant_id: str) -> dict[str, Any]:
+    """Open one separately authorized proposal; never merge or retry an uncertain submission."""
+    if not isinstance(authority, Authority) or tracker is None:
+        raise RuntimeError("protected authority and trusted tracker adapter required")
+    parent = validate_id(parent)
+    payload = proposal_request(parent, proposal, acceptance, operation_id)
+    def fresh() -> None:
+        current = _verified_build(authority, tracker, parent, acceptance, verify_observation, operation_id)
+        if any(payload[key] != current.get(key) for key in ("head", "base", "destination")):
+            raise ValueError("proposal does not target the accepted exact build")
+        ready = tracker.publication_readiness(parent)
+        if (not isinstance(ready, dict) or ready.get("complete") is not True or ready.get("ready") is not True
+                or ready.get("head") != payload["head"] or ready.get("base") != payload["base"]
+                or ready.get("destination") != payload["destination"]):
+            raise ValueError("current complete publication readiness is required")
+    def matches(obj: dict[str, Any]) -> bool:
+        return (all(obj.get(key) == payload[key] for key in ("parent", "head", "base", "destination", "title", "body", "draft"))
+                and isinstance(obj.get("url"), str) and bool(obj["url"]))
+    obj = _authorized_effect(authority, tracker, parent, operation_id, grant_id, "create-proposal", payload, matches, fresh, fresh)
+    return {"status": "ok", "parent": parent, "url": obj["url"], "operation_id": operation_id}
 
 
 def build_pr_create_cmd(
@@ -2465,35 +2897,6 @@ def _last_url(stdout: str) -> str:
     return urls[-1] if urls else ""
 
 
-def _create_pr(
-    platform: str,
-    cli: str,
-    repo: str,
-    base: str,
-    head: str,
-    title: str,
-    body: str,
-    draft: bool,
-    repo_root: Path,
-) -> tuple[str, str]:
-    """Open the request. Return (pr, url): pr is the URL, "exists" when it was already open, or "created" when no URL was printed."""
-    with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".md", delete=False) as handle:
-        handle.write(body)
-        body_path = handle.name
-    try:
-        cmd = build_pr_create_cmd(platform, cli, repo, base, head, title, body_path, body, draft)
-        proc = run_cmd(cmd, cwd=repo_root, check=False)
-    finally:
-        Path(body_path).unlink(missing_ok=True)
-    if proc.returncode != 0:
-        if "already exists" in f"{proc.stdout or ''}\n{proc.stderr or ''}".lower():
-            return "exists", ""
-        detail = error_detail(proc)
-        raise RuntimeError(f"Pull request create failed ({proc.returncode}): {' '.join(cmd)}\n{detail}")
-    url = _last_url(proc.stdout or "")
-    return (url or "created"), url
-
-
 def _finish_comment(branch: str, pr: str, url: str) -> str:
     if pr == "skipped":
         return f"Spec branch {branch} pushed; no pull request opened (--no-pr)."
@@ -2527,15 +2930,9 @@ def finish_spec(
     state_path: str = DEFAULT_STATE_PATH,
     config_path: str = DEFAULT_CONFIG_PATH,
 ) -> dict[str, Any]:
-    """Push bong/spec-<parent> and open a pull request into remote.branch; the parent gets awaiting-merge and stays open.
-
-    Nothing here closes the parent. The merge of the pull request closes it through the body's "Closes #<parent>".
-    A refusal (an open child, no commits ahead of the base, or missing publication approval) pushes nothing.
-    Pass approval=<revision> matching a recorded approved publish decision, or no_approval=True for manual CLI runs.
-    dry_run runs only the read-only steps. The parent gets a comment only when this run opened the pull request
-    (with no_pr, when the parent did not yet carry awaiting-merge), so a rerun posts nothing new; the result's
-    "comment" says "posted" or "skipped".
-    """
+    """Preview final publication; live publication uses the protected proposal API."""
+    if not dry_run:
+        return {"status": "refused", "reason": "Publication requires protected exact-build acceptance and an authorized operation."}
     if approval is not None and no_approval:
         raise ValueError("Cannot combine --approval with --no-approval.")
     parent = validate_id(parent_id)
@@ -2615,56 +3012,6 @@ def finish_spec(
             dry_out["warnings"] = warnings
         return dry_out
 
-    if not no_approval:
-        from bong_flow import current_decision
-
-        state = load_json(resolve_repo_path(state_path, repo_root), default={})
-        if not isinstance(state, dict):
-            raise ValueError("Publication decision state must be a JSON object.")
-        decision = current_decision(state, int(parent), approval_details["key"])
-        revision = approval_details["revision"]
-        if (
-            approval is None
-            or decision is None
-            or decision["answer"] != "approve"
-            or decision["revision"] != revision
-            or decision["question"] != approval_details["question"]
-            or approval != revision
-        ):
-            return {
-                "status": "refused",
-                "reason": "Publication approval is missing, rejected, pending or stale; rerun finish-spec --dry-run (or pass --no-approval for manual runs).",
-                "approval": approval_details,
-            }
-    run_cmd(pinned_push, cwd=repo_root)
-    if _ref_exists(repo_root, f"refs/remotes/origin/{branch}") and _ref_exists(repo_root, branch_ref):
-        run_cmd(["git", "branch", f"--set-upstream-to=origin/{branch}", branch], cwd=repo_root)
-    pr, url = "skipped", ""
-    if no_pr:
-        # Read the labels before the label step adds awaiting-merge, or every run would look already labelled.
-        announce = FINISH_SPEC_LABEL not in _extract_labels(ticket_view(config, repo_root, parent))
-    else:
-        pr, url = _create_pr(platform, cli, repo, base, branch, pr_title, body, draft, repo_root)
-        announce = pr != "exists"
-    ticket_label(config, repo_root, parent, [FINISH_SPEC_LABEL], [])
-    if announce:
-        ticket_comment(config, repo_root, parent, _finish_comment(branch, pr, url))
-    out: dict[str, Any] = {
-        "status": "ok",
-        "parent": parent,
-        "branch": branch,
-        "base": base,
-        "pushed": True,
-        "head_sha": head,
-        "pr": pr,
-        "label": FINISH_SPEC_LABEL,
-        "comment": "posted" if announce else "skipped",
-    }
-    if warnings:
-        out["warnings"] = warnings
-    return out
-
-
 def _max_workers_arg(text: str) -> int:
     """argparse type for --max-workers: an integer of at least 1."""
     try:
@@ -2684,19 +3031,19 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     sub.add_parser("verify", help="Verify git origin remote lock and tracker CLI authentication")
-    sub.add_parser("ensure-labels", help="Create or update standard bong-skills labels")
+    sub.add_parser("ensure-labels", help="Standard labels require a protected host and per-label grants")
 
-    p_pub = sub.add_parser("publish-plan", help="Publish a spec plan markdown file as parent + child issues")
+    p_pub = sub.add_parser("publish-plan", help="Preview a plan; publishing requires a protected host")
     p_pub.add_argument("plan_path", help="Path to docs/plans/YYYY-MM-DD-topic.md")
     p_pub.add_argument("--dry-run", action="store_true", help="Print commands without creating issues")
-    p_pub.add_argument("--no-lint", action="store_true", help="Skip the plan lint that stops publishing on errors")
+    p_pub.add_argument("--no-lint", action="store_true", help="Skip lint for a legacy-format preview")
     p_pub.add_argument("--approved-revision", help="Exact revision explicitly approved for a format 2 plan")
 
     p_lint = sub.add_parser("lint-plan", help="Check a spec plan markdown file for publish errors; runs no tracker command")
     p_lint.add_argument("plan_path", help="Path to docs/plans/YYYY-MM-DD-topic.md")
     p_lint.add_argument("--strict", action="store_true", help="Require the current plan format")
 
-    p_wave = sub.add_parser("ready-wave", help="Compute next conflict-free parallel ticket wave for a parent spec")
+    p_wave = sub.add_parser("ready-wave", help="Inspect readiness; incomplete provider inventory holds dispatch")
     p_wave.add_argument("--parent", type=int, required=True, help="Parent spec issue number")
     p_wave.add_argument("--max-workers", type=_max_workers_arg, default=None, help="Override runtime.max_parallel_workers")
     p_wave.add_argument("--full", action="store_true", help="Add each ticket's blocked_by and body")
@@ -2710,25 +3057,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_view.add_argument("ticket_id", help="Issue number")
     p_view.add_argument("--full", action="store_true", help="Output the full issue with body and comments")
 
-    p_lbl = sub.add_parser("ticket-label", help="Add/remove labels on an issue")
+    p_lbl = sub.add_parser("ticket-label", help="Label edits require a protected host and effect grant")
     p_lbl.add_argument("ticket_id", help="Issue number")
     p_lbl.add_argument("--add", nargs="*", default=[], help="Labels to add")
     p_lbl.add_argument("--remove", nargs="*", default=[], help="Labels to remove")
 
-    p_state = sub.add_parser("ticket-state", help="Set one workflow state label and remove the other state labels")
+    p_state = sub.add_parser("ticket-state", help="Workflow state edits require a protected host and effect grant")
     p_state.add_argument("ticket_id", help="Issue number")
     # dest differs from the global --state (the state file path), which a positional "state" would overwrite.
     p_state.add_argument(
         "workflow_state", metavar="state", choices=TICKET_STATE_LABELS, help="Workflow state label to set"
     )
 
-    p_cmt = sub.add_parser("ticket-comment", help="Add a comment to an issue")
+    p_cmt = sub.add_parser("ticket-comment", help="Comments require a protected host and effect grant")
     p_cmt.add_argument("ticket_id", help="Issue number")
     body_source = p_cmt.add_mutually_exclusive_group()
     body_source.add_argument("--body", default=None, help="Comment body text")
     body_source.add_argument("--body-file", default=None, help="File containing comment body")
 
-    p_edt = sub.add_parser("ticket-edit", help="Edit an issue's title and/or body")
+    p_edt = sub.add_parser("ticket-edit", help="Issue edits require a protected host and effect grant")
     p_edt.add_argument("ticket_id", help="Issue number")
     p_edt.add_argument("--title", default=None, help="New issue title")
     edit_body = p_edt.add_mutually_exclusive_group()
@@ -2737,41 +3084,38 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_cls = sub.add_parser(
         "ticket-close",
-        help="Close a verified ticket: needs --verified and passing evidence files, or --no-evidence \"<reason>\"",
+        help="Close requires protected exact-build acceptance and an effect grant",
     )
     p_cls.add_argument("ticket_id", help="Issue number")
     p_cls.add_argument("--verified", action="store_true", help="Confirm checks and bong-review passed")
     comment_source = p_cls.add_mutually_exclusive_group()
-    comment_source.add_argument("--comment", default=None, help="Optional closing comment")
-    comment_source.add_argument("--comment-file", default=None, help="File containing closing comment")
+    comment_source.add_argument("--comment", default=None, help="Legacy option; comments need separate grants")
+    comment_source.add_argument("--comment-file", default=None, help="Legacy option; comments need separate grants")
     p_cls.add_argument(
         "--no-evidence",
         default=None,
         metavar="<reason>",
-        help=(
-            "Close without evidence files (prototype or needs-human tickets); the reason goes in the closing comment. "
-            "Outside a prototype it needs the user's approved decision human-<T>"
-        ),
+        help="Legacy option; no longer bypasses protected acceptance",
     )
     p_cls.add_argument(
         "--approved-design",
         metavar="FILE",
-        help="Approved prototype design to verify before closing; defaults to the main checkout's docs/design.md",
+        help="Legacy option; prototype observations require protected acceptance",
     )
 
     p_fin = sub.add_parser(
         "finish-spec",
-        help="Push bong/spec-<parent>, open a pull request into remote.branch, label the parent awaiting-merge",
+        help="Preview publication; a protected host must authorize any live proposal",
     )
     p_fin.add_argument("parent", help="Parent spec issue number")
-    p_fin.add_argument("--no-pr", action="store_true", help="Push and label only; open no pull request")
+    p_fin.add_argument("--no-pr", action="store_true", help="Preview a push without a pull request")
     p_fin.add_argument("--dry-run", action="store_true", help="Print the commands and the body without running them")
     approval_mode = p_fin.add_mutually_exclusive_group()
     approval_mode.add_argument("--approval", metavar="REVISION", help="Require the matching recorded publication approval")
     approval_mode.add_argument(
         "--no-approval",
         action="store_true",
-        help="Skip publication approval check (manual CLI runs only)",
+        help="Legacy preview option; never bypasses protected approval",
     )
     p_fin.add_argument("--title", default=None, help="Pull request title; default is the parent issue title")
     p_fin.add_argument("--draft", action="store_true", help="Open the pull request as a draft")
@@ -2784,7 +3128,7 @@ def _plan_file_arg(raw: str, repo_root: Path) -> Path:
     return plan_file if plan_file.is_absolute() else (repo_root / plan_file).resolve()
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, *, provider: Any = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     repo_root = find_repo_root()
@@ -2815,30 +3159,39 @@ def main(argv: list[str] | None = None) -> int:
                 return 1
         elif args.command == "ready-wave":
             parent = int(validate_id(args.parent))
-            verify_remote_lock(config, repo_root)
+            lock = verify_remote_lock(config, repo_root)
             runtime_cfg = config.get("runtime") or {}
             max_workers = (
-                args.max_workers if args.max_workers is not None else int(runtime_cfg.get("max_parallel_workers", 3))
+                args.max_workers if args.max_workers is not None else int(runtime_cfg.get("max_parallel_workers", 1))
             )
-            issues = list_issues(config, repo_root, state="all")
-            # Native dependency fields are not present in every platform list response.
-            platform, _, _, _ = get_remote_spec(config)
-            for index, issue in enumerate(issues):
-                if (_extract_parent_from_issue(issue) == parent and _issue_state(issue) != "closed"
-                        and "ready-for-agent" in _extract_labels(issue)
-                        and (platform == "gitlab" or ("blockedBy" not in issue and "blocked_by" not in issue))):
-                    issues[index] = ticket_view(config, repo_root, str(_issue_num(issue)))
-            import bong_flow
-            _, claims_path = bong_flow._claim_paths(repo_root)
-            claims = bong_flow._read_claims(claims_path)
+            if provider is not None:
+                # The host injects the adapter; CLI input cannot attest provider completeness.
+                # Re-read every page and detail, including human and closed issues. A change
+                # during collection makes the projection unusable rather than guessing.
+                expected = (lock["platform"], lock["normalized_origin"])
+                first = collect_provider_snapshot(provider, expected_scope=expected)
+                issues = collect_provider_snapshot(provider, expected_scope=expected)
+                if ({_issue_num(row): row for row in first} !=
+                        {_issue_num(row): row for row in issues}):
+                    raise ValueError("provider snapshot changed during refresh")
+                indexed = {_issue_num(row): row for row in issues}
+                lookup = indexed.get
+                complete = True
+            else:
+                issues = list_issues(config, repo_root, state="all")
+                # Stock CLI responses do not attest pagination and native blockers.
+                # Fetch details for diagnostics but leave completeness unproven.
+                lookup = issue_lookup(config, repo_root)
+                complete = False
             out = compute_ready_wave(
                 issues,
                 parent,
                 max_workers=max_workers,
-                lookup=issue_lookup(config, repo_root),
+                lookup=lookup,
                 full=args.full,
-                claims=claims,
+                complete=complete,
             )
+            out["authority"] = "read-only projection; protected authority is required for dispatch"
         elif args.command == "list-triage":
             parent = int(validate_id(args.parent)) if args.parent is not None else None
             ticket = validate_id(args.ticket) if args.ticket is not None else None

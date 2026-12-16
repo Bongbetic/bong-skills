@@ -1,0 +1,207 @@
+"""Canonical assignment parsing shared by planning, tracker and coordinator.
+
+Fingerprints identify content; they are not approvals. The authority store must
+protect the approved snapshot and its project, parent and revision binding.
+"""
+
+from __future__ import annotations
+
+import fnmatch
+import functools
+import hashlib
+import json
+import re
+from pathlib import Path
+from typing import Any
+
+SCRIPT_VERSION = 10
+VERSION = 1
+_FIELD = re.compile(r"^\s*(?:-\s*)?(Parent|Blocked\s+by|Touches|Verification|Review\s+depth|Labels)\s*:\s*(.*?)\s*$", re.I)
+_HEADING = re.compile(r"^\s*(?:#{1,6}\s+(.+?)|\*\*([^*]+)\*\*)\s*$")
+_CRITERION = re.compile(r"^\s*-\s*\[[ xX]\]\s*([A-Za-z][A-Za-z0-9._-]*)\s*:\s*(\S.*)$")
+_CHECKBOX = re.compile(r"^\s*-\s*\[[ xX]\]")
+_FENCE = re.compile(r"^\s*(`{3,}|~{3,})")
+_EMPTY = {"none", "n/a", "-"}
+_STATES = {"ready-for-agent", "in-progress", "in-review", "blocked", "needs-human", "needs-grilling", "needs-triage"}
+
+
+def _visible_lines(text: str) -> list[tuple[str, bool]]:
+    """Mask comments and mark fenced lines, without interpreting their content."""
+    out: list[tuple[str, bool]] = []
+    comment = False
+    fence = ""
+    for original in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        line = ""
+        rest = original
+        while rest:
+            if comment:
+                end = rest.find("-->")
+                if end < 0:
+                    break
+                rest = rest[end + 3:]
+                comment = False
+            else:
+                start = rest.find("<!--")
+                if start < 0:
+                    line += rest
+                    break
+                line += rest[:start]
+                rest = rest[start + 4:]
+                comment = True
+        match = _FENCE.match(line)
+        inside = bool(fence)
+        if match:
+            marker = match.group(1)
+            if not fence:
+                fence = marker
+                inside = True
+            elif marker[0] == fence[0] and len(marker) >= len(fence):
+                inside = True
+                fence = ""
+        out.append((line.rstrip(), inside))
+    return out
+
+
+def parse_body(body: str) -> dict[str, Any]:
+    """Return single-valued controls and named sections; reject blank or repeated controls."""
+    fields: dict[str, str] = {}
+    sections: dict[str, list[str]] = {"description": []}
+    section = "description"
+    for line, fenced in _visible_lines(body):
+        field = None if fenced else _FIELD.match(line)
+        if field:
+            name = re.sub(r"\s+", "_", field.group(1).lower())
+            value = field.group(2).strip()
+            if name in fields:
+                raise ValueError(f"repeated {name.replace('_', ' ')} field")
+            if not value:
+                raise ValueError(f"blank {name.replace('_', ' ')} field")
+            fields[name] = value
+            continue
+        heading = None if fenced else _HEADING.match(line)
+        if heading:
+            section = " ".join((heading.group(1) or heading.group(2)).lower().split())
+            if section in sections:
+                raise ValueError(f"repeated {section} section")
+            sections[section] = []
+            continue
+        if not fenced or section != "acceptance criteria":
+            sections[section].append(line)
+    cleaned = {key: "\n".join(value).strip() for key, value in sections.items()}
+    criteria: list[dict[str, str]] = []
+    ids: set[str] = set()
+    for line in cleaned.pop("acceptance criteria", "").splitlines():
+        match = _CRITERION.match(line)
+        if match:
+            ident, text = match.groups()
+            if ident in ids:
+                raise ValueError(f"duplicate acceptance condition {ident}")
+            ids.add(ident)
+            criteria.append({"id": ident, "text": text.strip()})
+        elif _CHECKBOX.match(line):
+            raise ValueError("acceptance conditions require a stable ID and text")
+        elif line.strip():
+            if not criteria or not line[:1].isspace():
+                raise ValueError("unrecognized acceptance condition text")
+            criteria[-1]["text"] += "\n" + line.strip()
+    return {"fields": fields, "sections": cleaned, "criteria": criteria}
+
+
+def validate_labels(labels: set[str] | list[str]) -> str:
+    values = set(labels)
+    states = values & _STATES
+    if len(states) > 1:
+        raise ValueError("conflicting workflow states")
+    if {"spec", "ticket"} <= values:
+        raise ValueError("a parent cannot be a child")
+    if "prototype" in values and "ready-for-agent" in values:
+        raise ValueError("a prototype cannot be ready for implementation")
+    return next(iter(states), "none")
+
+
+def validate_selector(selector: str) -> tuple[str, str]:
+    kind, sep, pattern = selector.strip().partition(":")
+    if not sep or kind not in {"literal", "glob"} or not pattern:
+        raise ValueError("selector must begin literal: or glob:")
+    parts = pattern.split("/")
+    if (pattern.startswith("/") or re.match(r"^[A-Za-z]:", pattern) or "\\" in pattern or "\x00" in pattern
+            or any(p in {"", ".", ".."} for p in parts) or (kind == "glob" and pattern == "**")):
+        raise ValueError("selector must be a non-root, repository-relative path")
+    if kind == "glob":
+        for part in parts:
+            if "**" in part and part != "**":
+                raise ValueError("** must occupy an entire segment")
+            if part.count("[") != part.count("]"):
+                raise ValueError("unclosed glob character class")
+    return kind, pattern
+
+
+def selector_matches(selector: str, filepath: str) -> bool:
+    kind, pattern = validate_selector(selector)
+    if (not filepath or filepath.startswith("/") or re.match(r"^[A-Za-z]:", filepath)
+            or "\\" in filepath or "\x00" in filepath or any(p in {"", ".", ".."} for p in filepath.split("/"))):
+        return False
+    if kind == "literal":
+        return pattern == filepath
+    pats, paths = pattern.split("/"), filepath.split("/")
+
+    @functools.lru_cache(maxsize=None)
+    def match(i: int, j: int) -> bool:
+        if i == len(pats):
+            return j == len(paths)
+        if pats[i] == "**":
+            return match(i + 1, j) or (j < len(paths) and match(i, j + 1))
+        return j < len(paths) and fnmatch.fnmatchcase(paths[j], pats[i]) and match(i + 1, j + 1)
+
+    return match(0, 0)
+
+
+def contained_path(checkout: Path, name: str) -> bool:
+    """Check containment and exclude the installed runtime, including symlink aliases."""
+    if (not name or name.startswith("/") or re.match(r"^[A-Za-z]:", name) or "\\" in name or "\x00" in name
+            or any(p in {"", ".", ".."} for p in name.split("/"))):
+        return False
+    if name == ".bong/runtime" or name.startswith(".bong/runtime/"):
+        return False
+    try:
+        root = checkout.resolve()
+        target = (checkout / name).resolve()
+        target.relative_to(root)
+        runtime = (checkout / ".bong" / "runtime").resolve()
+        if target == runtime or target.is_relative_to(runtime):
+            return False
+        return True
+    except (ValueError, OSError, RuntimeError):
+        return False
+
+
+def canonical_intent(title: str, body: str, dependencies: list[str]) -> dict[str, Any]:
+    if not isinstance(title, str) or not title.strip():
+        raise ValueError("assignment title is required")
+    parsed = parse_body(body)
+    fields = parsed["fields"]
+    touches = [item.strip().strip("`") for item in fields.get("touches", "").split(",") if item.strip()]
+    if len(touches) == 1 and touches[0].lower() in _EMPTY:
+        touches = []
+    for selector in touches:
+        validate_selector(selector)
+    if len(set(touches)) != len(touches):
+        raise ValueError("duplicate selector")
+    deps = [str(item).strip() for item in dependencies]
+    if any(not item for item in deps) or len(deps) != len(set(deps)):
+        raise ValueError("invalid or duplicate dependency")
+    verification = fields.get("verification", "").strip().strip("`")
+    return {"version": VERSION, "title": title.strip(), "sections": parsed["sections"],
+            "criteria": sorted(parsed["criteria"], key=lambda item: item["id"]), "touches": sorted(touches),
+            "dependencies": sorted(deps), "verification": verification,
+            "review_depth": fields.get("review_depth", "standard").strip()}
+
+
+def fingerprint(intent: dict[str, Any]) -> str:
+    data = json.dumps(intent, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(data).hexdigest()
+
+
+def intent_delta(approved: dict[str, Any], current: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    return {key: {"approved": approved.get(key), "current": current.get(key)}
+            for key in sorted(approved.keys() | current.keys()) if approved.get(key) != current.get(key)}
