@@ -127,6 +127,7 @@ PLAIN_LABEL_RE = re.compile(r"[a-z][a-z0-9-]*")
 STATE_LABEL_RE = re.compile(r"ticket-state\s+\S+\s+(blocked|prototype)\b")
 LABELS_LINE_RE = re.compile(r"^\s*(?:-\s*)?Labels:(.*)$", re.MULTILINE)
 LABEL_WORD_RE = re.compile(r"[A-Za-z][A-Za-z0-9-]*")
+NAMED_LABEL_RE = re.compile(r"\blabels?(?:\s+(?:named|called))?\s*:?\s*`([a-z][a-z0-9-]*)`", re.IGNORECASE)
 SHARED_REF_RE = re.compile(r"(?:\.bong/refs/|\$BONG_REFS/)([\w.-]+\.md)")
 SKILL_REF_RE = re.compile(r"(?:skills/([\w-]+)/)?(?<![\w.-])references/([\w.-]+\.md)")
 
@@ -477,7 +478,9 @@ def _values_after(tokens: list[str], flags: tuple[str, ...]) -> list[str]:
 
 def _call_labels(call: ScriptCall) -> list[str]:
     subcommand, rest, _ = split_call(call)
-    words = [token for token in call.args if LABEL_RE.fullmatch(token)]
+    if call.script != "bong_tracker.py":
+        return []
+    words = []
     if subcommand == "ticket-state":
         words += [token for token in rest if not token.startswith("-")][1:2]
     elif subcommand == "ticket-label":
@@ -487,12 +490,14 @@ def _call_labels(call: ScriptCall) -> list[str]:
 
 def check_labels(text: str) -> list[tuple[str, str]]:
     names: set[str] = set()
+    subcommands = _unambiguous_subcommands()
     for span in CODE_SPAN_RE.findall(FENCE_RE.sub("", text)):
         for token in span.split():
             word = token.strip(".,;:()'\"")
-            if LABEL_RE.fullmatch(word):
+            if LABEL_RE.fullmatch(word) and word not in subcommands:
                 names.add(word)
     names.update(match.group(1) for match in STATE_LABEL_RE.finditer(text))
+    names.update(match.group(1) for match in NAMED_LABEL_RE.finditer(text))
     for line in LABELS_LINE_RE.finditer(text):
         names.update(LABEL_WORD_RE.findall(line.group(1)))
     for call in find_calls(text):

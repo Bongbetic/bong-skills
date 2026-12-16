@@ -78,37 +78,44 @@ class ProtectedDispatchRaceTests(unittest.TestCase):
 
     def test_late_hold_changed_brief_blocker_or_wrong_parent_never_submits(self):
         for change in ("hold", "brief", "blocker", "parent"):
-            with self.subTest(change=change):
-                if change != "hold":
+            for refresh in ("initial", "final"):
+                with self.subTest(change=change, refresh=refresh):
                     self.fixture.doCleanups()
                     self.fixture = test_transport_v10.TestTransport(methodName="runTest")
                     self.fixture.setUp()
                     self.addCleanup(self.fixture.doCleanups)
                     self.fixture.prepare()
-                def mutate(number, observation, count):
-                    if number != 2 or count < 4:
-                        return
-                    issue = observation["issue"]
-                    if change == "hold":
-                        issue["labels"] = ["ticket", "blocked"]
-                    elif change == "parent":
-                        issue["body"] = issue["body"].replace("Parent: #1", "Parent: #9")
-                    elif change == "blocker":
-                        issue["blockedBy"] = [{"number": 99}]
+                    threshold = 4 if refresh == "initial" else 6
+
+                    def mutate(number, observation, count):
+                        if number != 2 or count < threshold:
+                            return
+                        issue = observation["issue"]
+                        if change == "hold":
+                            issue["labels"] = ["ticket", "blocked"]
+                        elif change == "parent":
+                            issue["body"] = issue["body"].replace("Parent: #1", "Parent: #9")
+                        elif change == "blocker":
+                            issue["blockedBy"] = [{"number": 99}]
+                        else:
+                            issue["body"] = issue["body"].replace("literal:src/app.py", "glob:src/**")
+
+                    self.fixture.tracker.change = mutate
+                    if refresh == "initial":
+                        with self.assertRaises(ValueError):
+                            self.fixture.launch()
                     else:
-                        issue["body"] = issue["body"].replace("literal:src/app.py", "glob:src/**")
-                self.fixture.tracker.change = mutate
-                self.assertEqual(self.fixture.launch()["state"], "hold")
-                self.assertEqual(self.fixture.ledger.submissions, 0)
-                reservation = self.fixture.auth.get_reservation("project", "1", "assignment", "attempt")
-                self.assertEqual(reservation["state"], "reserved")
+                        self.assertEqual(self.fixture.launch()["state"], "hold")
+                    self.assertEqual(self.fixture.ledger.submissions, 0)
+                    reservation = self.fixture.auth.get_reservation("project", "1", "2", "attempt")
+                    self.assertEqual(reservation["state"], "reserved")
 
 
 class ReservationProjectionTests(unittest.TestCase):
     def test_closed_claim_and_review_hold_have_distinct_capacity(self):
         closed = make_issue(2, ["in-progress"], "glob:closed/**", state="CLOSED")
         review = make_issue(3, ["in-review"], "glob:review/**")
-        ready = make_issue(4, ["ready-for-agent"], "glob:free/**")
+        ready = make_issue(4, ["ready-for-agent"], "literal:free/item.py")
         claims = {"2": {"touches": ["glob:closed/**"]}, "3": {"touches": ["glob:old/**"]}}
         issues = make_spec([closed, review, ready])
         wave = verified_wave(issues, 1, max_workers=1, claims=claims)
@@ -119,7 +126,7 @@ class ReservationProjectionTests(unittest.TestCase):
         self.assertIn("glob:old/**", active["3"]["touches"])
 
     def test_other_parent_pending_claim_holds_capacity(self):
-        ready = make_issue(3, ["ready-for-agent"], "glob:free/**")
+        ready = make_issue(3, ["ready-for-agent"], "literal:free/item.py")
         wave = verified_wave(make_spec([ready]), 1, max_workers=1,
                              claims={"90": {"touches": ["glob:else/**"]}})
         self.assertEqual(wave["wave"], [])
@@ -142,18 +149,22 @@ class GitLabNativeLinksTests(unittest.TestCase):
             {"iid": 9, "project_id": 20, "state": "opened", "link_type": "is_blocked_by", "web_url": "https://gitlab.example/other/proj/-/issues/9"},
             {"iid": 10, "project_id": 20, "state": "closed", "link_type": "is_blocked_by"},
             {"iid": 11, "project_id": 10, "state": "opened", "link_type": "blocks"},
+            {"iid": 12, "project_id": 10, "state": "opened", "link_type": "is_blocked_by"},
         ]
         calls = []
         def run(cmd, **kwargs):
             calls.append(cmd)
-            data = issue if cmd[1] != "api" else (links if "page=1" in cmd[2] else [])
+            pages = {"1": links[:2], "2": links[2:], "3": []}
+            data = issue if cmd[1] != "api" else pages[cmd[2].rsplit("page=", 1)[-1]]
             return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(data), stderr="")
         with mock.patch.object(bong_tracker, "run_cmd", side_effect=run):
             result = bong_tracker.ticket_view(tracker_config("gitlab"), Path("."), "7")
-        self.assertEqual(bong_tracker._extract_blockers_from_issue(result), [8])
+        self.assertEqual(bong_tracker._extract_blockers_from_issue(result), [8, 12])
         self.assertIs(result["_bong_blockers_complete"], True)
         self.assertEqual(len(result["_bong_external_blockers"]), 1)
         self.assertIn("projects/10/issues/7/links?per_page=100&page=1", calls[1])
+        self.assertIn("projects/10/issues/7/links?per_page=100&page=2", calls[2])
+        self.assertIn("projects/10/issues/7/links?per_page=100&page=3", calls[3])
         self.assertFalse(bong_flow._blockers_closed(result, {}, {}, Path(".")))
 
     def test_duplicate_link_pages_do_not_claim_completeness(self):

@@ -4,6 +4,8 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import multiprocessing
+import os
 import tempfile
 import threading
 import unittest
@@ -34,6 +36,9 @@ class FakeLedger:
         self.invalidated = False
         self.result = None
         self.ordinal = 1
+        self.submitted_payload = None
+        self.submit_limits = None
+        self.lookup_limits = []
 
     def proof(self, kind):
         return {"independent": True, "kind": kind, "handle": self.handle}
@@ -86,6 +91,8 @@ class FakeAdapter:
 
     def submit(self, payload, *, timeout_seconds, max_output_bytes):
         self.ledger.submissions += 1
+        self.ledger.submitted_payload = payload
+        self.ledger.submit_limits = (timeout_seconds, max_output_bytes)
         assert json.loads(payload)["attempt_key"] == self.request["attempt_key"]
         self.ledger.state = "running"
         if self.submit_entered:
@@ -97,6 +104,7 @@ class FakeAdapter:
                            "handle": self.ledger.handle}).encode()
 
     def lookup(self, attempt, *, timeout_seconds, max_output_bytes):
+        self.ledger.lookup_limits.append((timeout_seconds, max_output_bytes))
         data = {"status": self.ledger.state, "attempt_key": attempt}
         if self.ledger.state in ("running", "stopped"):
             data["handle"] = self.ledger.handle
@@ -108,11 +116,13 @@ class FakeAdapter:
 class FakeWitness:
     def __init__(self, request, ledger, adapter):
         self.request, self.ledger, self.adapter = request, ledger, adapter
+        self.acknowledgements = 0
 
     def observe(self, scope, selection):
         return self.adapter.observe(scope, selection)
 
     def acknowledge(self, record):
+        self.acknowledgements += 1
         return {"source": "independent", "recipient": record["recipient"], "transfer_id": record["transfer_id"],
                 "proof": self.ledger.proof("ack")}
 
@@ -155,9 +165,12 @@ class TestTransport(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         root = Path(self.temp.name)
-        self.repo, self.common, protected = root / "repo", root / "common", root / "protected"
-        for path in (self.repo, self.common, protected):
+        self.repo, self.checkout, self.common, protected = root / "repo", root / "worker", root / "common", root / "protected"
+        for path in (self.repo, self.checkout, self.common, protected):
             path.mkdir(mode=0o700)
+        self.config_path = self.repo / ".bong" / "config.json"
+        self.config_path.parent.mkdir()
+        self.config_path.write_text(json.dumps({"remote": {"platform": "github"}, "runtime": {}}), encoding="utf-8")
         self.ledger = FakeLedger()
         self.auth = Authority.create(self.repo, protected / "state.sqlite", "project", "owner", self.common,
             verify_boundary=lambda *args: True, verify_actor=lambda *args: True, effect_marker=lambda *args: True,
@@ -184,25 +197,25 @@ class TestTransport(unittest.TestCase):
         self.auth.record_approval("project", "1", approval, digest, "human", 1)
 
     def work_grant(self, phase, actions, files, grant):
-        digest = work_fingerprint("project", "1", "2", "attempt", str(self.repo), BASE,
+        digest = work_fingerprint("project", "1", "2", "attempt", str(self.checkout), BASE,
                                   phase, actions, self.selectors, files)
         self.approve("approval-" + grant, digest)
-        self.auth.record_work_grant("project", "1", "2", "attempt", str(self.repo), BASE,
+        self.auth.record_work_grant("project", "1", "2", "attempt", str(self.checkout), BASE,
             phase, actions, self.selectors, files, grant, 1, approval_id="approval-" + grant,
             starts_at=START, expires_at=END)
 
-    def prepare(self, direction="native", transport="automatic"):
+    def prepare(self, direction="native", transport="automatic", *, timeout_seconds=30):
         verification = hashlib.sha256(self.content["verification"].encode()).hexdigest()
         self.request = {"version": 1, "direction": direction, "transport": transport, "project": "project",
             "parent": "1", "assignment": "2", "attempt_key": "attempt", "owner_generation": 1,
             "recipient": "worker", "account": "account", "policy_revision": "policy", "rules_fingerprint": "rules-hash",
-            "checkout": str(self.repo), "base": BASE, "actions": ["edit_test"], "files": ["tests/example.py"],
+            "checkout": str(self.checkout), "base": BASE, "actions": ["edit_test"], "files": ["tests/example.py"],
             "tools": ["read_file", "edit_test"], "selection": {"mode": "exact", "model": "provider/worker",
-                "effort": "high", "different_required": True, "checkout": str(self.repo)},
+                "effort": "high", "different_required": True, "checkout": str(self.checkout)},
             "effective_identity": {"model": "provider/worker", "effort": "high"},
             "brief": {"condition_id": "AC-1", "condition_text": self.condition["text"], "check_refs": [verification]},
-            "limits": {"max_input_bytes": 16384, "max_output_bytes": 16384, "timeout_seconds": 30, "max_turns": 4}}
-        scope = {"actor": "worker", "project": "project", "revision": BASE, "checkout": str(self.repo),
+            "limits": {"max_input_bytes": 16384, "max_output_bytes": 16384, "timeout_seconds": timeout_seconds, "max_turns": 4}}
+        scope = {"actor": "worker", "project": "project", "revision": BASE, "checkout": str(self.checkout),
                  "files": ["tests/example.py"], "tools": ["read_file", "edit_test"], "policy_revision": "policy"}
         self.snapshot = {"condition": {"approved": fingerprint(self.condition), "current": fingerprint(self.condition)},
             "condition_id": "AC-1", "spec_revision": "c" * 64,
@@ -220,7 +233,7 @@ class TestTransport(unittest.TestCase):
         scope["phase"] = "test"
         self.selected = self.adapter.observe(scope, self.request["selection"])
         current = self.adapter.observe(scope, self.request["selection"])
-        workspace = {"checkout": str(self.repo), "head": BASE, "clean": True, "assurance": "witnessed",
+        workspace = {"checkout": str(self.checkout), "head": BASE, "clean": True, "assurance": "witnessed",
                      "evidence": "workspace-fixture", "resources_complete": True, "spec_revision": "c" * 64}
         with mock.patch.object(bong_flow.bong_worktree, "_verified_policy", return_value={"revision": "policy"}):
             self.reservation = bong_flow.reserve_assignment(self.auth, self.tracker, self.repo, 1, 2, "attempt", "test",
@@ -241,9 +254,302 @@ class TestTransport(unittest.TestCase):
     def stop(self, *, phase="test", paths=None, ordinal=1):
         self.ledger.state, self.ledger.ordinal = "stopped", ordinal
         self.ledger.result = {"version": 1, "attempt_key": "attempt", "owner_generation": 1, "recipient": "worker",
-            "handle": self.ledger.handle, "effective_identity": self.request["effective_identity"], "checkout": str(self.repo),
+            "handle": self.ledger.handle, "effective_identity": self.request["effective_identity"], "checkout": str(self.checkout),
             "base": BASE, "phase": phase, "revision": HEAD, "changed_paths": paths or ["tests/example.py"],
             "check_refs": self.request["brief"]["check_refs"]}
+
+    def set_timeout(self, value):
+        self.config_path.write_text(json.dumps({"remote": {"platform": "github"},
+                                                "runtime": {"worker_timeout_ms": value}}), encoding="utf-8")
+
+    def launch_state(self):
+        return self.auth.load_operation("project", "1", self.reservation["operation_id"])["state"]
+
+    def test_exact_timeout_uses_authoritative_project_not_worker_checkout(self):
+        self.prepare()
+        self.set_timeout(30000)
+        worker_config = self.checkout / ".bong" / "config.json"
+        worker_config.parent.mkdir()
+        worker_config.write_text(json.dumps({"runtime": {"worker_timeout_ms": 1}}), encoding="utf-8")
+        self.assertEqual(self.launch()["state"], "running")
+        self.assertEqual(self.ledger.submissions, 1)
+        self.assertEqual(self.ledger.submit_limits, (30, 16384))
+        self.assertEqual(hashlib.sha256(self.ledger.submitted_payload).hexdigest(),
+                         self.reservation["launch_payload"]["host_request_digest"])
+
+    def test_too_short_missing_and_malformed_timeout_refuse_before_pending(self):
+        self.prepare()
+        worker_config = self.checkout / ".bong" / "config.json"
+        worker_config.parent.mkdir()
+        worker_config.write_text(json.dumps({"runtime": {"worker_timeout_ms": 1800000}}), encoding="utf-8")
+        for value in (29999, 999, 0, -1, True, False, 1.5, "30000", None, [], {}):
+            self.set_timeout(value)
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                self.launch()
+            self.assertEqual(self.launch_state(), "prepared")
+            self.assertEqual(self.ledger.submissions, 0)
+        for raw in ("{", "[]", '{"remote":{"platform":"github"},"runtime":null}',
+                    '{"remote":{"platform":"github"},"runtime":true}',
+                    '{"remote":{"platform":"github"},"runtime":{"mode":"invalid"}}'):
+            self.config_path.write_text(raw, encoding="utf-8")
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                self.launch()
+            self.assertEqual(self.launch_state(), "prepared")
+        self.config_path.unlink()
+        with self.assertRaises(ValueError):
+            self.launch()
+        self.assertEqual(self.launch_state(), "prepared")
+        self.set_timeout(30000)
+        self.assertEqual(self.launch()["state"], "running")
+        self.assertEqual(self.ledger.submissions, 1)
+
+    def test_duplicate_configuration_keys_are_refused_before_pending(self):
+        self.prepare()
+        configs = (
+            '{"remote":{"platform":"github"},"runtime":{"worker_timeout_ms":29999},'
+            '"runtime":{"worker_timeout_ms":30000}}',
+            '{"remote":{"platform":"github"},"runtime":{"worker_timeout_ms":29999,'
+            '"worker_timeout_ms":30000}}',
+            '{"remote":{"platform":"github","platform":"github"},"runtime":{"worker_timeout_ms":30000}}',
+        )
+        for raw in configs:
+            self.config_path.write_text(raw, encoding="utf-8")
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                self.launch()
+            self.assertEqual(self.launch_state(), "prepared")
+            self.assertEqual(self.ledger.submissions, 0)
+        self.set_timeout(30000)
+        self.assertEqual(self.launch()["state"], "running")
+
+    @unittest.skipUnless(hasattr(os, "mkfifo") and "fork" in multiprocessing.get_all_start_methods(),
+                         "requires POSIX FIFO and fork")
+    def test_fifo_configuration_is_refused_without_blocking(self):
+        self.prepare()
+        self.config_path.unlink()
+        os.mkfifo(self.config_path)
+        context = multiprocessing.get_context("fork")
+        result = context.Queue()
+        self.addCleanup(result.close)
+        def attempt():
+            try:
+                self.launch()
+            except ValueError:
+                result.put("refused")
+            except Exception as exc:
+                result.put(type(exc).__name__)
+            else:
+                result.put("submitted")
+        process = context.Process(target=attempt)
+        process.start()
+        process.join(3)
+        if process.is_alive():
+            process.terminate()
+            process.join(3)
+            self.fail("FIFO configuration read blocked")
+        self.assertEqual(process.exitcode, 0)
+        self.assertEqual(result.get(timeout=1), "refused")
+        self.assertEqual(self.launch_state(), "prepared")
+
+    def test_nonregular_configuration_directory_is_refused(self):
+        self.prepare()
+        self.config_path.unlink()
+        self.config_path.mkdir()
+        with self.assertRaises(ValueError):
+            self.launch()
+        self.assertEqual(self.launch_state(), "prepared")
+        self.assertEqual(self.ledger.submissions, 0)
+
+    def test_duplicate_configuration_after_dispatch_does_not_block_recovery(self):
+        self.prepare()
+        self.assertEqual(self.launch()["state"], "running")
+        self.config_path.write_text('{"remote":{"platform":"github"},"runtime":{"worker_timeout_ms":1},'
+                                    '"runtime":{"worker_timeout_ms":30000}}', encoding="utf-8")
+        self.assertEqual(self.launch()["state"], "running")
+        self.stop()
+        self.assertEqual(self.recover()["state"], "result_recorded")
+        self.assertEqual(self.ledger.submissions, 1)
+
+    def test_omitted_timeout_uses_default_and_keeps_hard_request_cap(self):
+        self.prepare(timeout_seconds=600)
+        self.config_path.write_text(json.dumps({"remote": {"platform": "github"}, "runtime": {}}), encoding="utf-8")
+        self.assertEqual(self.launch()["state"], "running")
+        self.assertEqual(self.ledger.submissions, 1)
+        self.assertEqual(self.ledger.submit_limits, (600, 16384))
+        self.assertEqual(self.ledger.lookup_limits[-1], (30, 16384))
+        invalid = copy.deepcopy(self.request)
+        invalid["limits"]["timeout_seconds"] = 601
+        with self.assertRaises(ValueError):
+            host_request_digest(invalid)
+
+    def test_omitted_runtime_uses_the_default(self):
+        self.prepare(timeout_seconds=600)
+        self.config_path.write_text(json.dumps({"remote": {"platform": "github"}}), encoding="utf-8")
+        self.assertEqual(self.launch()["state"], "running")
+        self.assertEqual(self.ledger.submit_limits, (600, 16384))
+
+    def test_one_second_request_does_not_round_a_subsecond_timeout_up(self):
+        self.prepare(timeout_seconds=1)
+        self.set_timeout(999)
+        with self.assertRaises(ValueError):
+            self.launch()
+        self.assertEqual(self.launch_state(), "prepared")
+        self.set_timeout(1000)
+        self.assertEqual(self.launch()["state"], "running")
+        self.assertEqual(self.ledger.submit_limits, (1, 16384))
+
+    def test_tightened_timeout_after_pending_never_submits_or_retries(self):
+        self.prepare()
+        self.set_timeout(30000)
+        initial_reports = self.adapter.counter
+        self.adapter.change = lambda _, count: self.set_timeout(29999) if count >= initial_reports + 2 else None
+        self.assertEqual(self.launch()["state"], "hold")
+        self.assertEqual(self.launch_state(), "pending")
+        self.assertEqual(self.ledger.submissions, 0)
+        self.adapter.change = None
+        self.set_timeout(30000)
+        self.assertEqual(self.launch()["state"], "hold")
+        self.assertEqual(self.ledger.submissions, 0)
+
+    def test_tightened_timeout_during_first_refresh_never_creates_pending(self):
+        self.prepare()
+        self.set_timeout(30000)
+        initial_reports = self.adapter.counter
+        self.adapter.change = lambda _, count: self.set_timeout(29999) if count >= initial_reports + 1 else None
+        with self.assertRaises(ValueError):
+            self.launch()
+        self.assertEqual(self.launch_state(), "prepared")
+        self.assertEqual(self.ledger.submissions, 0)
+        self.adapter.change = None
+        self.set_timeout(30000)
+        self.assertEqual(self.launch()["state"], "running")
+        self.assertEqual(self.ledger.submissions, 1)
+
+    def test_request_changed_during_refresh_cannot_be_submitted(self):
+        self.prepare()
+        self.set_timeout(30000)
+        initial_reports = self.adapter.counter
+        def mutate(_, count):
+            if count >= initial_reports + 2:
+                self.request["limits"]["timeout_seconds"] = 1
+        self.adapter.change = mutate
+        self.assertEqual(self.launch()["state"], "hold")
+        self.assertEqual(self.launch_state(), "pending")
+        self.assertEqual(self.ledger.submissions, 0)
+
+    def test_request_changed_in_final_grant_callback_cannot_be_submitted(self):
+        self.prepare()
+        self.set_timeout(30000)
+        calls = []
+        def verify(context, kind, evidence):
+            if kind == "phase_grant":
+                calls.append(kind)
+                if len(calls) == 2:
+                    self.request["brief"]["condition_text"] = "changed after approval"
+            return self.ledger.verify(context, kind, evidence)
+        self.auth._settlement_verifier = verify
+        self.assertEqual(self.launch()["state"], "hold")
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(self.launch_state(), "pending")
+        self.assertEqual(self.ledger.submissions, 0)
+
+    def test_config_changes_do_not_block_recovery_or_cause_a_second_launch(self):
+        self.prepare()
+        self.set_timeout(30000)
+        self.assertEqual(self.launch()["state"], "running")
+        self.set_timeout(1)
+        self.assertEqual(self.launch()["state"], "running")
+        self.config_path.write_text("{", encoding="utf-8")
+        self.assertEqual(self.launch()["state"], "running")
+        self.stop()
+        self.assertEqual(self.recover()["state"], "result_recorded")
+        self.assertEqual(self.launch()["state"], "already_recorded")
+        self.assertEqual(self.ledger.submissions, 1)
+        self.assertTrue(self.ledger.lookup_limits)
+        self.assertTrue(all(1 <= timeout <= 30 and limit == 16384 for timeout, limit in self.ledger.lookup_limits))
+
+    def test_supervised_timeout_is_checked_before_issue_and_claim(self):
+        self.prepare(transport="supervised")
+        self.set_timeout(29999)
+        with self.assertRaises(ValueError):
+            prepare_supervised_handoff(self.auth, self.witness, self.request, self.reservation, self.selected,
+                self.snapshot, tracker=self.tracker, launch_grant_id="launch-grant", work_grant_id="test-grant")
+        self.assertEqual(self.launch_state(), "prepared")
+        self.set_timeout(30000)
+        issued = prepare_supervised_handoff(self.auth, self.witness, self.request, self.reservation, self.selected,
+            self.snapshot, tracker=self.tracker, launch_grant_id="launch-grant", work_grant_id="test-grant")
+        args = (self.auth, self.witness, self.request, self.reservation, issued["record"], self.selected, self.snapshot)
+        initial_reports = self.adapter.counter
+        self.adapter.change = lambda _, count: self.set_timeout(29999) if count >= initial_reports + 1 else None
+        with self.assertRaises(ValueError):
+            acknowledge_handoff(*args, tracker=self.tracker, launch_grant_id="launch-grant", work_grant_id="test-grant")
+        self.assertEqual(self.witness.acknowledgements, 0)
+        self.adapter.change = None
+        self.set_timeout(30000)
+        self.assertEqual(acknowledge_handoff(*args, tracker=self.tracker, launch_grant_id="launch-grant",
+                                             work_grant_id="test-grant")["state"], "claimed")
+        self.config_path.unlink()
+        self.assertEqual(acknowledge_handoff(*args, tracker=self.tracker, launch_grant_id="launch-grant",
+                                             work_grant_id="test-grant")["state"], "already_consumed")
+        self.assertEqual(self.witness.acknowledgements, 1)
+        self.stop(ordinal=2)
+        self.assertEqual(finish_handoff(*args, self.ledger.result, self.ledger.handle, tracker=self.tracker,
+                                       work_grant_id="test-grant")["state"], "result_recorded")
+
+    def test_supervised_payload_mutation_during_refresh_is_refused(self):
+        self.prepare(transport="supervised")
+        self.set_timeout(30000)
+        initial_reports = self.adapter.counter
+        def mutate(_, count):
+            if count >= initial_reports + 2:
+                self.request["limits"]["timeout_seconds"] = 1
+        self.adapter.change = mutate
+        with self.assertRaises(ValueError):
+            prepare_supervised_handoff(self.auth, self.witness, self.request, self.reservation, self.selected,
+                self.snapshot, tracker=self.tracker, launch_grant_id="launch-grant", work_grant_id="test-grant")
+        self.assertEqual(self.launch_state(), "pending")
+        self.assertEqual(self.witness.acknowledgements, 0)
+
+    def test_supervised_final_refresh_timeout_keeps_the_pending_claim(self):
+        self.prepare(transport="supervised")
+        self.set_timeout(30000)
+        initial_reports = self.adapter.counter
+        self.adapter.change = lambda _, count: self.set_timeout(29999) if count >= initial_reports + 2 else None
+        with self.assertRaises(ValueError):
+            prepare_supervised_handoff(self.auth, self.witness, self.request, self.reservation, self.selected,
+                self.snapshot, tracker=self.tracker, launch_grant_id="launch-grant", work_grant_id="test-grant")
+        self.assertEqual(self.launch_state(), "pending")
+        self.assertEqual(self.witness.acknowledgements, 0)
+
+    def test_supervised_claim_rejects_request_mutation_during_refresh(self):
+        self.prepare(transport="supervised")
+        self.set_timeout(30000)
+        issued = prepare_supervised_handoff(self.auth, self.witness, self.request, self.reservation, self.selected,
+            self.snapshot, tracker=self.tracker, launch_grant_id="launch-grant", work_grant_id="test-grant")
+        args = (self.auth, self.witness, self.request, self.reservation, issued["record"], self.selected, self.snapshot)
+        initial_reports = self.adapter.counter
+        def mutate(_, count):
+            if count >= initial_reports + 1:
+                self.request["limits"]["timeout_seconds"] = 1
+        self.adapter.change = mutate
+        with self.assertRaises(ValueError):
+            acknowledge_handoff(*args, tracker=self.tracker, launch_grant_id="launch-grant", work_grant_id="test-grant")
+        self.assertEqual(self.witness.acknowledgements, 0)
+        self.request["limits"]["timeout_seconds"] = 30
+        self.adapter.change = None
+        self.assertEqual(acknowledge_handoff(*args, tracker=self.tracker, launch_grant_id="launch-grant",
+                                             work_grant_id="test-grant")["state"], "claimed")
+
+    def test_authoritative_config_cannot_be_redirected_to_worker_checkout(self):
+        self.prepare()
+        worker_config = self.checkout / ".bong" / "config.json"
+        worker_config.parent.mkdir()
+        worker_config.write_text(json.dumps({"remote": {"platform": "github"}, "runtime": {}}), encoding="utf-8")
+        self.config_path.unlink()
+        self.config_path.symlink_to(worker_config)
+        with self.assertRaises(ValueError):
+            self.launch()
+        self.assertEqual(self.launch_state(), "prepared")
+        self.assertEqual(self.ledger.submissions, 0)
 
     def successful_delivery(self, direction):
         self.prepare(direction)

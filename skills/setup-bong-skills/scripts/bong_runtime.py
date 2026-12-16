@@ -67,6 +67,7 @@ def _read_only_entrypoint(script: str, argv: list[str]) -> bool:
 
 def _verify_entrypoint() -> None:
     """Check the complete project-pinned generation before importing pack modules."""
+    import os
     import re
 
     script = Path(__file__).resolve(strict=True)
@@ -81,11 +82,159 @@ def _verify_entrypoint() -> None:
                                           runtime / "current.json", runtime / "journal.json",
                                           generation / ".generation-inventory.json")):
         raise ValueError("linked installation paths are not trusted")
-    pointer = json.loads((runtime / "current.json").read_text(encoding="utf-8"))
-    journal = json.loads((runtime / "journal.json").read_text(encoding="utf-8"))
-    if (pointer.get("generation") != generation.name or journal.get("generation") != generation.name
-            or journal.get("phase") != "active"):
-        raise ValueError("installation is not active; only recovery is permitted")
+    def object_from_bytes(contents):
+        def unique_pairs(pairs):
+            result = {}
+            for key, value in pairs:
+                if key in result:
+                    raise ValueError("duplicate installation metadata field")
+                result[key] = value
+            return result
+
+        def reject_constant(_value):
+            raise ValueError("non-finite installation metadata value")
+
+        try:
+            value = json.loads(contents, object_pairs_hook=unique_pairs, parse_constant=reject_constant)
+        except RecursionError as exc:
+            raise ValueError("installation metadata is too deeply nested") from exc
+        if not isinstance(value, dict):
+            raise ValueError("installation metadata must be a JSON object")
+        return value
+
+    def file_bytes(path):
+        if path.is_symlink() or not path.is_file():
+            raise ValueError("installation metadata file is missing or unsafe")
+        return path.read_bytes()
+
+    def hash_id(value):
+        return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+
+    def activation_id(value):
+        return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{32}", value) is not None
+
+    def effects_valid(effects):
+        return isinstance(effects, list) and all(
+            isinstance(item, dict) and all(isinstance(item.get(key), str) and item[key].strip()
+                                           for key in ("kind", "reference")) for item in effects
+        )
+
+    def check_generation_files(root, files):
+        if not isinstance(files, dict):
+            raise ValueError("generation inventory has no files")
+        skills = ("setup-bong-skills", "bong-plan", "bong-prototype", "bong-triage", "bong-orchestrate", "bong-review")
+        names = ("bong_common.py", "bong_runtime.py", "bong_flow.py", "bong_tracker.py", "bong_worktree.py",
+                 "bong_decisions.py", "bong_hosts.py", "bong_authority.py", "bong_contract.py", "bong_acceptance.py",
+                 "bong_migrate.py")
+        required = {f"skills/{name}/SKILL.md" for name in skills} | {
+            f"skills/setup-bong-skills/scripts/{name}" for name in names
+        }
+        required |= {f"skills/setup-bong-skills/references/{name}.md" for name in
+                     ("protocol", "host-tools", "context7", "human-decisions", "interview")}
+        required |= {f"skills/setup-bong-skills/templates/{name}" for name in
+                     ("AGENTS.md", "config.example.json", "design.md", "context.md", "principles.md", "rules.md")}
+        required |= {f"skills/bong-orchestrate/references/{name}.md" for name in
+                     ("runtime", "escalation", "decisions", "learn")}
+        required.add("skills/bong-review/references/depth.md")
+        required.add("skills/bong-plan/references/interview.md")
+        if not required.issubset(files):
+            raise ValueError("generation inventory is incomplete")
+        tree = root / "skills"
+        if tree.is_symlink() or not tree.is_dir():
+            raise ValueError("generation skill tree is missing or unsafe")
+        def fail_walk(error):
+            raise ValueError(f"cannot inspect generation directory: {error}") from error
+
+        actual: set[str] = set()
+        for directory, subdirs, names_in_dir in os.walk(tree, followlinks=False, onerror=fail_walk):
+            for name in subdirs:
+                path = Path(directory) / name
+                if path.is_symlink() or name == "__pycache__" or path.suffix in {".pyc", ".pyo"}:
+                    raise ValueError("generation contains unverified links or bytecode")
+            for name in names_in_dir:
+                path = Path(directory) / name
+                if path.is_symlink() or name == "__pycache__" or path.suffix in {".pyc", ".pyo"} or not path.is_file():
+                    raise ValueError("generation contains unverified links, bytecode or special files")
+                rel = path.relative_to(root).as_posix()
+                actual.add(rel)
+                if files.get(rel) != hashlib.sha256(path.read_bytes()).hexdigest():
+                    raise ValueError(f"generation content mismatch: {rel}")
+        if actual != set(files):
+            raise ValueError("generation inventory and installed files differ")
+
+    def read_pair():
+        pointer_contents = file_bytes(runtime / "current.json")
+        journal_contents = file_bytes(runtime / "journal.json")
+        pointer = object_from_bytes(pointer_contents)
+        journal = object_from_bytes(journal_contents)
+        if (type(pointer.get("schema")) is not int or pointer["schema"] != 1
+                or type(journal.get("schema")) is not int or journal["schema"] != 1
+                or pointer.get("generation") != generation.name or journal.get("generation") != generation.name
+                or journal.get("phase") != "active"):
+            raise ValueError("installation is not active; only recovery is permitted")
+        required = {"activation_id", "backup", "preview", "baseline", "legacy", "effects", "previous",
+                    "original_config_hash", "translated_config_hash", "previous_pointer_hash", "previous_journal_hash"}
+        if not required.issubset(journal) or not activation_id(journal["activation_id"]):
+            raise ValueError("installation journal is missing its activation binding")
+        ident = journal["activation_id"]
+        if journal["backup"] != ident or not hash_id(journal["preview"]) or not isinstance(journal["legacy"], bool):
+            raise ValueError("installation journal has an invalid activation binding")
+        baseline = journal["baseline"]
+        original, translated = journal["original_config_hash"], journal["translated_config_hash"]
+        if (not isinstance(baseline, dict) or any(not isinstance(k, str) or not isinstance(v, str)
+                                                  for k, v in baseline.items())
+                or (original is not None and not hash_id(original))
+                or (translated is not None and not hash_id(translated))
+                or baseline.get(".bong/config.json") != original or not effects_valid(journal["effects"])):
+            raise ValueError("installation journal has invalid backup or effect evidence")
+        backup_root, backup = runtime / "backups", runtime / "backups" / ident
+        if backup_root.is_symlink() or backup.is_symlink() or not backup.is_dir():
+            raise ValueError("installation backup is missing or unsafe")
+        config = backup / "config.json"
+        if config.is_symlink() or (original is None and config.exists()):
+            raise ValueError("installation configuration backup is inconsistent")
+        if original is not None and hashlib.sha256(file_bytes(config)).hexdigest() != original:
+            raise ValueError("installation configuration backup does not match")
+        old_pointer, old_journal = backup / "previous-pointer.json", backup / "previous-journal.json"
+        if old_pointer.is_symlink() or old_journal.is_symlink():
+            raise ValueError("previous installation backup is unsafe")
+        previous = journal["previous"]
+        pointer_hash, journal_hash = journal["previous_pointer_hash"], journal["previous_journal_hash"]
+        if previous is None:
+            if pointer_hash is not None or journal_hash is not None or old_pointer.exists() or old_journal.exists():
+                raise ValueError("previous installation backup is inconsistent")
+        else:
+            if (not isinstance(previous, dict) or type(previous.get("schema")) is not int
+                    or previous["schema"] != 1 or not hash_id(previous.get("generation"))
+                    or previous["generation"] == generation.name or not hash_id(pointer_hash) or not hash_id(journal_hash)):
+                raise ValueError("previous installation binding is invalid")
+            old_pointer_bytes, old_journal_bytes = file_bytes(old_pointer), file_bytes(old_journal)
+            prior_pointer = object_from_bytes(old_pointer_bytes)
+            if (hashlib.sha256(old_pointer_bytes).hexdigest() != pointer_hash
+                    or hashlib.sha256(old_journal_bytes).hexdigest() != journal_hash
+                    or type(prior_pointer.get("schema")) is not int or prior_pointer != previous):
+                raise ValueError("previous installation backup does not match")
+            prior = object_from_bytes(old_journal_bytes)
+            if (type(prior.get("schema")) is not int or prior["schema"] != 1 or prior.get("phase") != "active"
+                    or prior.get("generation") != previous["generation"]
+                    or not activation_id(prior.get("activation_id")) or prior.get("backup") != prior["activation_id"]
+                    or not effects_valid(prior.get("effects"))):
+                raise ValueError("previous installation journal is invalid")
+            prior_backup = backup_root / prior["activation_id"]
+            prior_generation = runtime / "generations" / previous["generation"]
+            if (prior_backup.is_symlink() or not prior_backup.is_dir()
+                    or prior_generation.is_symlink() or not prior_generation.is_dir()):
+                raise ValueError("previous installation generation or backup is unavailable")
+            prior_manifest = object_from_bytes(file_bytes(prior_generation / ".generation-inventory.json"))
+            prior_canonical = json.dumps(prior_manifest, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+            if (type(prior_manifest.get("schema")) is not int or prior_manifest["schema"] != 1
+                    or type(prior_manifest.get("version")) is not int or prior_manifest["version"] != 10
+                    or hashlib.sha256(prior_canonical).hexdigest() != previous["generation"]):
+                raise ValueError("previous installation inventory is invalid")
+            check_generation_files(prior_generation, prior_manifest.get("files"))
+        return pointer, journal, pointer_contents, journal_contents
+
+    pointer, journal, pointer_contents, journal_contents = read_pair()
     repositories = []
     for index, arg in enumerate(sys.argv[1:], 1):
         if arg == "--repo":
@@ -100,61 +249,37 @@ def _verify_entrypoint() -> None:
             raise ValueError("entry point is not pinned to the selected project")
     elif not Path.cwd().resolve().is_relative_to(project):
         raise ValueError("entry point is not pinned to the current project")
-    manifest = json.loads((generation / ".generation-inventory.json").read_text(encoding="utf-8"))
+    manifest_path = generation / ".generation-inventory.json"
+    manifest_contents = file_bytes(manifest_path)
+    manifest = object_from_bytes(manifest_contents)
     canonical = json.dumps(manifest, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
-    if manifest.get("schema") != 1 or manifest.get("version") != 10 or hashlib.sha256(canonical).hexdigest() != generation.name:
+    if (type(manifest.get("schema")) is not int or manifest["schema"] != 1
+            or type(manifest.get("version")) is not int or manifest["version"] != 10
+            or hashlib.sha256(canonical).hexdigest() != generation.name):
         raise ValueError("generation inventory does not match the active identity")
     files = manifest.get("files")
-    if not isinstance(files, dict):
-        raise ValueError("generation inventory has no files")
-    skills = ("setup-bong-skills", "bong-plan", "bong-prototype", "bong-triage", "bong-orchestrate", "bong-review")
-    names = ("bong_common.py", "bong_runtime.py", "bong_flow.py", "bong_tracker.py", "bong_worktree.py",
-             "bong_decisions.py", "bong_hosts.py", "bong_authority.py", "bong_contract.py", "bong_acceptance.py",
-             "bong_migrate.py")
-    required = {f"skills/{name}/SKILL.md" for name in skills} | {
-        f"skills/setup-bong-skills/scripts/{name}" for name in names
-    }
-    required |= {f"skills/setup-bong-skills/references/{name}.md" for name in
-                 ("protocol", "host-tools", "context7", "human-decisions", "interview")}
-    required |= {f"skills/setup-bong-skills/templates/{name}" for name in
-                 ("AGENTS.md", "config.example.json", "design.md", "context.md", "principles.md", "rules.md")}
-    required |= {f"skills/bong-orchestrate/references/{name}.md" for name in
-                 ("runtime", "escalation", "decisions", "learn")}
-    required.add("skills/bong-review/references/depth.md")
-    required.add("skills/bong-plan/references/interview.md")
-    if not required.issubset(files):
-        raise ValueError("generation inventory is incomplete")
-    actual: set[str] = set()
-    for path in (generation / "skills").rglob("*"):
-        if path.is_symlink() or "__pycache__" in path.parts or path.suffix in {".pyc", ".pyo"}:
-            raise ValueError("generation contains unverified links or bytecode")
-        if path.is_file():
-            rel = path.relative_to(generation).as_posix()
-            actual.add(rel)
-            if files.get(rel) != hashlib.sha256(path.read_bytes()).hexdigest():
-                raise ValueError(f"generation content mismatch: {rel}")
-    if actual != set(files):
-        raise ValueError("generation inventory and installed files differ")
+    check_generation_files(generation, files)
     if _read_only_entrypoint(script.name, sys.argv[1:]):
         sys.dont_write_bytecode = True
         return
     # Checkpoint every potentially consequential entry before a pack import.
     import fcntl
-    import os
     import uuid
 
     descriptor = os.open(runtime / "migration.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
         fcntl.flock(descriptor, fcntl.LOCK_EX)
-        pointer = json.loads((runtime / "current.json").read_text(encoding="utf-8"))
         journal_path = runtime / "journal.json"
-        journal = json.loads(journal_path.read_text(encoding="utf-8"))
-        if (pointer.get("generation") != generation.name or journal.get("generation") != generation.name
-                or journal.get("phase") != "active"):
+        locked_pointer, locked_journal, locked_pointer_contents, locked_journal_contents = read_pair()
+        if (locked_pointer_contents != pointer_contents or locked_journal_contents != journal_contents
+                or locked_pointer != pointer or locked_journal != journal):
             raise ValueError("installation changed during verification")
-        effects = journal.get("effects")
-        if not isinstance(effects, list):
-            raise ValueError("installation effect history is invalid")
+        locked_manifest_contents = file_bytes(manifest_path)
+        if locked_manifest_contents != manifest_contents or object_from_bytes(locked_manifest_contents) != manifest:
+            raise ValueError("generation inventory changed during verification")
+        check_generation_files(generation, files)
+        journal = locked_journal
+        effects = journal["effects"]
         if not any(isinstance(item, dict) and item.get("kind") == "possible-invocation" for item in effects):
             effects.append({"kind": "possible-invocation", "reference": "normal-entry"})
             temporary = runtime / f".journal.{uuid.uuid4().hex}.tmp"
@@ -433,26 +558,35 @@ def reset_failures(ticket_id: str | int, state_path: str = DEFAULT_STATE_PATH, r
     return {"ticket_id": key, "reset": True, "had_history": existed}
 
 
-def recover_attempt(record: dict[str, Any], observation: dict[str, Any]) -> dict[str, Any]:
-    """Interpret externally supplied settlement evidence without sending a request or retrying."""
-    required = ("attempt_id", "attempt_key", "owner_generation")
-    matches = all(record.get(k) is not None and observation.get(k) == record[k] for k in required)
-    proven = (observation.get("independent") is True and isinstance(observation.get("source"), str)
-              and bool(observation["source"].strip()) and isinstance(observation.get("evidence"), str)
-              and bool(observation["evidence"].strip()))
-    status = observation.get("status")
-    if matches and proven and status in {"stopped", "refused", "isolated"}:
-        return {"status": status, "reason": "independent observation matches the attempt",
-                "evidence": observation["evidence"]}
+def recover_attempt(record: Any, observation: Any) -> dict[str, Any]:
+    """Interpret supplied evidence as an advisory projection, not an authenticated settlement."""
+    def text_field(value: Any, limit: int) -> bool:
+        return (isinstance(value, str) and bool(value.strip()) and len(value) <= limit
+                and all(ord(char) >= 32 and ord(char) != 127 for char in value))
+
+    if isinstance(record, dict) and isinstance(observation, dict):
+        ids = ("attempt_id", "attempt_key")
+        matches = all(text_field(record.get(key), 256) and text_field(observation.get(key), 256)
+                      and record[key] == observation[key] for key in ids)
+        generation = record.get("owner_generation")
+        observed_generation = observation.get("owner_generation")
+        matches = (matches and type(generation) is int and 1 <= generation <= 2**63 - 1
+                   and type(observed_generation) is int and generation == observed_generation)
+        proven = (observation.get("independent") is True and text_field(observation.get("source"), 256)
+                  and text_field(observation.get("evidence"), 4096))
+        status = observation.get("status")
+        if matches and proven and isinstance(status, str) and status in {"stopped", "refused", "isolated"}:
+            return {"status": status, "reason": "independent observation matches the attempt",
+                    "evidence": observation["evidence"], "authority": "advisory projection only"}
     return {"status": "unresolved", "reason": "matching independent settlement or isolation is missing",
-            "next_action": "hold reservation and reconcile"}
+            "next_action": "hold reservation and reconcile", "authority": "advisory projection only"}
 
 
 def resolve_failure(config: dict[str, Any], ticket_id: str | int, action: str, *, scope: str,
-                    record: dict[str, Any], observation: dict[str, Any],
+                    record: Any, observation: Any,
                     state_path: str = DEFAULT_STATE_PATH, repo_root: Path | None = None) -> dict[str, Any]:
     """Record the selected action; it is not a protected grant or an external cancellation."""
-    if action not in {"retry", "release", "abandon"}:
+    if not isinstance(action, str) or action not in {"retry", "release", "abandon"}:
         raise ValueError("resolution action must be retry, release or abandon")
     key = validate_id(ticket_id)
     settlement = recover_attempt(record, observation)

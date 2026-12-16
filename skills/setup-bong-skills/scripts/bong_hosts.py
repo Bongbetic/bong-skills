@@ -8,13 +8,16 @@ from __future__ import annotations
 
 import json
 import hashlib
+import os
 import re
+import stat
 import sys
 from collections.abc import Mapping
 from datetime import datetime
 from pathlib import Path
 
 from bong_authority import Authority
+from bong_common import DEFAULT_WORKER_TIMEOUT_MS, validate_config
 from bong_contract import contained_path, fingerprint, selector_matches
 from bong_decisions import Decision, decide
 
@@ -145,6 +148,7 @@ _REQUEST_KEYS = frozenset({"version", "direction", "transport", "project", "pare
                            "actions", "files", "tools", "selection", "effective_identity", "brief", "limits"})
 _CAPABILITIES = ("controlled_tools", "bounded_input", "bounded_output", "deadline_enforced",
                  "attempt_lookup", "one_use_submission", "fixed_interface", "minimal_environment", "no_auth_prompts")
+_LOOKUP_TIMEOUT_SECONDS = 30
 
 
 def _wire(value, maximum=65536):
@@ -220,6 +224,56 @@ def _validated_request(request):
 def host_request_digest(request):
     """Digest the exact bounded request before reserving and approving launch."""
     return hashlib.sha256(_validated_request(request)).hexdigest()
+
+
+def _unique_config_keys(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate configuration key")
+        result[key] = value
+    return result
+
+
+def _launch_config(authority):
+    """Read one regular project config without following links or blocking on a FIFO."""
+    if not all(hasattr(os, name) for name in ("O_DIRECTORY", "O_NOFOLLOW", "O_NONBLOCK")):
+        raise ValueError("safe authoritative config reading is unavailable")
+    directory_fd = None
+    config_fd = None
+    try:
+        directory_fd = os.open(Path(authority.repo_root) / ".bong", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        config_fd = os.open("config.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd)
+        if not stat.S_ISREG(os.fstat(config_fd).st_mode):
+            raise ValueError("authoritative config is not a regular file")
+        with os.fdopen(config_fd, "r", encoding="utf-8") as stream:
+            config_fd = None
+            config = json.load(stream, object_pairs_hook=_unique_config_keys)
+        validate_config(config)
+        return config
+    except (OSError, ValueError, UnicodeError, TypeError, NotImplementedError) as exc:
+        raise ValueError("current authoritative project config is unavailable or invalid") from exc
+    finally:
+        if config_fd is not None:
+            os.close(config_fd)
+        if directory_fd is not None:
+            os.close(directory_fd)
+
+
+def _launch_request(authority, request, expected_digest):
+    """Freeze the approved request and apply the authoritative project's timeout."""
+    encoded = _validated_request(request)
+    if hashlib.sha256(encoded).hexdigest() != expected_digest:
+        raise ValueError("host request changed since reservation")
+    config = _launch_config(authority)
+    runtime = config.get("runtime", {})
+    configured_ms = runtime.get("worker_timeout_ms", DEFAULT_WORKER_TIMEOUT_MS)
+    if type(configured_ms) is not int or configured_ms < 1:
+        raise ValueError("runtime.worker_timeout_ms must be a positive integer")
+    frozen = json.loads(encoded)
+    if frozen["limits"]["timeout_seconds"] * 1000 > configured_ms:
+        raise ValueError("worker request exceeds the configured timeout")
+    return encoded, frozen
 
 
 def _scope(request, *, phase="test"):
@@ -446,6 +500,10 @@ def launch_worker(authority, adapter, witness, request, reservation, selected, s
         raise ValueError("independent witness and matching trusted adapter required")
     if request.get("transport") != "automatic":
         raise ValueError("supervised handoff cannot launch automatically")
+    operation = _recovery_context(authority, request, reservation)
+    if operation["state"] != "prepared":
+        return reconcile_worker(authority, adapter, witness, request, reservation, selected, snapshot,
+                                tracker=tracker, launch_grant_id=launch_grant_id, work_grant_id=work_grant_id)
     owner = _check_context(authority, request, reservation, snapshot)
     _check_report(request, selected, owner, automatic=True)
     current = _refresh(adapter, request)
@@ -453,7 +511,9 @@ def launch_worker(authority, adapter, witness, request, reservation, selected, s
     if evaluate_at_elevation(selected, current, direction=request["direction"]).decision != "Allow":
         raise ValueError("fresh host assessment failed")
     tracker_observation = _fresh_tracker(tracker, authority, request)
-    digest, payload = host_request_digest(request), reservation["launch_payload"]
+    payload = reservation["launch_payload"]
+    digest = payload["host_request_digest"]
+    _launch_request(authority, request, digest)
     project, parent, operation, generation = request["project"], request["parent"], reservation["operation_id"], request["owner_generation"]
     decision = _fresh_decision(snapshot, current, digest, tracker_observation)
     started = authority.begin_operation(project, parent, operation, "launch", payload, generation,
@@ -472,17 +532,18 @@ def launch_worker(authority, adapter, witness, request, reservation, selected, s
         decision = _fresh_decision(snapshot, final, digest, tracker_observation)
         authority.require_effect(project, parent, operation, "launch", payload, generation,
                                  grant_id=launch_grant_id, decision_snapshot=decision, work_grant_id=work_grant_id)
-        raw = adapter.submit(_validated_request(request), timeout_seconds=request["limits"]["timeout_seconds"],
-                             max_output_bytes=request["limits"]["max_output_bytes"])
-        acknowledgement = _parse_reply(raw, request["limits"]["max_output_bytes"])
+        encoded, submitted = _launch_request(authority, request, digest)
+        limits = submitted["limits"]
+        raw = adapter.submit(encoded, timeout_seconds=limits["timeout_seconds"], max_output_bytes=limits["max_output_bytes"])
+        acknowledgement = _parse_reply(raw, limits["max_output_bytes"])
         if (set(acknowledgement) != {"status", "attempt_key", "handle"} or acknowledgement["status"] != "accepted"
-                or acknowledgement["attempt_key"] != request["attempt_key"] or not _token(acknowledgement["handle"])):
+                or acknowledgement["attempt_key"] != submitted["attempt_key"] or not _token(acknowledgement["handle"])):
             raise ValueError("invalid acknowledgement")
     except Exception:
         # Timeout, malformed output, revocation and unknown submission have the
         # same conservative outcome. Recovery performs lookup only.
         return {"state": "hold", "reason": "submission unconfirmed; reconcile the original attempt"}
-    return reconcile_worker(authority, adapter, witness, request, reservation, selected, snapshot,
+    return reconcile_worker(authority, adapter, witness, submitted, reservation, selected, snapshot,
                             tracker=tracker, launch_grant_id=launch_grant_id, work_grant_id=work_grant_id,
                             expected_handle=acknowledgement["handle"])
 
@@ -619,8 +680,12 @@ def reconcile_worker(authority, adapter, witness, request, reservation, selected
     if operation["state"] == "prepared":
         return {"state": "hold", "reason": "launch was not submitted; reconcile the prepared reservation"}
     try:
+        encoded = _validated_request(request)
+        if hashlib.sha256(encoded).hexdigest() != operation["payload"].get("host_request_digest"):
+            raise ValueError("lookup request changed since reservation")
+        request = json.loads(encoded)
         phase_request = _phase_request(request, snapshot, writer_phase)
-        raw = adapter.lookup(request["attempt_key"], timeout_seconds=request["limits"]["timeout_seconds"],
+        raw = adapter.lookup(request["attempt_key"], timeout_seconds=min(request["limits"]["timeout_seconds"], _LOOKUP_TIMEOUT_SECONDS),
                              max_output_bytes=request["limits"]["max_output_bytes"])
         reply = _parse_reply(raw, request["limits"]["max_output_bytes"])
         if reply.get("attempt_key") != request["attempt_key"] or reply.get("status") not in ("running", "stopped", "not_found", "unknown"):
@@ -709,6 +774,9 @@ def prepare_supervised_handoff(authority, observer, request, reservation, select
     """Issue one named worker handoff while the original coordinator remains owner."""
     if request.get("transport") != "supervised":
         raise ValueError("supervised handoff request required")
+    original = _recovery_context(authority, request, reservation)
+    if original["state"] != "prepared":
+        return {"state": "hold", "reason": "handoff already issued; reconcile the existing claim"}
     owner = _check_context(authority, request, reservation, snapshot)
     _check_report(request, selected, owner, automatic=False)
     if selected["qualification"].get("status") != "supervised":
@@ -719,8 +787,9 @@ def prepare_supervised_handoff(authority, observer, request, reservation, select
             or evaluate_at_elevation(selected, current, automatic=False, direction=request["direction"]).decision != "Allow"):
         raise ValueError("supervised handoff is unavailable")
     payload, operation = reservation["launch_payload"], reservation["operation_id"]
-    digest = host_request_digest(request)
+    digest = payload["host_request_digest"]
     tracker_observation = _fresh_tracker(tracker, authority, request)
+    _launch_request(authority, request, digest)
     decision = _fresh_decision(snapshot, current, digest, tracker_observation)
     started = authority.begin_operation(request["project"], request["parent"], operation, "launch", payload,
                                         request["owner_generation"], grant_id=launch_grant_id,
@@ -736,7 +805,10 @@ def prepare_supervised_handoff(authority, observer, request, reservation, select
     authority.require_effect(request["project"], request["parent"], operation, "launch", payload,
                              request["owner_generation"], grant_id=launch_grant_id,
                              decision_snapshot=_fresh_decision(snapshot, final, digest, tracker_observation), work_grant_id=work_grant_id)
-    return {"state": "prepared", "record": _handoff_record(authority, request, reservation)}
+    _, frozen = _launch_request(authority, request, digest)
+    record = _handoff_record(authority, frozen, reservation)
+    _launch_request(authority, request, digest)
+    return {"state": "prepared", "record": record}
 
 
 def acknowledge_handoff(authority, observer, request, reservation, record, selected, snapshot, *, tracker, launch_grant_id, work_grant_id):
@@ -748,6 +820,8 @@ def acknowledge_handoff(authority, observer, request, reservation, record, selec
         raise ValueError("handoff record is stale or does not match its reservation")
     if operation["state"] == "completed":
         return {"state": "already_consumed"}
+    digest = reservation["launch_payload"]["host_request_digest"]
+    _launch_request(authority, request, digest)
     owner = _check_context(authority, request, reservation, snapshot)
     current = _refresh(observer, request)
     _check_report(request, current, owner, automatic=False)
@@ -757,9 +831,15 @@ def acknowledge_handoff(authority, observer, request, reservation, record, selec
     tracker_observation = _fresh_tracker(tracker, authority, request)
     authority.require_effect(request["project"], request["parent"], reservation["operation_id"], "launch",
                              reservation["launch_payload"], request["owner_generation"], grant_id=launch_grant_id,
-                             decision_snapshot=_fresh_decision(snapshot, current, host_request_digest(request), tracker_observation),
+                             decision_snapshot=_fresh_decision(snapshot, current, digest, tracker_observation),
                              work_grant_id=work_grant_id)
-    acknowledgement = observer.acknowledge(record)
+    _, frozen = _launch_request(authority, request, digest)
+    expected_record = _handoff_record(authority, frozen, reservation)
+    checked_record = json.loads(_wire(record).decode("utf-8"))
+    if checked_record != expected_record:
+        raise ValueError("handoff record changed before claim")
+    _launch_request(authority, request, digest)
+    acknowledgement = observer.acknowledge(checked_record)
     if (not isinstance(acknowledgement, dict) or acknowledgement.get("source") != "independent"
             or acknowledgement.get("recipient") != request["recipient"] or acknowledgement.get("transfer_id") != record["transfer_id"]
             or not isinstance(acknowledgement.get("proof"), dict) or not acknowledgement["proof"]):

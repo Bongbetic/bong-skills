@@ -266,6 +266,7 @@ class FlowRepoTestCase(unittest.TestCase):
         self._commit(self.repo, ".gitignore", ".bong/worktrees/\n.bong/handoffs/\n.bong/state.json\n.bong/state.lock\n",
                      "ignore runtime files")
         self._commit(self.repo, ".bong/config.json", config_text(PASS_CMD), "serial mode, passing test check")
+        self._commit(self.repo, "docs/rules.md", rules_doc("Rules decision: none"), "record the rules decision")
         self._commit(self.repo, "shared.txt", "base\n", "add shared file")
         worktrees = self.repo / ".bong" / "worktrees"
         worktrees.mkdir(parents=True, exist_ok=True)
@@ -276,10 +277,13 @@ class FlowRepoTestCase(unittest.TestCase):
             patcher = mock.patch.object(bong_flow.bong_tracker, name, new=getattr(self.tracker, name))
             patcher.start()
             self.addCleanup(patcher.stop)
-        for module in (bong_tracker, bong_runtime):
-            patcher = mock.patch.object(module, "run_cmd", new=_no_tracker_cli)
-            patcher.start()
-            self.addCleanup(patcher.stop)
+        patcher = mock.patch.object(bong_tracker, "run_cmd", new=_no_tracker_cli)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        # v10's runtime has no command runner; keep a guard if one is added.
+        patcher = mock.patch.object(bong_runtime, "run_cmd", new=_no_tracker_cli, create=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def _git(self, cwd: Path, *args: str) -> str:
         return bong_common.run_cmd(["git", *args], cwd=cwd).stdout
@@ -365,8 +369,18 @@ class TestPreflight(FlowRepoTestCase):
         self.assertFalse(out["runtime"]["role_settings_applied"])
 
     def test_uncommitted_rules_file_warns_without_failing(self) -> None:
-        (self.repo / "docs").mkdir()
+        (self.repo / "docs").mkdir(exist_ok=True)
         (self.repo / "docs" / "rules.md").write_text("## Rules\n", encoding="utf-8")
+        result = self._cli(["preflight", "--need", "10"])
+        out = self._json(result)
+        self.assertEqual(result.exit_code, 0)
+        self.assertEqual(out["status"], "ok")
+        self.assertTrue(any(w.startswith("docs/rules.md is not committed") for w in out["warnings"]), out["warnings"])
+
+    def test_untracked_rules_file_warns_without_failing(self) -> None:
+        self._git(self.repo, "rm", "--cached", "--", "docs/rules.md")
+        self.assertTrue((self.repo / "docs" / "rules.md").is_file())
+        self.assertEqual(self._git(self.repo, "ls-files", "--", "docs/rules.md").strip(), "")
         result = self._cli(["preflight", "--need", "10"])
         out = self._json(result)
         self.assertEqual(result.exit_code, 0)
@@ -943,6 +957,7 @@ class TestRulesCommand(FlowRepoTestCase):
 
     def test_setup_requires_a_visible_decision_consistent_with_the_rules(self) -> None:
         command = ["rules", "--lint", "--require-interview"]
+        (self.repo / "docs" / "rules.md").unlink()
         self.assertEqual(self._cli(command).exit_code, 1)
         rule = "- R1 [must] Reuse native Frappe DocTypes"
         for lines in (
@@ -961,8 +976,13 @@ class TestRulesCommand(FlowRepoTestCase):
         self._write_rules(rules_doc("Rules decision: confirmed", rule, rule))
         self.assertEqual(self._json(self._cli(command))["errors"][0]["code"], "duplicate-id")
 
-    def test_no_rules_file_lists_nothing_and_lints_clean(self) -> None:
+    def test_missing_rules_file_holds_an_initialized_project(self) -> None:
+        (self.repo / "docs" / "rules.md").unlink()
         self.assertEqual(self._json(self._cli(["rules"])), {"count": 0, "rules": []})
+        result = self._cli(["rules", "--lint"])
+        self.assertEqual(result.exit_code, 1)
+        self.assertEqual(self._json(result)["errors"][0]["code"], "rules-missing")
+        (self.repo / ".bong" / "config.json").unlink()
         self.assertEqual(self._cli(["rules", "--lint"]).exit_code, 0)
 
 
@@ -1050,7 +1070,12 @@ class TestRuleEvidence(FlowRepoTestCase):
 
 
 
-    def test_load_rules_without_a_file_is_empty(self) -> None:
+    def test_load_rules_without_a_file_holds_only_an_initialized_project(self) -> None:
+        (self.repo / "docs" / "rules.md").unlink()
+        parsed = bong_flow.load_rules(self.repo)
+        self.assertEqual(parsed["rules"], [])
+        self.assertEqual([error["code"] for error in parsed["errors"]], ["rules-missing"])
+        (self.repo / ".bong" / "config.json").unlink()
         self.assertEqual(bong_flow.load_rules(self.repo), {"rules": [], "errors": [], "warnings": []})
 
 
@@ -1210,11 +1235,12 @@ class TestParseLesson(unittest.TestCase):
     def test_oversize_lesson_is_an_error(self) -> None:
         self.assertIn("too-large", self._codes(lesson_doc(fix="x" * bong_flow.LESSON_BYTE_LIMIT)))
 
-    def test_the_example_in_learn_md_is_a_valid_lesson(self) -> None:
+    def test_learn_reference_and_parser_preserve_advisory_evidence(self) -> None:
         text = LEARN_REFERENCE.read_text(encoding="utf-8")
-        start = text.index("```markdown\n") + len("```markdown\n")
-        example = text[start:text.index("```", start)]
-        parsed = bong_flow.parse_lesson("example", example, "example.md")
+        for requirement in ("failure", "evidence", "fix", "prevention", "scope", "retire", "no telemetry"):
+            self.assertIn(requirement, text.lower())
+        self.assertIn("cannot alter a specification", text.lower())
+        parsed = bong_flow.parse_lesson("example", lesson_doc(), "example.md")
         self.assertEqual(parsed["errors"], [])
         self.assertEqual(parsed["lesson"]["status"], "active")
 

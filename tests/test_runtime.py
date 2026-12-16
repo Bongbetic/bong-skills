@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -98,10 +99,13 @@ class RuntimeStateTests(unittest.TestCase):
         self.failure("post-2", "post-2")
         state = bong_common.load_state(repo_root=self.root)
         pending = bong_runtime.human_decision(self.config, state, 7, scope="12")
+        assert pending is not None
         state["decisions"] = {"12": {pending["key"]: {"current": {"revision": pending["revision"],
                                                                  "answer": "approve"}}}}
         for choice in ("retry", "release", "abandon"):
-            self.assertFalse(bong_runtime.human_decision(self.config, state, 7, scope="12", action=choice)["approved"])
+            decision = bong_runtime.human_decision(self.config, state, 7, scope="12", action=choice)
+            assert decision is not None
+            self.assertFalse(decision["approved"])
 
     def test_history_is_bounded_and_integer_and_string_ticket_ids_agree(self) -> None:
         for index in range(7):
@@ -133,6 +137,39 @@ class RuntimeStateTests(unittest.TestCase):
         self.assertEqual(bong_runtime.recover_attempt(record, {**good, "attempt_key": "other"})["status"], "unresolved")
         self.assertEqual(bong_runtime.recover_attempt(record, {**good, "independent": False})["status"], "unresolved")
 
+    def test_malformed_attempts_and_observations_remain_unresolved(self) -> None:
+        record = {"attempt_id": "a", "attempt_key": "k", "owner_generation": 1}
+        good = {**record, "status": "stopped", "source": "host", "evidence": "event-4", "independent": True}
+        for bad in (None, [], "text", 1, True):
+            with self.subTest(bad=bad):
+                self.assertEqual(bong_runtime.recover_attempt(record, bad)["status"], "unresolved")
+                self.assertEqual(bong_runtime.recover_attempt(bad, good)["status"], "unresolved")
+        for field, bad in (("attempt_id", ""), ("attempt_id", "\n"), ("attempt_id", []),
+                           ("attempt_key", "  "), ("attempt_key", "\x00"), ("attempt_key", "x" * 257),
+                           ("owner_generation", True), ("owner_generation", 1.0),
+                           ("owner_generation", 0), ("owner_generation", -1)):
+            with self.subTest(field=field, bad=bad):
+                self.assertEqual(bong_runtime.recover_attempt({**record, field: bad}, {**good, field: bad})["status"],
+                                 "unresolved")
+        for field, bad in (("owner_generation", True), ("owner_generation", 1.0), ("status", []),
+                           ("source", " \n"), ("source", "bad\x00source"), ("evidence", ""),
+                           ("evidence", "x" * 4097), ("independent", 1)):
+            with self.subTest(field=field, bad=bad):
+                self.assertEqual(bong_runtime.recover_attempt(record, {**good, field: bad})["status"], "unresolved")
+        for status in ("stopped", "refused", "isolated"):
+            self.assertEqual(bong_runtime.recover_attempt(record, {**good, "status": status})["status"], status)
+
+    def test_null_cli_observation_is_structured_and_never_authorizes_retry(self) -> None:
+        record = {"attempt_id": "a", "attempt_key": "k", "owner_generation": 1}
+        result = helpers.run_cli(bong_runtime, ["--repo", str(self.root), "recover-attempt", json.dumps(record), "null"])
+        self.assertEqual(result.exit_code, 1)
+        self.assertEqual(json.loads(result.stdout)["status"], "unresolved")
+        for action in ("retry", "release"):
+            with self.subTest(action=action), self.assertRaises(ValueError):
+                bong_runtime.resolve_failure(self.config, 7, action, scope="12", record=record,
+                                             observation=None, repo_root=self.root)
+        self.assertFalse((self.root / ".bong" / "state.json").exists())
+
     def test_release_resolution_needs_its_own_approval_and_settlement(self) -> None:
         for index in range(4):
             self.failure(str(index), str(index))
@@ -144,6 +181,7 @@ class RuntimeStateTests(unittest.TestCase):
         self.failure("post-2", "post-2")
         state = bong_common.load_state(repo_root=self.root)
         decision = bong_runtime.human_decision(self.config, state, 7, scope="12", action="release")
+        assert decision is not None
         state["decisions"] = {"12": {decision["key"]: {"current": {"revision": decision["revision"],
                                                                   "answer": "approve"}}}}
         bong_common.save_state(state, repo_root=self.root)

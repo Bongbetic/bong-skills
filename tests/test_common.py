@@ -139,7 +139,9 @@ class TestCommonAndConflicts(unittest.TestCase):
         self.assertNotEqual(url("/tmp/project"), url("/tmp/project.git"))
 
     def test_paths_conflict_matrix(self) -> None:
-        self.assertFalse(bong_common.paths_conflict(["src/auth/**"], ["src/billing/**"]))
+        # Each broad tree can contain a globally exclusive manifest or migration.
+        self.assertTrue(bong_common.paths_conflict(["src/auth/**"], ["src/billing/**"]))
+        self.assertFalse(bong_common.paths_conflict(["literal:src/auth/login.py"], ["literal:src/billing/invoice.py"]))
         self.assertFalse(bong_common.paths_conflict(["src/a.py"], ["src/b.py"]))
         self.assertTrue(bong_common.paths_conflict(["src/auth/**"], ["src/auth/login.py"]))
         self.assertTrue(bong_common.paths_conflict(["src/**/*.ts"], ["src/api/user.ts"]))

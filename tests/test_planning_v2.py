@@ -80,7 +80,7 @@ class PublicationSafety(unittest.TestCase):
         self.assertTrue(bong_tracker._publication_problem(None, [child]))
         self.assertFalse(bong_tracker._publication_problem({'number': 10, 'body': 'legacy parent'}, [child]))
         self.assertTrue(bong_tracker._publication_problem({'number': 10, 'body': 'Bong plan format: 2'}, [child]))
-        self.assertFalse(bong_tracker._publication_problem(None, []))
+        self.assertIn('parent issue is missing', bong_tracker._publication_problem(None, []))
         second = {'number': 12, 'body': f'Parent: #10\n<!-- bong-publication: {key}:T2 -->', 'state': 'open'}
         self.assertFalse(bong_tracker._publication_problem(parent, [child, second]))
 
@@ -162,9 +162,14 @@ class MoreCoverage(unittest.TestCase):
     def test_workflow_safeguards_remain_present(self):
         skill = (helpers.REPO_ROOT / 'skills/bong-plan/SKILL.md').read_text().lower()
         reference = (helpers.REPO_ROOT / 'skills/bong-plan/references/interview.md').read_text().lower()
-        for text in ('plan only', 'plan and publish', 'full workflow', 'unapproved draft', 'references/interview.md'):
+        for text in ('plan only', 'plan and publish', 'full workflow', 'references/interview.md'):
             self.assertIn(text, skill)
-        for text in ('## portable handoff and continuation', 'approved revision:', 'exact next action:', 'tracker-only continuation', 'non-bong agent', 'plan approval does not grant command approval'):
+        for text in ('## portable handoff and continuation', 'approved revision:', 'exact next action:',
+                     'unapproved draft', 'tracker-only continuation', 'non-bong agent',
+                     'plan approval does not grant command approval',
+                     'reconcile its absence against the original intent and current tracker manifest',
+                     'for an external handoff include the exact plan revision and selected work',
+                     'do not transmit it to another provider until the user authorizes that destination'):
             self.assertIn(text, reference)
         for domain in bong_tracker.PLAN_DOMAINS:
             self.assertIn(f'**{domain}:**', reference)

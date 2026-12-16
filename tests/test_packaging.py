@@ -5,8 +5,13 @@ from __future__ import annotations
 
 import json
 import ast
+import hashlib
+import os
 import re
 import shutil
+import subprocess
+import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -107,6 +112,14 @@ class PackageTests(unittest.TestCase):
             with self.subTest(skill=path.parent.name):
                 self.assertEqual(check_skill.check_references(path.parent.name, read(path), SKILLS), [])
 
+    def test_label_checker_distinguishes_runtime_commands_from_labels(self) -> None:
+        self.assertEqual(check_skill.check_labels("Runtime commands: `advisor-request`, `advisor-answer`."), [])
+        for text in ("- Labels: ticket, advisor-answer", "Use label `advisor-answer`.", "Use label: `advisor-answer`.",
+                     "Run `bong_tracker.py ticket-label 7 --add advisor-answer`.",
+                     "Run `bong_tracker.py ticket-label 7 --add needs-review`.", "Use `needs-review`."):
+            with self.subTest(text=text):
+                self.assertTrue(check_skill.check_labels(text))
+
     def test_checker_rejects_regressions(self) -> None:
         path = SKILLS / "bong-orchestrate" / "SKILL.md"
         source = read(path)
@@ -145,6 +158,259 @@ class PackageTests(unittest.TestCase):
         self.assertNotRegex(source, r"(?m)^- \[ \] REQ-1:")
 
 
+class InstalledGuardMetadataTests(unittest.TestCase):
+    """Exercise the installed entry points in an independent disposable project."""
+
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory(prefix="bong-guard-")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.project = self.root / "project"
+        self.project.mkdir()
+        evidence = {"actor": "fixture", "processes": "settled", "queued_launches": "settled",
+                    "worktrees": "settled", "submission_rights_revoked": True, "evidence": "fixture"}
+        candidate = bong_migrate.preview(self.project, REPO_ROOT)
+        installed = bong_migrate.activate(self.project, REPO_ROOT, candidate["fingerprint"], evidence,
+                                          installation_authorizer=lambda *_args: True)
+        self.runtime = self.project / ".bong" / "runtime"
+        self.generation = self.runtime / "generations" / installed["generation"]
+        self.pointer = self.runtime / "current.json"
+        self.journal = self.runtime / "journal.json"
+        self.pointer_bytes = self.pointer.read_bytes()
+        self.journal_bytes = self.journal.read_bytes()
+
+    def invoke(self, name: str, args: list[str] | None = None, *, generation: Path | None = None,
+               env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+        script = (generation or self.generation) / "skills" / "setup-bong-skills" / "scripts" / name
+        environment = os.environ.copy()
+        environment["PYTHONDONTWRITEBYTECODE"] = "1"
+        environment.update(env or {})
+        return subprocess.run([sys.executable, str(script), *(args or ["--help"])], cwd=self.project,
+                              env=environment, capture_output=True, text=True, timeout=30)
+
+    def assert_refused(self, result: subprocess.CompletedProcess[str]) -> None:
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["status"], "refused")
+        self.assertNotIn("Traceback", result.stderr)
+
+    def install_next_generation(self) -> Path:
+        candidate = self.root / "next-candidate"
+        shutil.copytree(SKILLS, candidate / "skills")
+        (candidate / "skills" / "bong-plan" / "SKILL.md").write_text("# changed candidate\n")
+        evidence = {"actor": "fixture", "processes": "settled", "queued_launches": "settled",
+                    "worktrees": "settled", "submission_rights_revoked": True, "evidence": "fixture"}
+        planned = bong_migrate.preview(self.project, candidate)
+        installed = bong_migrate.activate(self.project, candidate, planned["fingerprint"], evidence,
+                                          installation_authorizer=lambda *_args: True)
+        return self.runtime / "generations" / installed["generation"]
+
+    def test_every_installed_entry_refuses_invalid_metadata_and_accepts_valid(self) -> None:
+        pointer = json.loads(self.pointer_bytes)
+        journal = json.loads(self.journal_bytes)
+        missing_activation = {key: value for key, value in journal.items() if key != "activation_id"}
+        mismatch_backup = {**journal, "backup": "0" * 32}
+        cases = [(self.pointer, b"[]"), (self.pointer, b"null"),
+                 (self.pointer, json.dumps({**pointer, "schema": True}).encode()),
+                 (self.pointer, self.pointer_bytes.replace(b'"schema":1', b'"schema":1,"schema":1')),
+                 (self.journal, b"[]"), (self.journal, b"null"),
+                 (self.journal, json.dumps({**journal, "schema": True}).encode()),
+                 (self.journal, self.journal_bytes.replace(b'"schema":1', b'"schema":1,"schema":1')),
+                 (self.journal, json.dumps(missing_activation).encode()),
+                 (self.journal, json.dumps(mismatch_backup).encode()),
+                 (self.journal, json.dumps({**journal, "effects": None}).encode()),
+                 (self.journal, json.dumps({**journal, "effects": [{"kind": "launch"}]}).encode())]
+        for name in sorted(PUBLIC):
+            with self.subTest(script=name, metadata="valid"):
+                self.assertEqual(self.invoke(name).returncode, 0)
+            for path, bad in cases:
+                with self.subTest(script=name, metadata=path.name, value=bad[:80]):
+                    self.pointer.write_bytes(self.pointer_bytes)
+                    self.journal.write_bytes(self.journal_bytes)
+                    path.write_bytes(bad)
+                    self.assert_refused(self.invoke(name))
+            self.pointer.write_bytes(self.pointer_bytes)
+            self.journal.write_bytes(self.journal_bytes)
+
+    def test_missing_backup_directory_blocks_before_import(self) -> None:
+        backup_id = json.loads(self.journal_bytes)["backup"]
+        backup = self.runtime / "backups" / backup_id
+        displaced = self.root / "displaced-backup"
+        backup.rename(displaced)
+        for name in sorted(PUBLIC):
+            with self.subTest(script=name):
+                self.assert_refused(self.invoke(name))
+
+    def test_unreadable_generation_directory_is_not_silently_skipped(self) -> None:
+        hidden = self.generation / "skills" / "bong-plan" / "unreadable"
+        hidden.mkdir()
+        hook = self.root / "scandir-hook"
+        hook.mkdir()
+        (hook / "sitecustomize.py").write_text(
+            "import os\n"
+            "original = os.scandir\n"
+            "def scan(path):\n"
+            "    if os.fspath(path) == os.environ['BONG_TEST_UNREADABLE']:\n"
+            "        raise PermissionError('fixture directory unreadable')\n"
+            "    return original(path)\n"
+            "os.scandir = scan\n"
+        )
+        result = self.invoke("bong_runtime.py", env={"PYTHONPATH": str(hook), "BONG_TEST_UNREADABLE": str(hidden)})
+        self.assert_refused(result)
+
+    def test_invalid_metadata_cannot_import_a_component_trap(self) -> None:
+        candidate = self.root / "candidate"
+        shutil.copytree(SKILLS, candidate / "skills")
+        trap = candidate / "skills" / "setup-bong-skills" / "scripts" / "bong_common.py"
+        marker = self.root / "imported-marker"
+        trap.write_text(f"from pathlib import Path\nPath({str(marker)!r}).write_text('imported')\n")
+        project = self.root / "trap-project"
+        project.mkdir()
+        evidence = {"actor": "fixture", "processes": "settled", "queued_launches": "settled",
+                    "worktrees": "settled", "submission_rights_revoked": True, "evidence": "fixture"}
+        planned = bong_migrate.preview(project, candidate)
+        installed = bong_migrate.activate(project, candidate, planned["fingerprint"], evidence,
+                                          installation_authorizer=lambda *_args: True)
+        runtime = project / ".bong" / "runtime"
+        pointer = runtime / "current.json"
+        pointer.write_text(json.dumps({"schema": True, "generation": installed["generation"]}))
+        script = runtime / "generations" / installed["generation"] / "skills" / "setup-bong-skills" / "scripts" / "bong_runtime.py"
+        result = subprocess.run([sys.executable, str(script), "--help"], cwd=project,
+                                capture_output=True, text=True, timeout=30)
+        self.assert_refused(result)
+        self.assertFalse(marker.exists())
+
+    def test_manifest_is_a_strict_object_with_exact_integer_versions(self) -> None:
+        manifest_path = self.generation / ".generation-inventory.json"
+        original = manifest_path.read_bytes()
+        duplicate = original.replace(b'"schema":1', b'"schema":1,"schema":1')
+        for bad in (b"[]", b"null", duplicate):
+            manifest_path.write_bytes(bad)
+            with self.subTest(manifest=bad[:80]):
+                self.assert_refused(self.invoke("bong_runtime.py"))
+        manifest_path.write_bytes(original)
+        for field, value in (("schema", True), ("version", 10.0)):
+            with self.subTest(field=field):
+                manifest = json.loads(original)
+                manifest[field] = value
+                canonical = json.dumps(manifest, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()
+                digest = hashlib.sha256(canonical).hexdigest()
+                moved = self.generation.with_name(digest)
+                self.generation.rename(moved)
+                try:
+                    (moved / ".generation-inventory.json").write_bytes(canonical + b"\n")
+                    self.pointer.write_text(json.dumps({**json.loads(self.pointer_bytes), "generation": digest}))
+                    self.journal.write_text(json.dumps({**json.loads(self.journal_bytes), "generation": digest}))
+                    self.assert_refused(self.invoke("bong_runtime.py", generation=moved))
+                finally:
+                    (moved / ".generation-inventory.json").write_bytes(original)
+                    moved.rename(self.generation)
+                    self.pointer.write_bytes(self.pointer_bytes)
+                    self.journal.write_bytes(self.journal_bytes)
+
+    def test_previous_generation_tree_must_remain_complete(self) -> None:
+        current = self.install_next_generation()
+        previous_file = self.generation / "skills" / "bong-plan" / "SKILL.md"
+        original = previous_file.read_bytes()
+        self.assertEqual(self.invoke("bong_runtime.py", generation=current).returncode, 0)
+        for change in ("modified", "missing"):
+            with self.subTest(change=change):
+                if change == "modified":
+                    previous_file.write_text("# damaged previous generation\n")
+                else:
+                    previous_file.unlink()
+                for name in sorted(PUBLIC):
+                    with self.subTest(script=name):
+                        self.assert_refused(self.invoke(name, generation=current))
+                previous_file.write_bytes(original)
+
+    def test_lock_reread_rechecks_previous_generation_files(self) -> None:
+        current = self.install_next_generation()
+        old_file = self.generation / "skills" / "bong-plan" / "SKILL.md"
+        journal_before = self.journal.read_bytes()
+        hook = self.root / "prior-hook"
+        hook.mkdir()
+        (hook / "sitecustomize.py").write_text(
+            "import fcntl, os, pathlib\n"
+            "original = fcntl.flock\n"
+            "def swap(fd, operation):\n"
+            "    if operation == fcntl.LOCK_EX:\n"
+            "        pathlib.Path(os.environ['BONG_TEST_PREVIOUS_FILE']).write_text('changed')\n"
+            "    return original(fd, operation)\n"
+            "fcntl.flock = swap\n"
+        )
+        args = ["recover-attempt", '{"attempt_id":"a","attempt_key":"k","owner_generation":1}', "null"]
+        result = self.invoke("bong_runtime.py", args, generation=current,
+                             env={"PYTHONPATH": str(hook), "BONG_TEST_PREVIOUS_FILE": str(old_file)})
+        self.assert_refused(result)
+        self.assertEqual(self.journal.read_bytes(), journal_before)
+
+    def test_lock_reread_refuses_metadata_changed_after_first_read(self) -> None:
+        hook = self.root / "hook"
+        hook.mkdir()
+        bad_journal = self.root / "bad-journal.json"
+        bad_journal.write_text(json.dumps({**json.loads(self.journal_bytes), "schema": True}))
+        (hook / "sitecustomize.py").write_text(
+            "import fcntl, os, pathlib\n"
+            "original = fcntl.flock\n"
+            "def swap(fd, operation):\n"
+            "    if operation == fcntl.LOCK_EX:\n"
+            "        pathlib.Path(os.environ['BONG_TEST_JOURNAL']).write_bytes("
+            "pathlib.Path(os.environ['BONG_TEST_PAYLOAD']).read_bytes())\n"
+            "    return original(fd, operation)\n"
+            "fcntl.flock = swap\n"
+        )
+        args = ["recover-attempt", '{"attempt_id":"a","attempt_key":"k","owner_generation":1}', "null"]
+        result = self.invoke("bong_runtime.py", args, env={"PYTHONPATH": str(hook),
+                             "BONG_TEST_JOURNAL": str(self.journal), "BONG_TEST_PAYLOAD": str(bad_journal)})
+        self.assert_refused(result)
+        self.assertEqual(self.journal.read_bytes(), bad_journal.read_bytes())
+
+    def test_lock_reread_rejects_boolean_manifest_schema(self) -> None:
+        manifest = self.generation / ".generation-inventory.json"
+        altered = self.root / "altered-manifest.json"
+        altered.write_bytes(manifest.read_bytes().replace(b'"schema":1', b'"schema":true'))
+        hook = self.root / "manifest-hook"
+        hook.mkdir()
+        (hook / "sitecustomize.py").write_text(
+            "import fcntl, os, pathlib\n"
+            "original = fcntl.flock\n"
+            "def swap(fd, operation):\n"
+            "    if operation == fcntl.LOCK_EX:\n"
+            "        pathlib.Path(os.environ['BONG_TEST_MANIFEST']).write_bytes("
+            "pathlib.Path(os.environ['BONG_TEST_PAYLOAD']).read_bytes())\n"
+            "    return original(fd, operation)\n"
+            "fcntl.flock = swap\n"
+        )
+        args = ["recover-attempt", '{"attempt_id":"a","attempt_key":"k","owner_generation":1}', "null"]
+        result = self.invoke("bong_runtime.py", args, env={"PYTHONPATH": str(hook),
+                             "BONG_TEST_MANIFEST": str(manifest), "BONG_TEST_PAYLOAD": str(altered)})
+        self.assert_refused(result)
+        self.assertEqual(self.journal.read_bytes(), self.journal_bytes)
+
+    def test_lock_reread_detects_type_change_in_additional_journal_data(self) -> None:
+        journal = {**json.loads(self.journal_bytes), "additional": 1}
+        self.journal.write_text(json.dumps(journal))
+        altered = self.root / "altered-journal.json"
+        altered.write_text(json.dumps({**journal, "additional": True}))
+        hook = self.root / "additional-hook"
+        hook.mkdir()
+        (hook / "sitecustomize.py").write_text(
+            "import fcntl, os, pathlib\n"
+            "original = fcntl.flock\n"
+            "def swap(fd, operation):\n"
+            "    if operation == fcntl.LOCK_EX:\n"
+            "        pathlib.Path(os.environ['BONG_TEST_JOURNAL']).write_bytes("
+            "pathlib.Path(os.environ['BONG_TEST_PAYLOAD']).read_bytes())\n"
+            "    return original(fd, operation)\n"
+            "fcntl.flock = swap\n"
+        )
+        args = ["recover-attempt", '{"attempt_id":"a","attempt_key":"k","owner_generation":1}', "null"]
+        result = self.invoke("bong_runtime.py", args, env={"PYTHONPATH": str(hook),
+                             "BONG_TEST_JOURNAL": str(self.journal), "BONG_TEST_PAYLOAD": str(altered)})
+        self.assert_refused(result)
+        self.assertEqual(self.journal.read_bytes(), altered.read_bytes())
+
+
 class ExistingPackagingCoverage(unittest.TestCase):
     def test_frontmatter_and_all_six_skill_names(self) -> None:
         expected = {"setup-bong-skills", "bong-plan", "bong-prototype", "bong-triage", "bong-orchestrate", "bong-review"}
@@ -153,6 +419,7 @@ class ExistingPackagingCoverage(unittest.TestCase):
             with self.subTest(skill=path.parent.name):
                 fields, _ = check_skill._split_frontmatter(read(path))
                 self.assertIsNotNone(fields)
+                assert fields is not None
                 self.assertEqual(fields["name"], path.parent.name)
                 self.assertTrue(fields["description"].startswith("Use when"))
 
