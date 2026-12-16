@@ -263,6 +263,25 @@ class ProtectedTrackerTests(unittest.TestCase):
                 bong_tracker.publish_approved_assignment(self.authority, self.tracker, "1", item, {}, "intent-approval", grant, "op1", SPEC_REVISION)
         self.assertEqual(len(self.tracker.effects), 1)
 
+    def test_completed_replay_requires_reconciliation_for_bad_readback(self):
+        item = ticket()
+        self.approve_intents("1", [item])
+        request = bong_tracker.publication_request("1", item, {}, "op1")
+        grant = self.grant("1", "op1", "create-assignment", request)
+        def publish():
+            return bong_tracker.publish_approved_assignment(self.authority, self.tracker, "1", item, {}, "intent-approval", grant, "op1", SPEC_REVISION)
+        publish()
+        saved = self.tracker.results["op1"]["matches"][0]
+        different = {**saved, "title": "changed"}
+        for result in ({"complete": False, "matches": []},
+                       {"complete": True, "matches": [different]},
+                       {"complete": True, "matches": [saved, saved]}):
+            with self.subTest(result=result):
+                self.tracker.results["op1"] = result
+                with self.assertRaisesRegex(RuntimeError, "completed.*reconcil"):
+                    publish()
+        self.assertEqual(len(self.tracker.effects), 1)
+
     def test_mismatched_scope_and_missing_grant_never_submit(self):
         item = ticket()
         self.approve_intents("1", [item])

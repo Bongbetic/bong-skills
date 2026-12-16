@@ -686,9 +686,13 @@ def _authorized_effect(authority: Authority, tracker: Any, parent: str, operatio
         raise RuntimeError("unexpected protected operation state")
     result = tracker.readback(kind, payload, operation_id)
     if not isinstance(result, dict) or result.get("complete") is not True or not isinstance(result.get("matches"), list):
+        if status == "completed":
+            raise RuntimeError("tracker readback incomplete for completed operation; reconciliation required")
         raise RuntimeError("tracker readback incomplete; operation remains pending")
     matches = result["matches"]
     if len(matches) != 1 or not isinstance(matches[0], dict) or not validate(matches[0]):
+        if status == "completed":
+            raise RuntimeError("tracker effect missing, duplicated or different for completed operation; reconciliation required")
         raise RuntimeError("tracker effect missing, duplicated or different; operation remains pending")
     def identity(obj: dict[str, Any]) -> Any:
         if kind == "create-label":
