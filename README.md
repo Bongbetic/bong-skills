@@ -8,15 +8,26 @@
   <p>Software engineering skills for coding agents.</p>
 </div>
 
-Bong Skills is a six-skill pack for spec-driven software work, distributed in a skills.sh-compatible layout. The v10 candidate keeps the current session in charge by default and separates the orchestrator from the implementer. It replaces the former Herdr integration with a host-neutral decision and recovery interface.
+**[Bong Skills v10.0.0](https://github.com/Bongbetic/bong-skills/releases/tag/v10.0.0)** · [Changelog](CHANGELOG.md) · [Upgrade guide](#project-installation-and-upgrade)
 
-**Candidate status:** The ordinary CLI can assess supplied role observations, inspect a candidate migration, lint local plans and return supported read-only projections. It does not authenticate host observations or provide the trusted host integration needed to activate an installation, grant protected access, dispatch a worker, execute protected checks, publish, or clean up. Those actions remain on hold. No live host, cross-harness direction or tracker provider is qualified by this repository's synthetic checks. Do not use the candidate as a complete autonomous delivery workflow.
+Bong Skills is a pack of six skills for coding agents. Start with an observable result, agree on how to test it, and review the finished change against that specification. The pack follows the skills.sh directory layout.
+
+## What changed in v10
+
+- **Choose the coordinator and worker separately.** Keep your current session in charge or request a transfer. A fresh worker can inherit the coordinator’s model or use a different verified model. Herdr is no longer required.
+- **Connect each change to a test.** Record the approved behavior, observe the intended failure, run the same check after implementation and review the integrated result.
+- **Resume interrupted work.** The runtime remembers accepted worker handles and checks existing GitHub issues and pull requests before resolving an interrupted submission. Uncertain outcomes stay on hold.
+- **Upgrade the whole pack together.** Projects pin one verified generation of all six skills. Preview an upgrade before activation and preserve local edits during recovery.
 
 ## Quickstart
 
-For a safe local draft, ask your agent to plan the desired change without coding or publishing. Read the draft and approve only the behavior and scope you want. This needs no installation, tracker authentication or role interview.
+Try a local plan with this prompt.
 
-For installed operations, inspect a migration preview from an independently trusted candidate first. Until a trusted installation authorizer is integrated, activation and protected workflow actions remain on hold. The steps below explain this boundary.
+> Plan a change to show only active items. Keep the original order, exclude records with no active flag, and include an empty-list test. Stop after the plan. Do not edit files or publish issues.
+
+Local planning needs no project setup or tracker login. The stock CLI can also lint plans, preview migrations and assess supplied role information. It does not authenticate those observations.
+
+**Before you enable automation**, check that your host provides the installation authorizer, scoped worker access and independent verification. The stock CLI holds activation, dispatch, protected checks, publication and cleanup without those integrations. See [what was tested](#verification-and-support-limits) before choosing a host or provider.
 
 ## Skills
 
@@ -31,11 +42,11 @@ For installed operations, inspect a migration preview from an independently trus
 
 ## Project installation and upgrade
 
-The candidate's Python runtime uses the standard library. Git and a provider CLI are required only for operations using them. Possessing a tool or authentication is not a grant to contact a service. The project uses the configuration in `skills/setup-bong-skills/templates/config.example.json` as a starting point. It does not store personal worker model choices in shared configuration.
+The v10 runtime uses only the Python standard library. Git and a provider CLI are required only for operations using them. Possessing a tool or authentication is not a grant to contact a service. The project uses the configuration in `skills/setup-bong-skills/templates/config.example.json` as a starting point. It does not store personal worker model choices in shared configuration.
 
-Obtain a separately trusted complete candidate source. From that source, the migration preview can inspect an existing project without writing to it or executing its old runtime:
+**Upgrading from v9 or earlier?** Use the complete [v10.0.0 source archive](https://github.com/Bongbetic/bong-skills/archive/refs/tags/v10.0.0.tar.gz). Verify the source independently and extract it outside the target project. Do not run the old runtime or copy individual scripts into an existing installation.
 
-Set `TRUSTED_CANDIDATE` to the absolute path of the independently trusted package root and `PROJECT` to the absolute project path. Then run:
+Set `TRUSTED_CANDIDATE` to the absolute path of the extracted package root and `PROJECT` to the absolute project path. The following preview reads the project without changing it.
 
 ```bash
 python3 "$TRUSTED_CANDIDATE"/skills/setup-bong-skills/scripts/bong_runtime.py --repo "$PROJECT" migrate preview --candidate "$TRUSTED_CANDIDATE"
@@ -87,6 +98,15 @@ A managed dependency is complete only when its current closed revision and hold-
 For interrupted GitHub parent issue or proposal creation, a trusted host can inject a GET-only `get_json(relative_path)` into `github_creation_readback(repo, kind, payload, operation_id, get_json)`. The reader performs no writes. It checks marker candidates, remote identities and content, and proposal refs and commit IDs. The host must supply trustworthy, complete GitHub responses. This helper does not authenticate the transport or establish approval. Missing, ambiguous or stale evidence holds reconciliation. Older proposals without the parent marker require manual reconciliation.
 
 Standard labels: `spec`, `ticket`, `prototype`, `needs-triage`, `needs-grilling`, `needs-human`, `ready-for-agent`, `in-progress`, `in-review`, `blocked`, `advisor-consulted`, `awaiting-merge`, `review-security`, `review-data`, `review-api`, `review-money`.
+
+## Verification and support limits
+
+| Area | Evidence and limits |
+| --- | --- |
+| Local checks | The regression suite covers Python 3.10, 3.13 and 3.14, all six skills, migration and rollback. Protected locking and migration require `fcntl`. |
+| Native workers | A separate Codex test adapter ran a worker with the coordinator’s model and another with a different model. It restricted output to test data and recovered a live turn after the submitting process ended. The adapter and its test authorization are outside this package. |
+| GitHub | A private sandbox exercise recovered interrupted parent, assignment and draft pull request creation without duplicates. Reopening a prerequisite blocked work. Moving the pull request head invalidated the earlier evidence. |
+| Other integrations | Production host deployment, writers sharing one project, cross-harness transfers, Gitea and GitLab still need live qualification. A person must independently verify the final result and authorize a merge. |
 
 ## Development and qualification
 

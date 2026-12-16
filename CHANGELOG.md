@@ -2,18 +2,36 @@
 
 All notable changes to bong-skills are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased] - v10 candidate
+## [10.0.0](https://github.com/Bongbetic/bong-skills/releases/tag/v10.0.0) - 2026-12-16
 
-### Changed
+This release aligns the public version with runtime generation 10. The previous public preview was v0.1.0. Version 9 was a development milestone.
 
-- Separate orchestration and implementation choices, preserve the current session by default, and require verified model identity and scoped host authority before writes.
-- Define a spec-driven, risk-based plan, an independently observed test-first cycle, integrated acceptance, resumable recovery and a human merge decision.
-- Replace the retired Herdr integration with a host-neutral runtime and a complete project-pinned generation. Migration reads old files as data and uses a separately trusted candidate.
+### Breaking changes and upgrade
 
-### Limitations
+- Herdr and its launcher have been removed. Choose the orchestrator and worker through the host. Personal model choices stay outside shared project configuration.
+- Upgrade all six skills together. Use a trusted copy of the new release to preview the target project. Settle outstanding workers and external writes before activation. The old runtime is read only as data.
+- Activation and recovery require a trusted host authorizer. The stock CLI supports local planning, inspection and migration previews. It cannot authorize protected writes on its own.
 
-- Candidate decisions and synthetic checks do not qualify a live host, cross-harness route or tracker provider. The stock CLI cannot supply the trusted authorizer required for installation and protected operations. Activation, worker dispatch, protected checks, publication and cleanup remain on hold without an integrated trusted host.
-- Release depends on independent qualification of the exact frozen package, migration and rollback cases, real host and provider operations, and the assembled user journey. No production or effectiveness claim is made.
+### Added
+
+- Keep the current coordinator by default, inherit its model for a fresh worker or request a different verified model. Recheck identity, permissions, checkout and time limits before work starts.
+- Tie acceptance conditions to an approved specification revision, observed failing and passing tests, an independent review and the integrated build. Changes to the head, base, rules or blockers invalidate affected decisions.
+- Pin the complete skill inventory per project. Validate the active installation and rollback files before loading modules. Preserve intervening edits when recovery cannot safely restore a backup.
+
+### Fixed
+
+- Preserve the accepted worker handle across restarts. Hold a conflicting lookup or an uncertain handoff instead of submitting a second request.
+- Read paginated GitHub dependencies and verify parent identities against the configured repository. Recheck reopened blockers before granting work.
+- Reconcile interrupted issue and pull request creation against existing remote objects. Reject duplicate or stale evidence. Report a completed operation accurately when a later read cannot confirm it.
+- Reject ambiguous JSON fields, invalid generation identifiers and timeout requests that exceed project policy.
+
+### Verification and limits
+
+The regression suite passed 760 tests on each of Python 3.10, 3.13 and 3.14. An external Codex test adapter exercised inherited and different-model workers with bounded test output. A private GitHub exercise recovered the original parent issue, assignment and draft pull request after forced publisher interruptions. It also verified child closure and rejection of a changed pull request head.
+
+The test adapter and fixture authorization are not bundled. Production host deployment, shared-project concurrency, cross-harness transfers, live Gitea and GitLab support, and independent human acceptance remain unverified. No comparative performance or independent security audit claim is made.
+
+[Upgrade guide](https://github.com/Bongbetic/bong-skills/blob/v10.0.0/README.md#project-installation-and-upgrade) · [Changes since the preview](https://github.com/Bongbetic/bong-skills/compare/v0.1.0...v10.0.0)
 
 ## v9 development (historical)
 
