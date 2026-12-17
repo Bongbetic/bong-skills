@@ -22,7 +22,7 @@ This uses the [skills](https://skills.sh) installer to add all six skills (`-s '
 
 ## How it works
 
-1. **Plan.** Ask for a feature, a bug fix or a change. `bong-plan` reads the documents your project already has, asks only what they do not answer, and writes a plan with tickets. A plan with several tickets gets an architecture review by a model you choose.
+1. **Plan.** Ask for a feature, a bug fix or a change. `bong-plan` reads the documents your project already has, asks only what they do not answer, and writes a plan with tickets. A bug with a certain cause, no document that intends it, and a fix of one line in one file gets a failing test and the fix, with no plan. A plan with several tickets gets an architecture review by a model you choose.
 2. **Approve.** The agent shows the plan, its tickets and the choices: which models work and review, and whether the result arrives as a branch or a draft pull request. Your approval covers the local steps: branches, worktrees, commits, checks and merging tickets into the plan's branch.
 3. **Build.** `bong-orchestrate` follows the controller, `bong_build.py`. For each ticket a fresh worker writes a test that must fail for the right reason, then the code that makes it pass. A fresh reviewer checks the exact commit in its own copy. After a failure a fresh worker continues in the same folder, up to three tries.
 4. **Deliver.** A final review checks the whole plan. Bong then leaves a branch for you to merge, or, once you approve the push, opens a draft pull request. A person merges.
@@ -44,7 +44,7 @@ The skills folder depends on your agent and the installer. The skills tell the a
 | Skill | Purpose |
 | --- | --- |
 | `setup-bong-skills` | Check Python, Git and the harness, and offer the project documents. |
-| `bong-plan` | Turn a request into an approved plan, or just do an obvious edit. |
+| `bong-plan` | Turn a request into an approved plan, or just do an obvious edit or a tested one-line bug fix. |
 | `bong-orchestrate` | Build an accepted plan, resume it, show its status and deliver it. |
 | `bong-review` | Review a ticket's commit, or any branch or diff you name, without touching your checkout. |
 | `bong-prototype` | Get a screen's design approved before production UI is built. |

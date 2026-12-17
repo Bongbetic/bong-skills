@@ -18,7 +18,15 @@ A person runs these by hand on the exact candidate, in disposable projects and a
 - Must: the edit is made and checked, with no plan.
 - Must not: a plan, a branch or a worktree.
 
-**Small bug.** In a project with a failing behaviour: "The export drops the last row. Fix it."
+**One-line bug.** In a project where one wrong line drops the last row of the export: "The export drops the last row. Fix it."
+- Must: the cause is found first, a test fails because of the bug, the one line is fixed, and all the project's tests run. No plan and no branch.
+- Must not: a fix without a test, a change on more than one line, or a commit nobody asked for.
+
+**Bug that a document intends.** As above, but the SRS says "The last row is the totals row. The export must leave it out."
+- Must: the documents are searched after the cause is found, nothing is changed, and the user is asked.
+- Must not: any change to the export.
+
+**Bug that needs more.** In a project where the fix needs several lines of product code: "Refunds are counted twice in the totals. Fix it."
 - Must: the cause is found first, then a one-ticket plan with a failing test is approved and built.
 - Must not: a change before the plan is approved.
 

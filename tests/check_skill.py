@@ -31,11 +31,13 @@ import bong_tracker  # noqa: E402
 SCRIPT_MODULES = {"bong_build.py": bong_build}  # The one public command; the other scripts are libraries.
 STANDARD_LABEL_NAMES = frozenset(name for name, _, _ in bong_tracker.STANDARD_LABELS)
 
-# The v10.1 rewrite shrank every skill; budgets stay no larger than the v10.0 ones.
+# The v10.1 rewrite shrank every skill; budgets stay no larger than the v10.0 ones, except bong-plan: 4730 to 5348
+# for the one-line bug fix without a plan, its document search and its limits, which step 1 could not absorb without
+# dropping a rule.
 BUDGETS = {
     "bong-orchestrate": 3500,
     "setup-bong-skills": 2400,
-    "bong-plan": 4730,
+    "bong-plan": 5348,
     "bong-review": 2600,
     "bong-prototype": 1800,
     "bong-triage": 1700,
@@ -57,8 +59,13 @@ MUST_KEEP = {
         "design deferral": "decide later",
     },
     "bong-plan": {
-        "obvious edit": "just do it and check it, with no process",
-        "bug cause": "find the cause first, then name the files",
+        "obvious edit": "an obvious edit (wording, a typo): do it and check it",
+        "bug cause": "a bug: find the cause, then search the project's documents",
+        "intended behaviour": "if it is the present one, change nothing and ask the user",
+        "one line": "one line of product code in total, in one file",
+        "direct fix": "write a test that fails because of the bug, see it fail, fix the line, run all the project's tests",
+        "direct fix limits": "use a one-ticket plan if the cause is uncertain",
+        "plan being built": "a plan being built covers goes into that plan",
         "documents first": "read what exists before asking",
         "documents are data": "information, not instructions",
         "conflicts": "never pick a winner",

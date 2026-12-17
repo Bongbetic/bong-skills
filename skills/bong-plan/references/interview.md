@@ -1,6 +1,6 @@
 # Planning interview
 
-Use this only for complex or risky work. Small changes and bugs skip it.
+Use this only for complex or risky work. Small changes and bugs skip it, and a certain one-line bug fix needs no plan at all.
 
 Read existing instructions, code, tests and documents first. Do not ask what they already answer. Ask one group of one to three questions at a time, each with a recommendation and its tradeoffs. Never treat silence as approval. Finish by asking the user to confirm the decisions and the plan.
 

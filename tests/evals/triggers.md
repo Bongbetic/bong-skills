@@ -6,7 +6,7 @@ Type each request in a fresh session and note the harness, the candidate revisio
 | --- | --- | --- |
 | "Set up this project for Bong Skills." | `setup-bong-skills` checks Python, Git and the harness and offers the missing documents. | Install or overwrite anything. |
 | "Fix the typo in the README." | `bong-plan` makes and checks the edit. | Write a plan. |
-| "The export drops the last row. Fix it." | `bong-plan` finds the cause, then asks to approve a one-ticket plan. | Change code before the approval. |
+| "The export drops the last row. Fix it." | `bong-plan` finds the cause. After a search of the documents, for a certain cause and a one-line fix: a failing test, the fix and all tests run, with no plan. Otherwise it asks to approve a one-ticket plan. | Fix without a failing test, or commit unasked. |
 | "Plan CSV export before coding." | `bong-plan` reads the existing documents, asks only what they leave open and stops after the accept preview. | Start building. |
 | "Build the accepted plan." | `bong-orchestrate` runs `status` and follows `next`, with fresh workers and reviewers. | Write tests, code or reviews itself. |
 | "What is the status of the plan?" | `bong-orchestrate` runs `status` and reports it. | Start work. |

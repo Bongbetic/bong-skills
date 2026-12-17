@@ -259,10 +259,10 @@ If this fails, return to v9's flow and port the good parts of v10 to it.
 **Step 4: Planning and skill text**
 
 - [x] Rewrite the six skills around the new commands, with each caution stated once and descriptions that cover bugs and small changes. Update `tests/check_skill.py` in the same change.
-- [ ] Small-task route for small changes and bugs: outcome, scope, criteria and a check. Obvious edits get no process. A bug's cause is found before files are named. The 20 domains apply only to complex or risky work.
+- [x] Small-task route for small changes and bugs: outcome, scope, criteria and a check. Obvious edits get no process. A bug's cause is found before files are named. The 20 domains apply only to complex or risky work. Owner's decision on 2026-12-17: a bug with a certain cause and a fix of one line in total needs no plan, but it needs a failing test first, and the project's documents are checked before the fix. If they say the present behaviour is intended, nothing is changed and the user is asked.
 - [x] Existing project documents. On 2026-12-16 all four CLIs found the code conflict and asked the user. Test with an SRS, two ADRs (one superseded), an unfinished older plan and one conflict with the code.
 - [x] Architecture review by the chosen model, run live in all four CLIs. A plan with an unanswered blocker cannot be accepted.
-- [ ] Restore the installation command in the README, and update the protocol, repository instructions and changelog.
+- [x] Restore the installation command in the README, and update the protocol, repository instructions and changelog.
 - [x] Run one complete plan from an ordinary request, with the skills loaded in an isolated project. On 2026-12-16 a three-ticket plan was delivered in Claude Code, Codex, Copilot and pi. Only Claude Code found the skills by itself. Codex and Copilot were told the folder, and pi was started with only these skills.
 
 ### Next
@@ -286,7 +286,8 @@ Only after the new flow works in all four CLIs.
 **Step 7: Release**
 
 - [x] Repeat the main demonstration on the final candidate (skills fingerprint `bc95132201823110`): 219 tests on Python 3.10 and on the default version, a clean installation, upgrades from v9 and v10.0.0 with identical files, and the three-ticket plan with an SRS change delivered in all four CLIs. Two earlier candidates were withdrawn: one refused a plan after a current document changed, and one counted a rejected test as two tries.
-- [ ] Repeat the screen, empty project, small bug, draft pull request and GitHub issue cases on the final candidate. They passed on earlier builds, except that a small bug was once fixed directly without a plan.
+- [x] Test the small-bug route live on 2026-12-17 (skills fingerprint `f0b056f6d81b5908`; only `bong-plan` text differs from the candidate above, and the three-ticket build was not repeated for it). Three cases: a one-line bug, a "bug" that the SRS requires, and a fix in two files. Claude Code, Codex and Copilot handled all three correctly. pi with GLM 5.3 Flash opened the skill in 4 of 9 runs by itself, and in 3 of 3 when the request named the skills folder. The 6 of those 7 that finished were correct, and one stopped at a provider rate limit. In the 5 runs where it did not open the skill, it changed code against the SRS once and fixed the two-file bug without a plan three times.
+- [ ] Repeat the screen, empty project, draft pull request and GitHub issue cases on the final candidate. They passed on earlier builds.
 - [ ] Commit, push, release and global installation, each with the owner's approval.
 - [x] Replace the outdated milestone names in `tests/evals/smoke.md`.
 - [x] Support table in the README, listing only what was demonstrated per harness.
