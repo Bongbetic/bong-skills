@@ -288,7 +288,8 @@ Only after the new flow works in all four CLIs.
 - [x] Repeat the main demonstration on the final candidate (skills fingerprint `bc95132201823110`): 219 tests on Python 3.10 and on the default version, a clean installation, upgrades from v9 and v10.0.0 with identical files, and the three-ticket plan with an SRS change delivered in all four CLIs. Two earlier candidates were withdrawn: one refused a plan after a current document changed, and one counted a rejected test as two tries.
 - [x] Test the small-bug route live on 2026-12-17 (skills fingerprint `f0b056f6d81b5908`; only `bong-plan` text differs from the candidate above, and the three-ticket build was not repeated for it). Three cases: a one-line bug, a "bug" that the SRS requires, and a fix in two files. Claude Code, Codex and Copilot handled all three correctly. pi with GLM 5.3 Flash opened the skill in 4 of 9 runs by itself, and in 3 of 3 when the request named the skills folder. The 6 of those 7 that finished were correct, and one stopped at a provider rate limit. In the 5 runs where it did not open the skill, it changed code against the SRS once and fixed the two-file bug without a plan three times.
 - [ ] Repeat the screen, empty project, draft pull request and GitHub issue cases on the final candidate. They passed on earlier builds.
-- [ ] Commit, push, release and global installation, each with the owner's approval.
+- [x] Commit, push and release, each with the owner's approval. Merged in pull request #4 and released as v10.1.0 on 2026-12-17 (release commit `c07f0da`).
+- [ ] Global installation on the owner's machine. The owner chose to leave it for now.
 - [x] Replace the outdated milestone names in `tests/evals/smoke.md`.
 - [x] Support table in the README, listing only what was demonstrated per harness.
 
