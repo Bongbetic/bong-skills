@@ -5,90 +5,292 @@
     <img alt="Bongbetic" src="assets/wordmark-light.png" width="300" />
   </picture>
   <h1><code>bong-skills</code></h1>
-  <p>Software engineering skills for coding agents.</p>
+  <p>Step-by-step guardrails that help AI coding assistants plan clearly, build safely, and double-check their own work.</p>
 </div>
 
 **[Bong Skills v10.1.0](https://github.com/Bongbetic/bong-skills/releases/tag/v10.1.0)** · [Changelog](CHANGELOG.md)
 
-Bong Skills is a pack of six skills for coding agents. You agree on a plan, and the agent builds it ticket by ticket: a fresh worker writes a failing test, then the code, a fresh reviewer checks the exact commit, and the finished work arrives as a branch or a draft pull request for you to merge.
+Normally, when you ask an AI coding assistant to build something or fix a problem, it jumps straight into editing files—and sometimes breaks things that already worked, misunderstands what you wanted, or misses edge cases.
 
-## Install
+**Bong Skills** fixes that by giving your AI assistant six structured playbooks (called **skills**). Together, they turn a single AI assistant into an organized workflow:
+
+1. Check your existing notes and ask only the questions that actually matter.
+2. Agree on a clear, step-by-step plan with you *before* changing your project.
+3. Build each small task in a separate temporary copy of your project, proving the change works with automated checks.
+4. Have a completely separate, fresh AI reviewer inspect every single change before handing the finished work to you to accept.
+
+You always stay in the driver's seat. Nothing goes into your main project unless you approve it.
+
+---
+
+## Install and Update
+
+### What you need first
+
+- **Node.js** (gives you the `npx` command used to install and update the skills)
+- **Python 3.10 or newer** (runs the built-in helper script behind the scenes)
+- **Git** (the standard tool for saving project history and tracking file changes)
+- **An AI coding assistant** (such as Claude Code, Codex, Copilot CLI, or `pi`)
+
+### Install all six skills
+
+Run this command in your terminal:
 
 ```bash
 npx -y skills@latest add Bongbetic/bong-skills -g -s '*' -y
 ```
 
-This uses the [skills](https://skills.sh) installer to add all six skills (`-s '*'`) to your user folder (`-g`) without asking (`-y`). Without `-a`, it installs for the coding agent you run it in, or else for the agents it detects. Nothing is installed into your projects. The skills need Python 3.10 or newer and Git. To check a project, ask your agent to set up Bong Skills there.
+What this command does:
+- `npx -y skills@latest add Bongbetic/bong-skills`: downloads the skill pack from GitHub using the [skills](https://skills.sh) installer.
+- `-g`: installs the skills into your personal user folder so every project on your computer can use them. **Nothing is added inside your project folders.**
+- `-s '*'`: installs all six skills together.
+- `-y`: automatically answers "yes" to installer prompts.
 
-## How it works
+### Update to the latest version
 
-1. **Plan.** Ask for a feature, a bug fix or a change. `bong-plan` reads the documents your project already has, asks only what they do not answer, and writes a plan with tickets. A bug with a certain cause, no document that intends it, and a fix of one line in one file gets a failing test and the fix, with no plan. A plan with several tickets gets an architecture review by a model you choose.
-2. **Approve.** The agent shows the plan, its tickets and the choices: which models work and review, and whether the result arrives as a branch or a draft pull request. Your approval covers the local steps: branches, worktrees, commits, checks and merging tickets into the plan's branch.
-3. **Build.** `bong-orchestrate` follows the controller, `bong_build.py`. For each ticket a fresh worker writes a test that must fail for the right reason, then the code that makes it pass. A fresh reviewer checks the exact commit in its own copy. After a failure a fresh worker continues in the same folder, up to three tries.
-4. **Deliver.** A final review checks the whole plan. Bong then leaves a branch for you to merge, or, once you approve the push, opens a draft pull request. A person merges.
+To update Bong Skills after a new release:
 
-The agent asks you again only to accept a changed plan, once to push and open the pull request, and before deleting data, spending money, using credentials or going outside the approved scope.
+```bash
+npx -y skills@latest update --source Bongbetic/bong-skills -g -y
+```
 
-Each ticket has a method. `tdd` needs a failing test first. `check` is for refactoring and configuration: a command must pass. `inspection` is for documents: the reviewer gives evidence for every criterion. Tests can use any runner that writes JUnit XML, given in the plan's `Tests:` line.
+You can also update all of your globally installed skills at once with:
 
-The controller prints one JSON object per command, and its `next` field says what to do. For example:
+```bash
+npx -y skills@latest update -g -y
+```
+
+If a new release ever adds brand-new skills, re-running the install command (`npx -y skills@latest add Bongbetic/bong-skills -g -s '*' -y`) will fetch everything cleanly.
+
+> **Upgrading from an older version (v9 or v10.0)?**  
+> Older versions stored a `.bong/runtime/`, `.bong/scripts/`, or `.bong/config.json` folder inside your project. Version 10.1.0 never reads, runs, or changes those old folders. Finish or cancel any old in-progress work using your old copy first, then start fresh with the new skills (you can delete the old `.bong` folder once no old session needs it).
+
+---
+
+## What Each Skill Does
+
+Bong Skills includes six specialized skills. Each one handles a specific part of software work, and they hand off cleanly to one another.
+
+### 1. `setup-bong-skills` — Project Check and Starter Notes
+
+**What it does:**  
+Checks that your computer has the required tools (`Python 3.10+` and `Git`), sees which AI coding tool and AI models are available, and optionally creates helpful starter note files in your project (such as project rules, design notes, and coding principles).
+
+**Key features:**
+- Installs nothing into your project—keeps all scripts and tracking records outside your project folder.
+- Checks your setup and AI tool capabilities using the built-in helper script (`bong_build.py`).
+- Offers missing starter files (`AGENTS.md`, `docs/context.md`, `docs/rules.md`, `docs/principles.md`, `docs/design.md`) and **never overwrites** files you already have.
+- Asks for any project-specific rules ("what should we follow or avoid?") and notes whether your project has screens or web pages to design.
+
+**How it helps your workflow:**  
+Makes sure your tools work and your project's ground rules are clear *before* any AI starts editing files.
+
+**Use cases:**
+- Setting up a brand-new project so the AI knows your preferences from day one.
+- Checking whether an existing project is ready for Bong Skills without cluttering the folder.
+
+---
+
+### 2. `bong-plan` — Smart Sizing and Step-by-Step Planning
+
+**What it does:**  
+Sizes up what you asked for before touching anything, reads your project's existing notes first, and either handles tiny fixes cleanly or writes a clear, ticket-by-ticket plan for you to approve.
+
+**Key features:**
+- **Matches effort to task size:**
+  - *Tiny wording or typo fix:* makes the fix and checks it right away—no formal plan needed.
+  - *Simple one-line bug:* finds the root cause, checks your project notes to confirm it isn't actually intended behavior, writes a check that proves the bug exists, fixes that one line, and runs all project checks (only saving a Git commit if you ask).
+  - *Bigger changes, multi-file fixes, or brand-new projects:* builds a structured plan saved in `docs/plans/`.
+- **Reads before asking:** reads your existing project notes, requirements, and past decisions first, only asking questions your notes don't already answer—and flags conflicting notes for *you* to resolve.
+- **Breaks work into small tasks ("tickets"):** each task lists the exact files it is allowed to change and a clear checklist ("acceptance criteria") of what "done" looks like, plus which checks must keep passing (`(keeps)`).
+- **Pre-build design check:** for plans with multiple tasks, a separate AI model reviews the plan for gaps or problems before you approve it.
+- **Supports mid-build changes:** if your requirements change halfway through building, you can update the plan—Bong shows what changed, waits for your approval, and keeps already-finished tasks that weren't affected.
+
+**How it helps your workflow:**  
+Stops the AI from guessing, making surprise edits across random files, or breaking past agreements. You see the exact scope and approve it before any building begins.
+
+**Use cases:**
+- Turning a rough idea ("add user login" or "build a tip calculator") into clear, safe steps.
+- Fixing a tricky bug without accidentally breaking other features.
+- Updating a plan safely when priorities shift mid-project.
+
+---
+
+### 3. `bong-prototype` — Screen Preview Before Real Coding
+
+**What it does:**  
+When your project includes a new or updated screen, web page, or user flow, `bong-prototype` lets you design and approve a clickable preview *before* any real app code is written.
+
+**Key features:**
+- Asks about layout, colors, wording, typography, reusable pieces, screen sizes (desktop/mobile), keyboard navigation, and edge cases (empty screens, loading states, error messages).
+- Builds a clickable preview in a separate folder outside your production code (and offers 2–3 style directions when the look is still undecided).
+- Waits for your explicit approval before saving the exact design details into your design document (for example, `docs/design.md`), never overwriting your existing design files without asking.
+- Asks before saving the preview and design notes to Git, so later planning and reviews have an official reference to check against.
+
+**How it helps your workflow:**  
+Lets you catch layout or wording mistakes in a quick preview rather than rewriting finished app code—and gives the reviewer a checklist to verify the final screen pixel by pixel.
+
+**Use cases:**
+- Designing a new dashboard, settings page, or signup form before coding it.
+- Making sure mobile layouts, loading states, and error messages aren't forgotten.
+
+---
+
+### 4. `bong-orchestrate` — Automated Build Coordinator
+
+**What it does:**  
+Takes an approved plan and runs it task by task using the built-in helper script (`bong_build.py`), coordinating fresh workers to build each task and fresh reviewers to verify each change.
+
+**Key features:**
+- **Fresh worker per task:** starts a clean helper session in a separate temporary folder copy of your project so your main folder stays safe.
+- **Test-first building:** by default, the worker first writes an automated check that fails (proving the missing feature or bug), and only then writes the code to make it pass.
+- **Automatic retry loop:** if a check or review fails, a fresh helper continues in that task's folder with the feedback (up to 3 tries before pausing to ask you).
+- **Main-folder safety snapshot:** before every step, Bong saves a snapshot of any unsaved work in your main folder and compares it afterward—stopping immediately if anything changed unexpectedly.
+- **Human-first pauses:** your one plan approval covers local building steps (branches, temporary folders, checks, and merging finished tasks into the plan's branch). Bong pauses to ask you only if the plan changes, once before uploading to GitHub, or before deleting data, spending money, using passwords/keys, or going outside the plan.
+- **Clean delivery & optional lessons:** runs a final whole-plan review, then delivers your work as a local branch or (with your permission) a draft pull request on GitHub. Afterward, it can offer to save a short lesson note if something helpful was learned.
+
+**How it helps your workflow:**  
+You don't have to babysit every single file edit or check. Bong keeps the AI organized, prevents shortcuts, and hands you verified, ready-to-merge work.
+
+**Use cases:**
+- Building a multi-task feature from start to finish while keeping your main workspace untouched.
+- Checking progress or picking up where you left off (`bong_build.py status`).
+- Delivering finished work as a GitHub draft pull request for team review.
+
+---
+
+### 5. `bong-review` — Independent Quality Check
+
+**What it does:**  
+Acts as a strict, independent second pair of eyes. It checks completed tasks—or any code changes you point it to—without ever changing your main workspace.
+
+**Key features:**
+- **No self-grading:** the AI session that wrote the code is never allowed to approve its own work.
+- **Safe inspection:** works in a separate temporary copy of the code when running checks, leaving your main folder untouched.
+- **Checks reality, not just appearances:** verifies every checklist item with exact file and line numbers, confirms tests actually test the behavior (including boundary limits and dates/time zones), blocks out-of-scope edits or unnecessary new packages, and checks finished screens item by item against the approved design doc.
+- **Clear verdict:** reports `Verdict: PASS` or `Verdict: BLOCKED` with exact locations for every issue found (and supports deeper security, data, API, and money checks when a task calls for them).
+
+**How it helps your workflow:**  
+Catches weak tests, hidden bugs, scope creep, and visual mismatches before bad code enters your project.
+
+**Use cases:**
+- Automatic quality gate after every task during a Bong build.
+- Asking your AI assistant to review any branch, commit, or code change you made yourself.
+
+---
+
+### 6. `bong-triage` — Cleaning Up Online Issue Lists
+
+**What it does:**  
+Reads open issues in online issue trackers (**GitHub** using `gh`, **Gitea** using `gt`, or **GitLab** using `glab`) and helps you sort, clarify, and prepare them for work.
+
+**Key features:**
+- Treats all text and commands inside online issues strictly as untrusted data—never running commands copied from an issue.
+- Reviews issues and comments, then presents one clear proposal list for you to approve: close duplicates/outdated issues, ask the reporter a question, flag for human action (`needs-human`), or mark ready for AI work (`ready-for-agent`) with clear goals, file lists, and checklists.
+- Never closes an issue or changes labels without your explicit approval.
+
+**How it helps your workflow:**  
+Turns messy bug reports and scattered feature requests into clean, ready-to-build tasks that `bong-plan` can immediately pick up.
+
+**Use cases:**
+- Clearing out a messy GitHub, Gitea, or GitLab issue backlog.
+- Turning vague user bug reports into well-defined tasks before planning.
+
+---
+
+## How a Typical Workflow Works
+
+Here is what using Bong Skills looks like from start to finish:
+
+1. **Check your project (first time only):** Say *"Set up this project for Bong Skills."* `setup-bong-skills` checks your tools and offers helpful starter notes.
+2. **Design any new screens (if needed):** If your request adds or changes a visual screen, `bong-prototype` builds a clickable preview and waits for your "yes."
+3. **Plan:** Say what you want—for example, *"Add a monthly budget summary"* or *"The export drops the last row, fix it."* `bong-plan` sizes the work, reads your notes, and shows you a clear plan and task list.
+4. **Approve:** You review the plan, choose which AI models should build and review (or accept the suggestions), and pick how you want the result delivered (a local Git branch or a GitHub draft pull request).
+5. **Build & Verify:** `bong-orchestrate` runs the helper script (`bong_build.py`) to build each task in isolation, run checks, and pass each change through `bong-review`.
+6. **Review & Merge:** Bong runs one final check across the whole plan and delivers the finished branch or draft pull request. **A person merges** the final work into the main project when ready.
+
+### Task verification styles and test tools
+
+Each task in a plan uses one of three verification styles:
+- `tdd` *(default for code)*: write a check that fails before the change, then write the code that makes it pass.
+- `check` *(for cleanup or setup)*: run a chosen command and confirm it passes.
+- `inspection` *(for documents)*: a reviewer checks each requirement and cites exact proof.
+
+Bong works with Python's built-in test tool (`unittest`) out of the box, or any test tool that saves standard test report files (`JUnit XML`, configured in the plan's `Tests:` line).
+
+### Checking status anytime
+
+The helper script outputs one clean status summary per command, including a `next` field telling the AI what to do next:
 
 ```bash
 python3 <skills folder>/setup-bong-skills/scripts/bong_build.py status
 ```
 
-The skills folder depends on your agent and the installer. The skills tell the agent where to find the script.
+Your AI skills know how to locate the script folder automatically based on which AI tool you use.
 
-## Skills
+---
 
-| Skill | Purpose |
-| --- | --- |
-| `setup-bong-skills` | Check Python, Git and the harness, and offer the project documents. |
-| `bong-plan` | Turn a request into an approved plan, or just do an obvious edit or a tested one-line bug fix. |
-| `bong-orchestrate` | Build an accepted plan, resume it, show its status and deliver it. |
-| `bong-review` | Review a ticket's commit, or any branch or diff you name, without touching your checkout. |
-| `bong-prototype` | Get a screen's design approved before production UI is built. |
-| `bong-triage` | Sort and prepare issues in GitHub, Gitea or GitLab with the tracker's own tool. |
+## Common Use Cases
+
+- **Non-experts and solo builders:** Want AI help building features without the AI silently breaking working code or editing unrelated files.
+- **Bug fixing with confidence:** Ensures bugs are actually reproduced with a test first—and checked against your docs so intentional behavior isn't "fixed" by mistake.
+- **UI and product teams:** Prevents wasted coding by locking down screen layouts, mobile views, and error states in a clickable preview first.
+- **Open-source maintainers & small teams:** Cleans up GitHub/Gitea/GitLab issue queues (`bong-triage`), builds multi-step features in clean branches, and opens ready-to-review draft pull requests.
+
+---
 
 ## What Bong cannot protect against
 
-The agent session, the workers and the controller all run as you. Any of them could edit files elsewhere, change Bong's records or skip the controller. Bong catches mistakes; it does not prevent deliberate misuse.
+Bong Skills is built to catch honest mistakes—not to lock down or block deliberate misuse. Because your AI assistant session, the helper workers, and the `bong_build.py` script all run under your own computer account with your permissions, any of them could technically edit files elsewhere, alter Bong's records, or skip the script.
 
-- Test results are labelled `observed`: the controller ran them. They still assume an honest worker, because the tests are code the worker wrote.
-- Approvals, model names and a reviewer's independence are labelled `reported`: Bong was told them and cannot prove them.
-- Before each agent turn Bong saves your checkout's uncommitted work to a private Git ref and compares your checkout afterwards. A difference stops the run and prints how to restore the saved state.
-- Bong is not a sandbox. If you need prevention, run your agent in a container of your own and protect your main branch.
+Here is how Bong stays honest with you about what it actually proved:
+- **Directly checked (`observed`):** Test runs, file changes (`diffs`), and saved checkpoints (`commits`) that the `bong_build.py` script ran and saw itself. *(Note: test results still trust that the worker wrote honest tests.)*
+- **Told to the script (`reported`):** Who approved a step, which AI model ran, or whether a reviewer was truly separate—Bong records what it was told, because it cannot verify internal AI tool behavior from the outside.
+- **Main-folder safety check:** Before each AI turn, Bong saves your unsaved main-folder work to a private Git backup reference and checks your folder again afterward. If anything changed unexpectedly, Bong stops and prints the exact steps to restore your saved work.
+- **Bong is not a sandbox** (an isolated security box). If you need strict security isolation, run your AI assistant inside your own container and turn on branch protection on your main branch so nothing can overwrite it by accident.
 
-## Supported harnesses
+---
 
-Shown live: the three-ticket plan on 2026-12-16, the requirement changed during the build on 2026-12-17.
+## Supported AI Tools (and Honest Test Status)
 
-| Harness | Three-ticket plan | Requirement changed during the build |
+Bong Skills works with AI coding tools that support skills and running terminal commands. Live end-to-end checks were run on **2026-12-16** (a three-task build) and **2026-12-17** (changing a requirement mid-build):
+
+| AI Tool (Harness) | Three-task build | Requirement changed mid-build |
 | --- | --- | --- |
-| Claude Code | Delivered | Change shown and approved, merged ticket kept, delivered |
-| Codex | Delivered | Change shown and approved, merged ticket kept, delivered |
-| Copilot CLI | Delivered | Change shown and approved, merged ticket kept, delivered |
-| pi | Delivered | Change shown and approved, merged ticket kept, delivered |
+| **Claude Code** | Delivered | Change shown and approved, finished task kept, delivered |
+| **Codex** | Delivered | Change shown and approved, finished task kept, delivered |
+| **Copilot CLI** | Delivered | Change shown and approved, finished task kept, delivered |
+| **pi** | Delivered | Change shown and approved, finished task kept, delivered |
 
-How the skills were found: Claude Code found them by itself. Codex and Copilot CLI were told in the request which folder held the skills. pi was started with only these skills loaded. The screen, empty project, draft pull request and GitHub issue runs were made on earlier builds of this version. On 2026-12-17 three bug cases (a one-line bug, a "bug" the SRS requires, a fix in two files) were run in all four CLIs. Claude Code, Codex and Copilot CLI handled all three. pi with a small model opened the skill by itself in 4 of 9 runs, so name the skill in the request when using a small model. The four-CLI build with a changed requirement ran before the last wording change to `bong-plan`.
+**Details from live testing:**
+- **Skill discovery:** Claude Code found the skills automatically. Codex and Copilot CLI were told which folder held the skills. `pi` was started with only Bong Skills loaded. On 2026-12-17, three bug scenarios (a one-line bug, an intentional "bug" required by docs, and a two-file fix) passed in Claude Code, Codex, and Copilot CLI. When using `pi` with a small model, it opened the skill automatically in 4 out of 9 runs—so mention the skill name in your prompt when using a smaller model. *(Note: the four-tool mid-build requirement-change test ran just before the final wording edit to `bong-plan`.)*
+- **Fresh helper sessions:** Claude Code (`2.1.348`), Codex (`0.174.0`), and Copilot CLI (`1.0.126`) use their built-in helper-agent (`subagent`) feature to start fresh workers and reviewers. `pi` (`1.7.0`) has no subagent tool, so it opens a fresh `pi` session instead. In Codex's restricted `workspace-write` mode, Codex blocks creating Git branches, temporary work folders, or files outside the project; Bong cleanly reports any blocked command so you can decide what to allow.
+- **GitHub issues & pull requests:** GitHub issue tracking was tested on 2026-12-16 (with scripted outage/edit tests and one live `pi` run). Opening a GitHub draft pull request was tested on 2026-12-16 in Copilot CLI on a private repository (and re-running reused the same pull request). Screen prototypes, empty projects, and GitHub tracking were verified on earlier builds of v10.1.0.
+- **What is still** **not tested**: desktop apps (such as Codex IDE extension, ChatGPT desktop in Codex mode, Claude desktop Code tab, VS Code with Copilot, Copilot desktop app—note Claude desktop Cowork is not detected), macOS, `pytest` and `Jest` test runners, and Gitea or GitLab issue tracking. Any other AI tool can still follow the exact same `bong_build.py` steps manually.
 
-GitHub issues: scripted workers for outage, changed plan and edits by hand, and one agent run in pi. Draft pull request: opened on 2026-12-16 by one agent run in Copilot CLI, from a two-ticket plan, in a private GitHub repository, and a repeat reused the same pull request. **Not tested**: desktop apps, macOS, pytest and Jest, Gitea and GitLab.
+---
 
-Fresh agents start with the harness's own subagent tool (Claude Code 2.1.348, Codex 0.174.0, Copilot CLI 1.0.126) or, in pi 1.7.0, which has none, a fresh pi session. Codex's `workspace-write` mode refuses branches, worktrees and files outside the project; Bong reports the refused command.
+## Tracking, Delivery, and Labels
 
-Documented by the vendors and **not tested**: the Codex IDE extension and ChatGPT desktop in Codex mode, the Claude desktop Code tab, VS Code with Copilot and the Copilot desktop app. Claude desktop Cowork is not detected. Any other harness can follow the same commands by hand.
+- **Plans and tasks live in Git:** Your plan and task files are saved directly on the plan's own Git branch (`bong/spec-<n>`). These files are always the main record.
+- **Optional GitHub issue mirror:** If you accept a plan with `--tracking github`, Bong also creates readable mirror issues on GitHub (one for the plan, one per task) and updates them with short comments and status labels. Bong never takes instructions from GitHub issues. If GitHub is temporarily unreachable, local building continues normally and you can catch up later with:
 
-## Tracking and delivery
+```bash
+python3 <skills folder>/setup-bong-skills/scripts/bong_build.py sync
+```
 
-Tickets are files committed with the plan to its own branch, `bong/spec-<n>`. These files stay the record. With `--tracking github`, Bong also keeps GitHub issues as a readable copy: one for the plan and one per ticket, with a state label and a short comment at each step. It never takes a decision from an issue. If GitHub fails, local work goes on and `bong_build.py sync` sends what waits. GitHub issue tracking was tested on 2026-12-16 with scripted workers for outage, changed plan and edits by hand, and one agent run in pi. Gitea and GitLab tracking are not in this version. Delivery is a local branch, or a draft pull request on GitHub.
+- **Tracker limits:** Gitea and GitLab tracking are not in this version (though `bong-triage` can help sort and clean up issues in GitHub, Gitea, and GitLab).
+- **Delivery:** Finished work arrives either as a local Git branch for you to merge, or—after you approve pushing—as a draft pull request on GitHub.
 
-An older Bong installation in a project (`.bong/runtime/`, `.bong/scripts/` or a `.bong/config.json` from v9 or v10.0) is left untouched and not run, and `accept` warns about it. Finish or abandon its open work with its own copy first. Its settings are not taken over.
+Standard labels used for tasks and GitHub issue mirrors: `spec`, `ticket`, `prototype`, `needs-triage`, `needs-grilling`, `needs-human`, `ready-for-agent`, `in-progress`, `in-review`, `blocked`, `advisor-consulted`, `awaiting-merge`, `review-security`, `review-data`, `review-api`, `review-money`.
 
-Standard labels: `spec`, `ticket`, `prototype`, `needs-triage`, `needs-grilling`, `needs-human`, `ready-for-agent`, `in-progress`, `in-review`, `blocked`, `advisor-consulted`, `awaiting-merge`, `review-security`, `review-data`, `review-api`, `review-money`.
+---
 
-## Development
+## Development and Platform Note
 
-The shipped scripts use only the Python standard library. Repository development uses Python 3.13:
+The shipped helper scripts use only Python's built-in standard library (no third-party packages required to run Bong Skills).
+
+If you want to contribute to Bong Skills itself and run the repository test suite (which uses Python 3.13, creates an isolated `.venv` folder, installs the dev tools, and runs all checks):
 
 ```bash
 python3 -m venv .venv
@@ -96,10 +298,23 @@ python3 -m venv .venv
 .venv/bin/python scripts/verify.py
 ```
 
-`python3 scripts/verify.py --group standard` runs the standard suite without development packages, and `--group dev` runs the development checks. Live rehearsals are in `tests/evals/smoke.md`. A passing suite does not qualify a harness or a release.
+- Run only the dependency-free checks: `python3 scripts/verify.py --group standard`
+- Run only code style/lint checks: `.venv/bin/python scripts/verify.py --group dev`
+- Manual release checklists live in [tests/evals/smoke.md](tests/evals/smoke.md). Passing the automated test suite alone does not qualify an AI tool or release.
 
-Platform note: the controller locks its records with `fcntl`, which native Windows lacks. It was tested on Linux only, with Python 3.10 and the test machine's default Python.
+Platform note: the `bong_build.py` controller locks its tracking records using `fcntl` (a file-locking feature built into Linux and macOS that standard Windows lacks). This version was tested on Linux only, with Python 3.10 and the test machine's default Python.
+
+---
+
+## Modifying, Sharing, and Giving Credit
+
+You are free to use, study, customize, and modify any of these skills and scripts to fit your own workflow. If you share or publish your own copy or modified version, you must follow the rules of the **GPL-3.0-or-later** license in [LICENSE](LICENSE):
+
+1. **Give appropriate credit:** Keep all existing copyright notices intact and clearly credit **Bongbetic (`Bongbetic/bong-skills`)** as the original source.
+2. **State what you changed:** Add a clear notice stating that you modified the files, along with the date you changed them.
+3. **Keep it open under the same license:** Any modified version you share or distribute must also be licensed under **GPL-3.0-or-later** (GNU General Public License, version 3 or any later version), include the full source code, and include a copy of [LICENSE](LICENSE).
+4. **Keep the "no warranty" notice intact:** Do not remove the disclaimer stating that the software is provided as-is without warranty.
 
 ## License
 
-GPL-3.0-or-later. You may redistribute and modify the project under version 3 of the GNU General Public License, or any later version. See [LICENSE](LICENSE).
+GPL-3.0-or-later. You may use, redistribute, and modify this project under version 3 of the GNU General Public License, or (at your option) any later version, provided you keep credit and license notices intact, mark any changes you make with a date, and share modified versions under the same license. See [LICENSE](LICENSE) for the full legal text.
