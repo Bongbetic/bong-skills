@@ -22,16 +22,16 @@ class VerifyTests(unittest.TestCase):
                 with contextlib.redirect_stderr(io.StringIO()):
                     self.assertEqual(verify.main(), 1)
 
-    def test_standard_checks_include_exactly_the_four_public_help_commands(self):
+    def test_standard_checks_include_exactly_the_public_help_command(self):
         with mock.patch.object(sys, 'argv', ['verify', '--group', 'standard']):
             with mock.patch.object(verify, 'run') as run:
                 self.assertEqual(verify.main(), 0)
         help_calls = [call.args for call in run.call_args_list if call.args[-1] == '--help']
         self.assertEqual(
             {Path(call[1]).name for call in help_calls},
-            {'bong_flow.py', 'bong_tracker.py', 'bong_runtime.py', 'bong_worktree.py'},
+            {'bong_build.py'},
         )
-        self.assertEqual(len(help_calls), 4)
+        self.assertEqual(len(help_calls), 1)
 
     def test_missing_development_tools_gives_guidance(self):
         env = os.environ.copy()

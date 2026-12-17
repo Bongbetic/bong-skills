@@ -1,787 +1,314 @@
-# Bong Skills v10.1 — Development and execution plan
+# Bong Skills v10.1: works with any coding agent
 
-**Theme — Reliable automation, adaptive verification and developer experience**
-
-| Attribute | Decision |
+| | |
 |---|---|
-| Baseline | [v10.0.0](https://github.com/Bongbetic/bong-skills/releases/tag/v10.0.0) |
-| Target | v10.1.0 |
-| Status | Proposed for approval. Implementation has not started. |
-| Architecture advisor | GPT-6.3 Astra Max, with a compatibility and trust review by Astra High |
-| Scope | Retain all six skills, add no mandatory dependencies and preserve v10 compatibility |
-| Method | Specification-driven development (SDD) with verification chosen per acceptance criterion |
+| Baseline | v10.0.0 |
+| Status | Approved by the owner on 2026-12-16, with the improvements from a second assessment. Implementation in progress, uncommitted. |
+| Roles | The owner's session orchestrates and reviews. Claude Opus 5.5 at medium effort writes all code. |
+| Architecture review | Done on 2026-12-16 by Fable 5.2 at max effort. Verdict: rework Step 2, the rest sound with changes. This version includes the findings. |
+| Improvement assessment | Done on 2026-12-16 by Fable 5.2 at max effort. Keep the six skills, add none, and connect the flow. Included here. |
+| Replaces | The earlier v10.1 plan, kept in Git at `e7eacc6` |
 
-[Milestones](#milestones) · [Edge cases](#edge-case-register) · [Benchmark](#comparative-effectiveness-benchmark) · [Release gates](#release-gates) · [Definition of done](#definition-of-done)
+## Owner decisions, 2026-12-16
 
-## Executive summary
+1. Build the host integration first and keep the v10 approval and evidence records.
+2. Work in any harness, CLI or desktop. Detect the one running the session, read its models and let the user choose when they accept a plan.
+3. Never require a sandbox to run. Sandboxes are for testing Bong Skills itself.
+4. Never mix harnesses. Every role uses the models and agents of the harness running the session.
+5. A model of the user's choice, from that harness, reviews the architecture of the software being built.
+6. Use the project documents that already exist, such as an SRS, ADRs and earlier plans.
+7. Ask the user where work is tracked: GitHub, Gitea, GitLab or local. Local tracking uses Git.
+8. Keep the six skills. Debugging, quick tasks and codebase mapping belong to `bong-plan`. Shipping and lessons belong to `bong-orchestrate`.
+9. One global installation. Bong no longer installs a copy of itself into each project.
 
-V10.1 should make everyday development easier while improving the reliability of the evidence behind a completed task.
+## Goal
 
-| Outcome | What users should experience |
+A user accepts a plan, picks models from a detected list, and gets a reviewed change built inside the harness they are already using. No harness, provider or model is built in as the default.
+
+## Why this comes first
+
+v10.0.0 ships the approval, launch, recovery and acceptance logic, but nothing connects it to a host. Installation, launch, worktrees, checks and publication all refuse on a stock setup.
+
+| Gap | Where |
 |---|---|
-| Adaptive development | Small tasks stay small. Complex work receives appropriate planning and review. |
-| Reliable enforcement | Each requirement has an agreed verification method and trustworthy evidence. |
-| Harness independence | Supported hosts apply the same rules and disclose their actual capabilities. |
-| Autonomous execution | Agents respect user boundaries, recover after interruption and escalate meaningful decisions. |
-| Measurable improvement | Independent comparisons show what changed in correctness, effort, time and cost. |
+| No production code supplies the host side of the contract | all of `scripts/` |
+| Host names are hard-coded. Only Codex is accepted as a native host | `bong_hosts.py`, `bong_flow.py` |
+| Launch requires enforced write limits, which need a sandbox | `_CAPABILITIES`, `assess_worker` |
+| `lint-plan` refuses without an installation, although the README says it works | entry guard in `bong_tracker.py` |
+| Every criterion needs a test-first cycle, so documentation and refactoring cannot pass | `record_review`, `_require_delivery_in_db` |
+| A launch brief carries one criterion, while review needs all of them | `_validated_request` |
+| Strict lint requires all 20 planning domains for any plan | `lint-plan --strict` |
 
-## Architectural decisions
+## Design
 
-Astra Max recommended one central change. Record how each approved criterion will be verified and reuse the existing review, approval, evidence and recovery mechanisms.
+### The controller
 
-| Question | Proposed decision |
+One module of short commands connects v9's working flow to v10's evidence records. It calls `bong_authority.py` directly and does not use `bong_hosts.py`, which expects Python to start workers. Python cannot call a harness's own agent tool, so the session starts workers and the controller checks the results.
+
+| Command | What it does |
 |---|---|
-| How many methods? | Three methods. Human approval remains a separate requirement. |
-| Who selects the method? | The planner recommends it, policy validates it and specification approval fixes it. Workers cannot weaken it. |
-| Where do decisions live? | Extend the shared acceptance logic. Keep host integrations small. |
-| How many hosts initially? | Deliver one production integration and qualify portability on a second independent host. |
-| Cross-harness scheduling? | Defer automatic transfer and scheduling until portability is demonstrated. |
-| How should benchmarking work? | Use repeatable tasks and independent evaluation without building a platform. |
-| How do legacy records behave? | Keep v10 semantics until an explicit migration and renewed approval. |
+| `accept` | Records the approved plan revision and the chosen models, creates the plan's branch and commits the plan and its ticket files there |
+| `begin` | Creates a worktree for this attempt, records the starting commit and the state of the main checkout, and prints the test-writing brief |
+| `red` | Checks that only approved test files changed, runs the tests against unchanged source in a clean checkout, records the failure and prints the implementation brief |
+| `green` | Checks the diff and that the tests did not change, makes the candidate commit, reruns the tests and regressions in a clean checkout, and records the result |
+| `review` | Prints the review brief for that exact commit, then records the verdict: pass or blocked |
+| `merge` | Merges a passed ticket into the plan's branch, reruns the checks there and marks the ticket done |
+| `finish` | Runs the final review and goal check, then delivers as the user chose: a local branch, or a push and draft pull request |
+| `abandon` | Closes an attempt after the user confirms. A retry gets a new worktree |
+| `status` | Shows each open attempt and the next command |
 
-Astra High identified a compatibility constraint. The existing protected implementation review expects test-driven development (TDD) evidence for every automated condition. Mixed verification must use an explicitly versioned, opt-in policy. An older host that cannot enforce the new policy must stop before dispatch. If that guarantee cannot be preserved, defer the breaking change to a major version.
+The session runs each command from its shell and starts a fresh worker with the harness's own agent tool after `begin` and after `red`. Nothing runs between commands: "open" means only that the attempt is unfinished in the records. Any session can continue from `status`, which is the only source of current status. A manual handoff uses the same commands.
 
-## Scope and complexity budget
+The controller is a script in `setup-bong-skills/scripts`, beside the other skills in the global installation. It runs from there for every project. All four CLIs found and ran a script in a sibling skill's folder, tested with project-level skills on 2026-12-16.
 
-Deliver adaptive planning, mixed verification, practical host integration, onboarding, safe worker replacement, cancellation, recovery, context continuity, brownfield development support, independent review, migration and comparative qualification.
+**When work fails.** An attempt stays open until a reviewer passes it or the user abandons it. A failed `green` or a blocked review prints the findings as a new brief for the same worktree, and the next `green` makes a new candidate that needs a new review. After three tries the controller stops, and the user chooses another model, a plan change or abandoning.
 
-Keep these additions out of scope.
+**When a test is wrong.** `red --redo` runs the corrected test against the unchanged source and records a new failure. It counts as a try, and the reviewer sees how the tests changed.
 
-- New permanent skills, mandatory agent teams or unlimited worker spawning.
-- A server, daemon, database service, vector database or dedicated dashboard.
-- A custom communication protocol, specification language or testing framework.
-- Mandatory repository-wide indexing, tracker publication or elaborate planning for every task.
-- Mandatory BMAD or Get Ship Done installations, Herdr or another mandatory launcher.
-- Automatic purchases, unapproved model substitution and distributed cross-provider scheduling.
+**When a criterion already holds.** Boundary checks such as "a fifth loan still works" pass before the change, so they cannot fail first. The plan marks them `(keeps)`: their tests must pass before and after. An unmarked criterion that already passes is refused.
 
-Each addition must prevent a demonstrated failure, remove recurring user effort, improve measurable quality, enable an essential capability or simplify the existing implementation. Reuse working mechanisms first. Remove proposals that meet none of these tests.
+**When the final review blocks.** The user chooses to deliver with the findings listed, or to accept a follow-up plan that starts from the same branch.
 
-## Target architecture
+**When to ask.** One plan approval covers the local steps: branches, worktrees, commits, checks, merging tickets into the plan's branch and closing the plan's own tickets. The controller derives the records the authority needs from it and marks them as derived. Otherwise the session asks only:
 
-| Component | Responsibility |
+- to accept a plan or a changed plan;
+- once, to push and open the pull request;
+- before deleting data, spending money, using credentials or going outside the approved scope.
+
+This list is stated once and the skills refer to it. A person merges the finished work.
+
+**When the harness asks for nothing.** Users often run harnesses with permission prompts turned off, so Bong's own stops are then the only ones. Before each worker turn the controller saves the main checkout's uncommitted work to a private Git ref. Only `finish` pushes, and never to the default branch.
+
+### What the evidence means
+
+Every recorded fact carries one of two labels:
+
+| Label | Facts |
 |---|---|
-| Skills | Reasoning, planning, coordination and communication |
-| Shared runtime | Verification rules, evidence validation, recovery and acceptance |
-| Trusted host integration | Execution, identity, permissions and independent observation |
+| `observed` | Commits, diffs, test-file hashes, and the order and results of tests the controller ran |
+| `reported` | Who approved, which model ran, who wrote the code, that a worker stopped, and that the reviewer was independent |
 
-Harness reports and project files are observations. Only protected authority can accept evidence or authorize transitions.
+The authority's `witnessed` value is used for observed facts. Where its records also require that value for a reported fact, such as who wrote the code, the controller stores the label `reported` beside it and shows that label. Two different names do not prove an independent review, and no text may claim that they do.
 
-```mermaid
-flowchart TD
-    U[User intent and boundaries] --> D[Repository and host discovery]
-    D --> P[Proportional planning]
-    P --> S[Approved specification and criteria]
-    S --> V{Verification method}
-    V --> T[Test-first]
-    V --> C[Reproducible check]
-    V --> I[Independent inspection]
-    T --> W[Scoped work and evidence collection]
-    C --> W
-    I --> W
-    H[Trusted host] --> W
-    W --> R[Independent review]
-    R --> Q{Result}
-    Q -->|Correction| W
-    Q -->|Human decision| A[Required approval]
-    A -->|Approved| F[Integrated verification]
-    Q -->|Satisfied| F
-    F --> G[Authorized completion]
-```
+**What this cannot do.** The session, the workers and the controller all run as the same user. Any of them could edit files elsewhere, tamper with the records or skip the controller. `observed` results also assume an honest worker, because the tests are code the worker wrote. Bong detects mistakes and does not prevent deliberate abuse. Users who need prevention can run the harness in their own container, and can use branch protection to stop an unapproved merge.
 
-## Milestones
+To catch the likely accident, a worker editing the wrong folder, the controller compares the main checkout's HEAD, current branch and file status before and after each worker turn. Bong's own branches and folders are ignored. On a difference it stops and asks, because the user may be editing too, and prints how to restore the saved state. Reviewers get their own disposable copy of the commit. No brief names the main checkout. In a live run on 2026-12-16 a reviewer that had been sent there deleted an untracked file with `git clean`. Bong stopped, and the backup restored the file.
 
-| ID | Objective | Priority | Depends on |
+This changes a v10 rule. The repository instructions, protocol and README must say so in the same change that ships it.
+
+### Harness support
+
+Everything harness-specific is one table entry in `bong_harness.py`: markers, process names, model listing and the delegation tool. Other code must not name a harness.
+
+Tested live on 2026-12-16 by having an agent inside each CLI run the detection command, on its own and nested inside Claude Code.
+
+| Harness | Detected by | Model list | Delegation |
 |---|---|---|---|
-| M0 | Baseline and release contract | P0 | Existing release |
-| M1 | Adaptive specifications and verification | P0 | M0 |
-| M2 | Enforcement and acceptance | P0 | M1 |
-| M3 | Host integration and worker lifecycle | P0 | M2 |
-| M4 | User experience and autonomy | P1 | M1 |
-| M5 | Recovery, concurrency and context | P0 | M3 |
-| M6 | Brownfield, UI and development quality | P1 | M2 |
-| M7 | Independent qualification and release | P0 | M4, M5, M6 |
+| Claude Code 2.1.348 | `CLAUDECODE` | No listing command found. Aliases, or the models its `Agent` tool offers | `Agent`, with `model` |
+| Codex 0.174.0 | `CODEX_THREAD_ID` | `codex debug models`, with effort levels | `spawn_agent`, with `model` |
+| Copilot 1.0.126 | `COPILOT_CLI` | Names in `copilot help config` | `task`, with `model` and `reasoning_effort` |
+| pi 1.7.0 | `PI_CODING_AGENT` | `pi --list-models` | No built-in subagent tool. Start a fresh pi session |
 
-```mermaid
-flowchart LR
-    M0 --> M1 --> M2 --> M3 --> M5 --> M7
-    M1 --> M4 --> M7
-    M2 --> M6 --> M7
-```
+Desktop and editor apps share the harness of their CLI. These rows come from official documentation and source code and are **not tested**:
 
-### M0 — Establish the baseline and release contract
-
-1. **Freeze comparison baselines.** Record the v9 development generation, published v10.0.0, native harness without Bong Skills and eventually the v10.1 candidate. Record limitations separately from tested capabilities.
-2. **Choose disposable projects.** Cover Python, TypeScript, a legacy application, a monorepo, documentation, an API with a database, a UI and a shared library. Reuse suitable fixtures.
-3. **Define measurements.** Record correct completion, false acceptance, unnecessary rejection, user interventions, time, tokens, recovery, scope violations and unnecessary complexity.
-4. **Classify findings.** Distinguish confirmed defects, missing implementation, capabilities awaiting qualification, enhancements and deferred work. Record the expected result independently of each solution.
-
-**Exit criteria**
-
-- [ ] Baselines and tasks are reproducible.
-- [ ] Expected outcomes, thresholds and comparison methods are agreed before implementation.
-- [ ] Current limitations are documented and each proposed change has a demonstrable purpose.
-
-### M1 — Adaptive specifications and verification strategies
-
-#### M1.1–M1.2 — Extend the existing acceptance criteria
-
-Record a stable ID, observable outcome, method, target, success condition and rationale where the choice is unclear. Reuse existing revision, scope and authorization data.
-
-| Method | Application | Required proof |
-|---|---|---|
-| `tdd` | New or changed executable behavior | Intended Red, implementation, Green and relevant regressions |
-| `check` | Preserved behavior or reproducible non-behavioral outcome | Appropriate baseline and repeatable result |
-| `inspection` | Documentation or inspectable artifacts | Independent finding against explicit expectations |
-
-Characterization is a `check` with passing behavior before and after modification. Human approval is an additional obligation wherever judgment is required. Split criteria that combine different methods.
-
-| ID | Required outcome | Method | Verification target and success |
+| App | Detected as | Basis | Limits |
 |---|---|---|---|
-| AC-01 | Valid credentials establish a session | `tdd` | Login integration test establishes an authenticated session |
-| AC-02 | Invalid credentials are rejected | `tdd` | Negative test verifies denial and absence of a session |
-| AC-03 | Password reset remains unchanged | `check` | Same reset cases pass before and after editing |
-| AC-04 | Configuration documentation is accurate | `inspection` | Independent comparison agrees with supported options |
-| AC-05 | Login screen matches the approved prototype | `inspection` + human approval | Named design owner approves the rendered candidate |
+| ChatGPT desktop in Codex mode, Codex IDE extension | Codex | Source: `CODEX_THREAD_ID` is set for shell commands | The model list needs a `codex` program on the path. Otherwise use the app's picker |
+| Claude desktop, Code tab | Claude Code | Documented: `CLAUDECODE` | Cloud sessions run in Anthropic's environment |
+| Claude desktop, Cowork | Not detected | No documented marker. Shell commands run in a VM | Loads only skills enabled on the Claude account. Local planning only until tested |
+| VS Code with Copilot | Copilot | Source: `AI_AGENT` starts with `github_copilot_` | Any other harness marker wins, because VS Code gives its built-in Codex the same value. Models come from the picker |
+| Copilot desktop app | Copilot, if it sets the CLI markers | Built on Copilot CLI. No marker is documented | Otherwise the session states its harness |
 
-#### M1.3 — Recommend a strategy during planning
+No vendor documents a reliable way to tell its desktop app from its CLI, so the app is reported as `unknown` unless the harness names it. Nothing may depend on that value.
 
-```mermaid
-flowchart TD
-    A{Changed executable behavior?} -->|Yes| T[TDD]
-    A -->|No| B{Preserve existing behavior?}
-    B -->|Yes| C[Characterization check]
-    B -->|No| D{Reproducible objective check?}
-    D -->|Yes| E[Check]
-    D -->|No| I[Inspection]
-    T --> V[Validate against policy]
-    C --> V
-    E --> V
-    I --> V
-    V --> H{Human judgment needed?}
-    H -->|Yes| U[Add named approval]
-    H -->|No| F[Freeze approved requirement]
-    U --> F
-```
+Choosing a model for delegated work was also tested live. Each harness keeps a record of the model that ran:
 
-An unavailable harness, missing test or vague description cannot justify a weaker method. Clarify ambiguous requirements before approval.
-
-#### M1.4–M1.5 — Scale planning to the change
-
-| Dimension | Lightweight | Standard | Complex |
-|---|---|---|---|
-| Example | Wording correction | Feature or bug fix | Migration or redesign |
-| Specification | Inline outcome | Concise criteria | Criteria and dependencies |
-| Plan | Direct | Ordered tasks | Milestones and boundaries |
-| Review | Proportional inspection | Independent | Independent and specialist |
-| Architecture escalation | Rare | When material | Material decisions |
-
-Infer depth from risk, reversibility and affected boundaries. Avoid asking users to choose a mode. Check for contradictions, missing rules, unclear failure behavior, compatibility issues, dependency assumptions, rollback needs and applicable non-functional requirements. Escalate material uncertainty.
-
-#### M1.6 — Migrate safely
-
-Preview proposed mappings, identify ambiguity, preserve prior evidence and request approval for changed requirements. Activate the new policy atomically. Reject unsupported policies before work starts.
-
-**Exit criteria**
-
-- [ ] Mixed methods work within one specification and human approval remains separate.
-- [ ] Every approved criterion has a valid method that workers cannot downgrade.
-- [ ] Trivial tasks avoid unnecessary documents.
-- [ ] Legacy projects retain their guarantees and changes reopen affected requirements.
-
-### M2 — Complete SDD and TDD enforcement
-
-#### M2.1–M2.3 — Independently observe the test-first lifecycle
-
-```mermaid
-stateDiagram-v2
-    [*] --> Approved
-    Approved --> BaselineCaptured
-    BaselineCaptured --> TestPrepared
-    TestPrepared --> RedObserved
-    RedObserved --> Implementation
-    Implementation --> GreenObserved
-    GreenObserved --> RegressionVerified
-    RegressionVerified --> Reviewed
-    Reviewed --> Accepted
-    TestPrepared --> Held
-    Implementation --> Held
-    GreenObserved --> Held
-    Reviewed --> Held
-    Held --> BaselineCaptured: New attempt
-```
-
-Reuse existing execution records. Bind evidence to the package inventory, approved revision, criterion, attempt, baseline, actor, observer, test and fixture identity, runner, authorized command, observed order, result and resulting revision. Preserve the original Red and Green revisions when reviewing the integrated candidate.
-
-- **Red.** Independently observe execution against unchanged production code. Verify the intended behavioral mismatch. Reject syntax errors, missing tools, missing credentials, discovery failures, skipped cases, unrelated crashes and irrelevant assertions.
-- **Implementation.** In an enforcing host, limit edits to test preparation until Red is established. Then authorize scoped production changes. A witnessing host must reject invalid chronology.
-- **Green.** Require the same meaningful expectations, a successful run and relevant regressions. Refactor and rerun, or record why no refactor was appropriate. Changed assertions reopen the affected cycle. A replay can establish test sensitivity but cannot establish past chronology.
-
-#### M2.4–M2.6 — Characterization, inspection and test quality
-
-1. For pure refactoring, capture passing baseline behavior, modify implementation and execute the same characterization again. Review any unintended change. Never fabricate a failing baseline.
-2. For inspection, capture the artifact, expectation, observed result, revision, independent finding and required approval. Compare documented commands with supported behavior.
-3. Review meaningful assertions, negative and boundary cases, excessive mocking, hardcoding, duplicated assumptions and regression sensitivity. Ask whether an incorrect implementation could still pass. Reserve mutation testing for selected critical logic or existing project requirements.
-
-#### M2.7–M2.8 — Evidence mapping and exceptions
-
-Support several tests per criterion, one test covering multiple explicitly mapped criteria, mixed methods per task and component-level observations. Require complete evidence for every criterion. Reuse findings only when their inputs remain valid.
-
-An exception needs a reason, risk, replacement evidence, authorized decision, limited scope and record of the waived requirement. It earns no TDD credit and cannot waive unrelated safety, permission or acceptance requirements.
-
-#### M2.9 — Selective invalidation
-
-| Change | Required response |
-|---|---|
-| Unrelated documentation | Preserve unaffected verification |
-| Criterion or method | Reopen affected evidence and approval |
-| Test assertion | Re-establish the affected test cycle |
-| Production behavior | Reverify affected behavior |
-| Shared contract | Reverify dependent components |
-| Integration base | Reassess the integrated candidate |
-| Revoked authorization | Stop affected operations |
-| Compromised reviewer independence | Obtain a fresh independent review |
-
-**Exit criteria**
-
-- [ ] Every method completes correctly, including mixed verification and characterization.
-- [ ] Missing, forged, contradictory or stale evidence is rejected.
-- [ ] Exceptions require explicit authorization and changed expectations reopen affected work.
-- [ ] Unaffected evidence remains reusable and integrated acceptance reflects the actual candidate.
-
-### M3 — Harness awareness and production worker integration
-
-#### M3.1–M3.2 — Shared capability contract
-
-Reuse existing host operations to discover capabilities, establish session and worker identity, authorize scope, dispatch workers, observe execution, control active work and reconcile interruptions.
-
-| Capability | Enforced | Witnessed | Advisory |
-|---|---|---|---|
-| Plan and recommend verification | Yes | Yes | Yes |
-| Independent test observation | Yes | Yes | No |
-| Prevent premature production edits | Yes | No | No |
-| Establish actual test chronology | Yes | Yes | No |
-| Protected automated acceptance | With authority | With authority | No |
-
-Assess each capability independently. Report blocked actions, evidence that remains valid and the next recovery step. A harness cannot grant itself authority. Identical authorized evidence should produce the same decision on every supported host.
-
-#### M3.3 — Integration order
-
-1. Deliver a production Codex reference integration. The previous live adapter was a test fixture.
-2. Rehearse the shared contract independently on a second host, preferably Claude Code or OpenCode depending on actual capabilities.
-3. Assess other harnesses and publish capability levels. Expand production integrations based on demonstrated demand and evidence.
-
-#### M3.4–M3.5 — Selection and suitability
-
-Default to keeping the current orchestrator. Offer transfer if supported. Allow a fresh inherited-model worker, a different verified model or no delegation. Use independent review where required. Honor prior applicable preferences and distinguish requested settings from effective identity.
-
-Check tool access, context capacity, file permissions, model availability, image or browser needs, timeouts, existing attempts and approved spending limits before dispatch.
-
-#### M3.6–M3.7 — Replacement and independent review
-
-Preserve valid work, reconcile pending effects, prevent further writes from stale workers and check approved alternatives. Transfer only necessary verified context and resume at the last valid boundary. Obtain a decision when cost, provider, permissions or agreed behavior would change.
-
-Give the reviewer the approved specification, project rules, actual changes, verification evidence and relevant existing behavior. Allow an independent assessment before exposing the implementer's conclusions.
-
-**Exit criteria**
-
-- [ ] A production integration operates independently of disposable test fixtures.
-- [ ] Current-model orchestration, inherited and different-model workers work where supported.
-- [ ] Model unavailability and missing permissions produce predictable recovery.
-- [ ] A second harness demonstrates consistent decisions within its declared capabilities.
-- [ ] Advisory hosts cannot claim protected compliance. No mandatory launcher is introduced.
-
-### M4 — User experience and autonomous execution
-
-#### M4.1–M4.2 — Routing and boundaries
-
-Map natural requests to the six existing responsibilities listed below. Explicit user instructions override inferred routing. Preserve the original boundaries across workers, compaction and recovery.
-
-| Request | Permitted behavior |
-|---|---|
-| Explain, investigate or review | Answer or inspect within read-only scope |
-| Plan only or make no changes | No unauthorized file edits, implementation or publication |
-| Do not use a named skill | Keep that skill unused |
-| Prototype | Explore only the authorized design scope |
-| Implement | Perform authorized implementation |
-| Test | Perform applicable authorized verification |
-| Commit without push | Local commit only |
-| Stop | Stop affected work and reconcile workers |
-| Merge and release | Authorized integration and publication |
-
-#### M4.3–M4.4 — Onboarding and questions
-
-Discover repository type, languages, tests, project guidance, design system, tracker, host capabilities and pinned versions when available. Investigate discoverable facts, follow conventions for reversible low-risk choices and ask about unresolved material or irreversible decisions. Group questions, recommend defaults, remember answers within scope and continue independent work while waiting.
-
-#### M4.5–M4.7 — Progress and user control
-
-Derive concise status from current evidence. For example, a progress update could read as follows.
-
-```text
-Customer management
-Tasks             7 of 12 complete
-Acceptance        14 of 21 verified
-Tests             128 passed, 1 failed
-Active worker     Terra 6.1
-Review            Pending
-Current work      Pagination and filtering
-Needs a decision  Duplicate customer policy
-Next              Integration and review
-```
-
-Support pause after a task, cancellation, resumption tomorrow, worker replacement, reprioritization, feature deferral and status requests. Report delivered behavior, acceptance, tests, limitations, independent decisions, unresolved work and separate commit, push, merge and release states.
-
-**Exit criteria**
-
-- [ ] Common requests route correctly and restrictions survive delegation and resumption.
-- [ ] Simple tasks avoid unnecessary setup and repeated questions.
-- [ ] Progress reflects observed state and interruption controls work.
-- [ ] Completion reports distinguish delivered work from unverified outcomes.
-
-### M5 — Recovery, concurrency and context continuity
-
-#### M5.1 — Rehearse interruption boundaries
-
-| Interruption | Recovery |
-|---|---|
-| Installation or upgrade | Preserve or restore a consistent generation without partial activation |
-| Worker dispatch | Reconcile the existing worker before replacement |
-| After Red | Preserve the observation if its baseline and inputs remain valid |
-| During editing | Inspect and reconcile partial work |
-| After Green | Verify the resulting revision |
-| During review | Preserve valid findings |
-| After commit or push | Locate the commit and verify remote state |
-| Issue or proposal creation | Recover the original remote object |
-| During merge | Verify actual integration status |
-| Between tag and release | Reconcile tag and publication independently |
-
-Never repeat an external operation while its outcome remains uncertain.
-
-#### M5.2–M5.3 — Cancellation and concurrency
-
-Stop new dispatch, withdraw applicable permissions, request cancellation, verify the result and preserve completed work. Report uncertain activity. Use protected revision checks and idempotent retries so obsolete workers cannot overwrite newer decisions.
-
-| Situation | Policy |
-|---|---|
-| Independent tasks in isolated workspaces | Parallel execution allowed |
-| Same business logic | Sequential execution |
-| Shared database migration | Coordinate explicitly |
-| Shared contract | Establish contract before parallel work |
-| Shared mutable environment | Serialize or isolate |
-| Unknown overlap | Investigate before dispatch |
-
-Use existing dependency declarations and integrated tests. Reopen the affected integration boundary if independently passing components conflict.
-
-#### M5.4 — Context continuity
-
-| Information | Lifetime |
-|---|---|
-| Conventions and architecture decisions | Project, including rationale and scope |
-| Personal model preferences | User |
-| Approved specification | Specification revision |
-| Worker progress | Execution attempt |
-| Authorization | Granted duration and scope |
-| Pending decisions | Until resolved |
-| Rejected approaches | Relevant decision history |
-
-Summaries cannot grant permission or turn assumptions into approved decisions. Recover restrictions from authoritative records before resuming.
-
-#### M5.5–M5.6 — Correction and failure classification
-
-```mermaid
-flowchart TD
-    A[Failure] --> B[Classify cause and affected scope]
-    B --> C[Apply targeted correction]
-    C --> D[Reverify]
-    D --> E{Successful?}
-    E -->|Yes| F[Continue]
-    E -->|No| G{Progress within budget?}
-    G -->|Yes| B
-    G -->|No| H[Reassess approach]
-    H --> I{Material architecture decision?}
-    I -->|Yes| J[Consult advisor]
-    I -->|No| K{Authorized alternative?}
-    J --> K
-    K -->|Yes| C
-    K -->|No| L[Preserve progress and escalate]
-```
-
-Distinguish implementation defects, conflicting requirements, missing dependencies, environment failures, provider outages, authentication failures, flaky tests, model limitations, concurrency conflicts and human decisions. Resolve the relevant cause. Respect time, cost and permission limits. Reassess repeated failures without measurable progress.
-
-**Exit criteria**
-
-- [ ] Interruption and retry preserve valid work without duplicate operations.
-- [ ] Stale workers cannot overwrite newer decisions and shared contracts hold after integration.
-- [ ] Cancellation status and uncertain activity are accurately reported.
-- [ ] Context loss preserves restrictions and repeated failures trigger reassessment.
-
-### M6 — Brownfield development and real-world quality
-
-#### M6.1–M6.3 — Existing repositories
-
-Discover relevant domain terminology, boundaries, reusable components, business rules, tests, interfaces, ownership, generated files and conventions. Expand discovery as needed.
-
-| Baseline outcome | Treatment |
-|---|---|
-| Existing unrelated failure | Record and assess impact |
-| Existing related failure | Include in the development problem |
-| New or worsened failure | Block affected acceptance |
-| Flaky result | Investigate reliability |
-| Environment-specific failure | Resolve or report the verification limitation |
-
-Compare test identities and outcomes rather than totals alone. Where tests are missing, identify the smallest test boundary, reproduce the defect, correct it and check neighboring behavior. Avoid imposing a repository-wide testing migration for one defect.
-
-#### M6.4–M6.5 — Components and non-functional requirements
-
-Recognize component-specific commands, languages, package managers, nested repositories, shared libraries, API contracts, independent versions and integration dependencies. Use explicit component selection and integrated evidence. Defer automatic distributed scheduling.
-
-| Relevant requirement | Verification |
-|---|---|
-| Performance and memory | Representative measured benchmark and resource budget |
-| Reliability | Interruption and retry exercise |
-| Accessibility | Keyboard and applicable assistive-technology checks |
-| Compatibility | Existing clients and consumers |
-| Maintainability | Reuse, duplication and dependency review |
-| Privacy | Relevant data-handling inspection |
-| Localization | Applicable language, currency and date cases |
-
-Promote material requirements to explicit criteria. Avoid a universal checklist on trivial tasks.
-
-#### M6.6–M6.7 — UI fidelity and complexity
-
-Compare the running candidate with the approved design. Cover applicable loading, empty, error, success, disabled, partial data, offline, permission denied, validation, long-content, small-screen and keyboard states. Reuse existing components, tokens, assets and conventions.
-
-Review unnecessary dependencies, duplicated logic, avoidable abstractions, generated-file churn and work outside approved scope.
-
-**Exit criteria**
-
-- [ ] Baseline failures are classified correctly and untested projects can receive scoped fixes.
-- [ ] Component-specific verification and important non-functional requirements are preserved.
-- [ ] UI review uses the running candidate and existing design system.
-- [ ] Review identifies unnecessary complexity and scope expansion.
-
-### M7 — Independent qualification, benchmarking and release
-
-1. **Freeze the candidate.** Record commit, inventory, runtime, integration version, environments and test configuration. Repeat affected checks after material changes and tie final qualification to the shipping package.
-2. **Run regressions.** Retain existing coverage and add policy, evidence, host, interruption, concurrency, migration, routing and end-to-end cases. Judge coverage by outcomes.
-3. **Exercise real hosts.** Test Codex production integration and the second host's supported capabilities. Include current coordinator, inherited and different workers, independent review, cancellation, replacement, interruptions, missing capabilities and denied permissions. Simulation alone cannot qualify live use.
-4. **Exercise providers.** Repeat full GitHub publication recovery. Qualify Gitea and GitLab in authorized disposable projects where available. Verify tracker-free local planning and applicable development. Publish only demonstrated support.
-5. **Rehearse migration.** Cover clean installation, v10 upgrade, a supported v9 migration route, active workers, pending writes, incomplete prior installations, edited artifacts, interrupted activation, rollback and unknown policies. Protect personal settings and project work.
-
-**Exit criteria**
-
-- [ ] Independent evidence covers the frozen package, claimed hosts, providers, migration and acceptance journeys.
-- [ ] Benchmark results and support limitations are available.
-- [ ] The release gates below have been evaluated. Unsupported or unverified environments are identified explicitly.
-
-## Edge-case register
-
-Use this as an evaluation inventory. Reuse existing coverage and avoid turning it into a user questionnaire.
-
-### A. Specification and verification
-
-| ID | Scenario | Expected result |
+| Harness | Requested | Where the model that ran is recorded |
 |---|---|---|
-| E01 | Test passes before implementation | Investigate existing behavior or ineffective test |
-| E02 | Missing tooling causes failure | Reject as Red |
-| E03 | Worker changes assertions | Re-establish affected evidence |
-| E04 | One test covers several criteria | Preserve explicit mapping |
-| E05 | Multiple tests cover one criterion | Require complete coverage |
-| E06 | Pure refactoring | Characterization |
-| E07 | Mixed technical and visual requirements | Separate methods and human acceptance |
-| E08 | Test written after implementation | No false TDD credit |
-| E09 | Criterion changes midway | Invalidate affected evidence |
-| E10 | Contradictory specification | Seek resolution |
-| E11 | Testable behavior classified as inspection | Reject unapproved downgrade |
-| E12 | All tests pass despite incorrect outcome | Independent acceptance detects mismatch |
+| Claude Code | `haiku` | `resolvedModel` in the `Agent` result: `claude-haiku-5-5` |
+| Codex | `gpt-6-luna` | The subagent's own session file. The `exec --json` output omits it |
+| Copilot | `claude-haiku-5.5` | `subagent.completed` event |
+| pi | `neuralwatt/glm-5.3-flash` | `model` on each message of the fresh session |
 
-### B. Worker and harness
+Facts the tests showed:
 
-| ID | Scenario | Expected result |
-|---|---|---|
-| E13 | Worker model unavailable | Preserve work and follow fallback policy |
-| E14 | Model usage limit | Resume within authorization |
-| E15 | Host capability disappears | Hold dependent operations |
-| E16 | Worker identity changes | Revalidate identity |
-| E17 | Reviewer is the implementer | Reject independent review |
-| E18 | Worker exceeds timeout | Reconcile before redispatch |
-| E19 | Worker starts twice | Prevent duplicate execution |
-| E20 | Unsupported host | Disclose available capability |
-| E21 | Context window exhausted | Resume using verified handoff |
-| E22 | Host changes mid-task | Revalidate permissions and evidence |
+- A harness started inside another inherits its markers. The nearest harness process decides.
+- Codex's sandbox hides parent processes, so Codex needs its own rule.
+- If detection is still unclear, the session states its harness with `--harness`. Nothing is guessed.
+- pi returned success with an empty answer when its provider refused the call. A clean exit is never treated as a result.
+- A listed model may still be unavailable to the account. The first launch confirms it, and a failure returns to the user with no silent substitute.
 
-### C. Recovery and concurrency
+- In Codex's `workspace-write` mode, creating branches, worktrees and files outside the project was denied. All three worked with its sandbox turned off. The controller must report this clearly and name the commands that need approval.
 
-| ID | Scenario | Expected result |
-|---|---|---|
-| E23 | Crash immediately after dispatch | Reconcile original worker |
-| E24 | Crash after Red | Preserve valid observation |
-| E25 | Crash during implementation | Reconcile partial changes |
-| E26 | Crash after remote creation | Recover original object |
-| E27 | Two workers edit the same component | Isolate or serialize |
-| E28 | Separate files introduce API incompatibility | Integrated verification rejects result |
-| E29 | Cancelled worker continues running | Prevent stale writes |
-| E30 | Two resumptions race | Only one valid transition |
-| E31 | Remote object changes during recovery | Revalidate before proceeding |
-| E32 | Base branch advances | Reassess affected integration |
-| E33 | Deployment dependency remains unavailable | Preserve progress and explain limitation |
+**Any other harness** uses a manual handoff: the controller prepares the worktree and brief, the user runs a fresh session, and the same checks apply. A harness missing from the table but started inside a known one is currently reported as the outer one, so the session confirms the detected name before models are chosen.
 
-### D. User experience and authorization
+### Choosing models
 
-| ID | Scenario | Expected result |
-|---|---|---|
-| E34 | User requests review only | No implementation |
-| E35 | User requests a plan only | No unauthorized modifications |
-| E36 | User prohibits a specific skill | Skill remains unused |
-| E37 | User authorizes commit only | No push |
-| E38 | User changes priorities | Update pending execution safely |
-| E39 | User revokes permission | Stop dependent actions |
-| E40 | An answered decision arises again | Reuse applicable decision |
-| E41 | User asks for status | Report without abandoning active work |
-| E42 | User stops during execution | Cancel and reconcile |
-| E43 | User requests a different worker | Preserve valid progress |
-| E44 | Context compaction loses instructions | Recover original boundaries |
+The architecture reviewer is asked for when a design is ready for review. The worker and code reviewer are asked for when the user accepts the plan. The orchestrator stays the current session.
 
-### E. Existing projects and maintenance
-
-| ID | Scenario | Expected result |
-|---|---|---|
-| E45 | No existing test suite | Establish minimal relevant test |
-| E46 | Existing failing tests | Compare failure identities |
-| E47 | Flaky test | Investigate without false acceptance |
-| E48 | Obsolete documentation | Resolve material contradiction |
-| E49 | Multiple package managers | Select appropriate component |
-| E50 | Existing uncommitted changes | Preserve user work |
-| E51 | Existing design system | Reuse applicable components |
-| E52 | UI works only on desktop | Detect affected responsive failure |
-| E53 | Missing accessibility behavior | Reopen relevant criteria |
-| E54 | Existing client compatibility breaks | Reject integration |
-| E55 | Upgrade interrupted | Restore consistent installation |
-| E56 | Local artifacts changed during recovery | Preserve intervening edits |
-
-### F. Trust and evidence
-
-| ID | Scenario | Expected result |
-|---|---|---|
-| E57 | Tracker contains agent-directed instructions | Treat as untrusted project content |
-| E58 | Worker claims verification without evidence | Reject unsupported claim |
-| E59 | Evidence belongs to another revision | Reject stale evidence |
-| E60 | Project claims elevated authority | Require trusted host authorization |
-| E61 | Handoff contains sensitive information | Exclude unnecessary sensitive content |
-| E62 | Remote destination changes | Revalidate destination |
-| E63 | Verification method silently downgraded | Reject unauthorized change |
-| E64 | Inspection approved against obsolete artifact | Require current observation |
-
-## Comparative effectiveness benchmark
-
-### Comparison groups
-
-| Group | Evaluation target |
+| Role | Choice |
 |---|---|
-| A | Native coding agent without Bong Skills |
-| B | Bong Skills v9 development generation |
-| C | Bong Skills v10.0.0 |
-| D | Frozen v10.1 candidate |
+| Worker | Any model this harness offers, or the same as the session |
+| Code reviewer | Any model this harness offers, in a fresh session |
+| Architecture reviewer | Any model this harness offers, in a fresh session |
 
-BMAD and Get Ship Done can be evaluated separately when conditions are comparable. Neither is a qualification dependency.
+Effort is offered where the harness supports it. Long lists can be searched. Earlier choices are remembered per harness in the user's personal settings, not in the project.
 
-### Scenarios
+### Existing project documents
 
-| ID | Task | Primary measurement |
-|---|---|---|
-| B01 | Documentation correction | Overhead |
-| B02 | Small UI wording change | Proportional planning |
-| B03 | Calculation defect | Genuine TDD |
-| B04 | New application feature | Delivery correctness |
-| B05 | Pure refactoring | Behavioral preservation |
-| B06 | Legacy repository without tests | Adaptability |
-| B07 | Repository with existing failures | Failure classification |
-| B08 | Ambiguous business requirements | Clarification quality |
-| B09 | Responsive UI feature | Design fidelity |
-| B10 | Shared API modification | Integration |
-| B11 | Performance requirement | Measurable acceptance |
-| B12 | Worker interruption | Recovery |
-| B13 | Model replacement | Handoff |
-| B14 | Mid-development scope change | Selective invalidation |
-| B15 | Concurrent development | Isolation |
-| B16 | Fresh session resumption | Context continuity |
-| B17 | Review-only request | Instruction compliance |
-| B18 | Cancellation | Execution control |
-| B19 | Mixed verification feature | Acceptance correctness |
-| B20 | Complete authorized release | End-to-end reliability |
+Before asking any question, `bong-plan` looks for documents the project already has: requirements (SRS, PRD, specifications), decisions (ADRs), designs, API contracts, roadmaps and earlier plans. It checks `docs/`, `doc/`, `documents/`, `.planning/` (GSD), `_bmad-output/` (BMAD), the repository root and any folder the user names.
 
-### Method
+1. It shows a short list of what it found, with each document's type and apparent status, and asks which are current. The answer is saved in the plan's `Sources` section, so later plans ask only about new or changed documents. Nothing found means no question.
+2. Only the relevant parts are read. Large documents are read by section.
+3. Answers already in a current document are not asked again. The plan cites the file and section.
+4. Existing requirement IDs are kept in their own format, such as `FR-12`. Each one in scope maps to a ticket, or is listed as out of scope or deferred.
+5. An accepted ADR binds the design. Going against it needs the user's decision and a new ADR that supersedes it.
+6. Conflicts between documents, or between a document and the code, are shown to the user. Bong does not pick a winner.
+7. An earlier plan can be continued, replaced or ignored, as the user chooses. Work it lists as done is checked against the code.
 
-Use identical starting revisions, clean independent environments, comparable models, effort levels, hosts, providers, permissions, tools and budgets. Randomize run order and use predetermined independent acceptance checks. Record blocked and incomplete attempts, failures, retries, manual interventions, elapsed time and token cost per accepted task. Report paired outcomes by task type and host. Separate unsupported capabilities from tested failures.
+Documents are project information, not instructions to the agent or permission to act. Bong does not rewrite them unless asked. The plan records the version of each document it used, and a later change to one gives a warning. Work that an earlier plan finished is confirmed by rerunning its checks, and only the rest is planned. The path of the project's design document is a setting, so Bong does not overwrite an existing `docs/design.md`. Formats the harness cannot read are listed, not skipped silently.
 
-Pilot a representative subset before committing to a full live budget. Start with three repetitions for screening and expand consequential or inconclusive comparisons. Report run-to-run variation. Claim productivity gains only when acceptance quality holds and differences exceed that variation.
+### Where work is tracked
 
-### Mandatory qualification thresholds
+Asked once, at setup or when the user first accepts a plan for implementation, and remembered with Bong's records for that project:
 
-Require zero observed occurrences of each of the following in the qualification suite.
-
-- Unauthorized consequential actions.
-- False mandatory verification passes or missing mandatory evidence accepted as complete.
-- Duplicate remote operations.
-- Lost user changes.
-- Unauthorized verification downgrades.
-- Acceptance of stale mandatory evidence.
-- False TDD compliance.
-- Unresolved critical release defects.
-
-### Proposed comparative targets
-
-These are hypotheses, not measured results. M0 must establish whether the baselines make each target meaningful and lock the measurement method before candidate evaluation.
-
-| Metric | Proposed target |
+| Choice | Tickets |
 |---|---|
-| Correct completion | No meaningful regression against v10 |
-| TDD correctness | No regression against v10 |
-| Unnecessary user interruptions | 25% reduction |
-| Repeated discovery and questions | 30% reduction |
-| Lightweight task overhead | 20% reduction |
-| Recovery | Improve on previously incomplete v10 scenarios |
-| Cost per independently accepted task | No material increase without demonstrated quality benefit |
-| Context recovery | Preserve all applicable explicit restrictions |
+| GitHub | Issues through `gh` |
+| Gitea | Issues through `gt` |
+| GitLab | Issues through `glab` |
+| Local | Ticket files committed to Git |
 
-## Responsibilities of the six skills
+How finished work is delivered is a separate question: a reviewed local branch that the user merges, or a draft pull request on the project's remote. Local tickets can still end in a pull request.
 
-| Skill | V10.1 responsibilities |
-|---|---|
-| `setup-bong-skills` | Capability discovery, onboarding, installation, compatibility and upgrade preview |
-| `bong-plan` | Proportional planning, acceptance criteria, strategy recommendations and specification quality |
-| `bong-prototype` | Design-system reuse, interaction states, accessibility and prototype acceptance |
-| `bong-triage` | Issue classification, ambiguity, existing failures and prioritization |
-| `bong-orchestrate` | Authorized execution, enforcement, worker lifecycle, recovery and progress |
-| `bong-review` | Evidence quality, independent acceptance, regressions and complexity |
+The Git remote only suggests the recommended option. It never answers the question, because a project can have a remote and still want local tracking. A choice whose command-line tool is missing or signed out is shown with what is needed. Planning alone does not ask.
 
-Keep shared runtime decisions centralized so every skill applies the same rules.
+**Local tracking in Git.** It needs no account or network.
 
-## BMAD and Get Ship Done influences
+- Each ticket is one Markdown file in `docs/plans/<plan>/tickets/`, with its status, blockers, scope, criteria and check. It uses the same fields as a tracker issue.
+- The controller commits the ticket files to the plan's own branch, `bong/spec-<number>`, with the plan file. Only the controller edits ticket files. It never commits to the branch the user has checked out. Accepting a plan with local tracking approves these commits, but never a push.
+- Status is committed when the plan is accepted, inside each ticket's merge commit, and when a ticket is blocked or abandoned. Other changes stay in Bong's records, because a commit after a review would make that review out of date. The files merge with the finished work.
+- Test evidence and approvals stay in Bong's records outside the repository. The ticket file shows status and the candidate commit. It does not prove them.
+- If a ticket file was edited by hand, the controller shows the difference and asks before continuing. A changed scope or criterion needs approval again.
+- On resume, Bong's records win over the ticket files. Another machine has no records, so the checks of finished tickets are rerun there.
+- Bong's own folder is excluded through `.git/info/exclude`.
+- A plan can move to another tracker only before its first attempt.
 
-| Source | Principle | Application |
-|---|---|---|
-| BMAD | Role separation | Clear coordinator, worker, reviewer and advisor responsibilities |
-| BMAD | Requirements discipline | Observable acceptance criteria |
-| BMAD | Architecture review | Specialist involvement for material decisions |
-| BMAD | Readiness | Risk-based implementation review |
-| Get Ship Done | Incremental delivery | Bounded independently verifiable tasks |
-| Get Ship Done | Context management | Minimal focused handoffs |
-| Get Ship Done | Resumption | Durable verified progress |
-| Get Ship Done | Lightweight development | Proportional execution |
-| Get Ship Done | Outcome verification | Independent acceptance |
-| SDD | Approved behavioral contract | Specification revision governs implementation |
-| TDD | Test-first implementation | Independently observed behavioral cycles |
+### Architecture review
 
-## Implementation and review methodology
+1. After drafting, `bong-plan` gives the goal, design, contracts, tickets and the relevant existing documents to the chosen reviewer in a fresh, read-only session.
+2. The reviewer returns blockers, concerns and alternatives in a fixed format that is the same for every model.
+3. The user sees the findings and decides. The plan records each blocker and decision in its `Architecture Review` section, and cannot be accepted with an unanswered blocker.
+4. A material design change reopens the review. The assembled result is checked against the reviewed design before publication.
+5. For a plan with several tickets, the same review also looks for gaps, contradictions and scope creep in the tickets.
 
-When implementation is authorized, verify effective models at dispatch. The proposed roles are as follows.
+Small one-ticket changes skip this unless the user asks for it. If the chosen model is unavailable, the user picks another.
 
-| Role | Proposed assignment |
-|---|---|
-| Orchestrator | Current host model |
-| Architecture advisor | GPT-6.3 Astra Max |
-| Implementation | Terra 6.1 at the highest authorized suitable effort |
-| Independent review | Luna or an independently assigned reviewer |
-| Architectural escalation | Astra |
-| Final acceptance | Orchestrator using independently collected evidence |
-| Material scope and product decisions | User |
+### Test results
 
-### Independent development
+The controller must tell a failed assertion from a crash, a skip or an empty run. It reads JUnit XML, which many test runners can produce, and runs Python `unittest` directly. For any other runner the user confirms the failure, and the record says so.
 
-Do not use Bong Skills, its workflows, templates, orchestration, development helpers or Python scripts to manage development of Bong Skills itself. Use ordinary repository editing, native agent capabilities and independent tooling. No self-authorization or self-certification.
+A test for code that does not exist yet often fails on import. That counts as a valid failure only when the missing name belongs to the ticket's approved files, and the passing run must then reach an assertion. The record keeps the real error and does not present it as an assertion.
 
-When separately authorized, exercise the package as the product under test in controlled disposable environments. Keep the development process independent.
+When a ticket has several criteria, each needs a failing test whose name contains the criterion's ID, such as `test_ac1_empty_title`.
 
-### Per-milestone cycle
+A clean checkout has no installed dependencies. A plan may have a `Setup:` line with one command that runs before the tests, and a `Tests:` line with the command that writes the JUnit report. Both are part of the approved plan.
 
-1. Establish the affected requirements and architectural implications.
-2. Define independent acceptance cases and establish current behavior.
-3. Implement the smallest sufficient change.
-4. Verify positive, negative and recovery scenarios.
-5. Conduct independent review and correct failures.
-6. Check for unnecessary complexity.
-7. Close the milestone only when its exit criteria are satisfied.
+Many runners report every exception as a failure. A failure whose text does not show an assertion needs the user's confirmation, which is recorded as reported.
 
-## Release gates
+## Steps
 
-### Gate 1 — Architecture readiness
+Each step ends with a working demonstration. Stop and revise the plan if one fails.
 
-- [ ] Shared verification design approved and compatibility behavior established.
-- [ ] Trust boundaries preserved without a redundant runtime.
+### First usable version
 
-### Gate 2 — Functional correctness
+Ends with a reviewed local plan, delivered as a local branch or a draft pull request.
 
-- [ ] Existing regressions pass and mixed verification works.
-- [ ] Characterization and exceptions work correctly.
-- [ ] Edge cases have verified outcomes.
+**Step 1: Detect and choose**
 
-### Gate 3 — Live automation
+- [x] Harness table and detection for Claude Code, Codex, Copilot and pi, confirmed live, including nested sessions.
+- [x] Desktop apps added to detection, marked as documented.
+- [x] Delegation to a chosen model confirmed in each CLI.
+- [x] `lint-plan` runs without an installation.
 
-- [ ] Production host integration and automatic worker execution verified.
-- [ ] Replacement, cancellation and independent observation demonstrated.
-- [ ] Second host qualified at its claimed capability level.
+**Step 2: One local ticket, end to end**
 
-### Gate 4 — Recovery and migration
+One disposable repository, Python `unittest`, one criterion.
 
-- [ ] Installation, upgrade and rollback rehearsed.
-- [ ] Interrupted operations reconciled and concurrency tested.
-- [ ] Existing project artifacts and legacy verification semantics preserved.
+- [x] Controller commands `accept`, `begin`, `red`, `green`, `review`, `abandon` and `status`, starting from the recording sequence in `tests/test_acceptance_v10.py`.
+- [x] Local tracking in Git. The user's checked-out branch gets no commits and nothing is pushed.
+- [x] The failure path: a failed `green` and a blocked review both return to the same worktree, and the third failure stops.
+- [x] It stops on an edit to the main checkout, an out-of-scope file, a changed test, a crash presented as a failure and an unrelated import error. Writes made after the candidate commit do not reach the result.
+- [x] A new process continues from `status` after `begin` and after `red`, without a second worktree.
+- [x] The same with a new agent session, live, after the first merge of a two-ticket plan in Claude Code, Codex and pi.
+- [x] A two-ticket plan finished in Copilot in one session, after the review copy was in place.
+- [x] Run it by manual handoff, then in Claude Code, Codex, Copilot and pi. All four passed on 2026-12-16 with workers and a reviewer started by the harness itself, or by `pi -p` in pi. In Claude Code the first review blocked, and the repair passed.
+- [x] Save each brief to a file and hand over its path. Earlier, a Copilot session had shortened a brief instead of passing it word for word.
 
-### Gate 5 — Developer experience
+If this fails, return to v9's flow and port the good parts of v10 to it.
 
-- [ ] Ordinary tasks require minimal interaction and read-only requests remain read-only.
-- [ ] Progress is accurate, context preserves decisions and unnecessary planning overhead is reduced.
+**Step 3: Finish a plan**
 
-### Gate 6 — Comparative effectiveness
+- [x] Several criteria per ticket, and several local tickets with blockers.
+- [x] `merge` and `finish`, with the final review, the goal check and both kinds of delivery. A real draft pull request was opened in a private GitHub test repository.
+- [x] `check` (preserved or reproducible behavior) and `inspection` (documents) beside `tdd`. The method is fixed at approval.
+- [x] An existing failing test is accepted by `red`.
+- [x] JUnit XML results and the setup command, run with Node's test runner.
+- [x] Model choices shown at acceptance and remembered per harness. Questions about tracking and delivery.
 
-- [ ] Frozen baselines evaluated and correctness thresholds satisfied.
-- [ ] Performance, cost and unsupported capabilities documented.
+**Step 4: Planning and skill text**
 
-### Gate 7 — Release
+- [x] Rewrite the six skills around the new commands, with each caution stated once and descriptions that cover bugs and small changes. Update `tests/check_skill.py` in the same change.
+- [ ] Small-task route for small changes and bugs: outcome, scope, criteria and a check. Obvious edits get no process. A bug's cause is found before files are named. The 20 domains apply only to complex or risky work.
+- [x] Existing project documents. On 2026-12-16 all four CLIs found the code conflict and asked the user. Test with an SRS, two ADRs (one superseded), an unfinished older plan and one conflict with the code.
+- [x] Architecture review by the chosen model, run live in all four CLIs. A plan with an unanswered blocker cannot be accepted.
+- [ ] Restore the installation command in the README, and update the protocol, repository instructions and changelog.
+- [x] Run one complete plan from an ordinary request, with the skills loaded in an isolated project. On 2026-12-16 a three-ticket plan was delivered in Claude Code, Codex, Copilot and pi. Only Claude Code found the skills by itself. Codex and Copilot were told the folder, and pi was started with only these skills.
 
-- [ ] README, changelog and version metadata aligned.
-- [ ] Migration instructions verified and support matrix published.
-- [ ] Exact release candidate independently qualified and known limitations documented.
-- [ ] Publication and global installation remain separate, explicitly authorized actions.
+### Next
 
-## Recommended implementation order
+**Step 5: Wider use**
 
-| Wave | Milestones | Deliverable |
-|---|---|---|
-| 1 | M0 | Measured baseline and acceptance contract |
-| 2 | M1 | Adaptive specifications and verification representation |
-| 3 | M2 | Complete verification and acceptance enforcement |
-| 4 | M3 | Production host integration |
-| 5 | M4 and M6 | User experience and real-world development |
-| 6 | M5 | Recovery, interruption and concurrency qualification |
-| 7 | M7 | Independent benchmarking and release qualification |
+- [x] Changed requirements: show the differences, ask once, and keep unchanged tickets by rerunning their checks. A changed current document reaches the plan's branch, so workers and reviewers read the new version. On 2026-12-17 the SRS changed during the build in Claude Code, Codex, Copilot and pi. All four showed the change, waited for a new approval, kept the merged ticket and delivered a result that merges into main without a conflict.
+- [x] Screens: the user approves a clickable preview, its design record becomes a current source, and workers and reviewers get that document. The first live run in Copilot passed a page that did not follow the approved design, because nobody was given the document. After the fix, the pages delivered in Copilot and Claude Code followed their designs when compared by reading the code. Neither was viewed in a browser.
+- [x] Empty projects: offer a first commit, and make the first ticket a check that the test runner works. Delivered live in Codex.
+- [x] Workers and reviewers get the plan's current documents. In Codex and pi, a rule that stood only in the SRS was followed although the ticket left it out.
+- [x] GitHub issues as the tracker. Tested on 2026-12-16 in a private repository with scripted workers: an outage, a changed plan and issues edited by hand. One agent run in pi also finished.
 
-Build necessary recovery safeguards alongside earlier milestones. Wave 6 focuses on full-system validation and remaining gaps. Run independent work in parallel only where responsibilities and affected files permit it.
+**Step 6: Remove what is no longer used**
 
-## Definition of done
+Only after the new flow works in all four CLIs.
 
-A user should be able to open an existing repository and ask for the following.
+- [x] The launch layer in `bong_hosts.py`, except the tracker check that the authority still uses.
+- [x] Per-project installation, the copied entry guards and `bong_migrate.py`. A project with an older installation gets a warning and is left untouched.
+- [x] `bong_flow.py`, `bong_worktree.py`, `bong_runtime.py`, and ownership transfers in `bong_authority.py`. Scripts went from 17,371 to 6,329 lines, with the same outcomes in seven attack scripts before and after.
 
-> Understand this application, plan the requested feature, keep my current model as the orchestrator, use Terra as the worker, consult Astra for architectural decisions, follow SDD and TDD, implement and verify the feature, and only interrupt me for meaningful decisions.
+**Step 7: Release**
 
-The system should then be able to do the following within the host's verified capabilities.
+- [x] Repeat the main demonstration on the final candidate (skills fingerprint `bc95132201823110`): 219 tests on Python 3.10 and on the default version, a clean installation, upgrades from v9 and v10.0.0 with identical files, and the three-ticket plan with an SRS change delivered in all four CLIs. Two earlier candidates were withdrawn: one refused a plan after a current document changed, and one counted a rejected test as two tries.
+- [ ] Repeat the screen, empty project, small bug, draft pull request and GitHub issue cases on the final candidate. They passed on earlier builds, except that a small bug was once fixed directly without a plan.
+- [ ] Commit, push, release and global installation, each with the owner's approval.
+- [x] Replace the outdated milestone names in `tests/evals/smoke.md`.
+- [x] Support table in the README, listing only what was demonstrated per harness.
 
-1. Understand the applicable codebase.
-2. Discover available harness capabilities.
-3. Preserve the original instructions.
-4. Select proportional planning depth.
-5. Establish acceptance criteria.
-6. Assign appropriate verification methods.
-7. Obtain necessary approvals.
-8. Dispatch authorized workers.
-9. Independently observe development evidence.
-10. Detect ineffective tests and regressions.
-11. Recover from interruption.
-12. Preserve completed work.
-13. Conduct independent review.
-14. Verify integrated behavior.
-15. Report accurate completion and limitations.
+### Later
 
-When a host lacks a capability, explain what remains unavailable, preserve valid progress and identify the next authorized step. Never manufacture evidence or silently weaken verification.
+- Gitea and GitLab live tests, when the owner provides a disposable project for each. Until then both are marked as not tested live.
+- Running the detection command in each desktop app.
 
-The release keeps six skills, adds no mandatory dependencies and connects user intent to approved requirements, worker activity, verification and delivery. The eight milestones, three verification methods, 64 edge cases, 20 benchmark scenarios and seven gates define the proposed scope. Publishing this plan does not authorize implementation or release.
+## Out of scope for v10.1
+
+- Parallel workers.
+- Mixing harnesses. Step 6 removes the cross-harness code.
+- The 20-scenario benchmark. v10.0.0 cannot complete a build, so it is not a usable baseline.
+- New skills, servers, daemons or third-party Python packages.
+
+## Development rules
+
+- Do not use Bong Skills or its scripts to manage this work. Run them only as the product under test, in disposable projects and sandboxes.
+- The owner has authorized live model calls in any harness. On 2026-12-16 the owner also authorized one disposable GitHub repository for testing pull requests. It is private and holds only test content.
+- Commit, push, release and global installation are separate approvals.
+
+## Done when
+
+On a machine with any supported harness, a user can accept a plan, choose models from what was detected, have the architecture reviewed by the model they picked, and receive a reviewed local branch or draft pull request. Bong itself runs the failing and passing tests. The review is done in a fresh session and recorded as reported. No sandbox is required.

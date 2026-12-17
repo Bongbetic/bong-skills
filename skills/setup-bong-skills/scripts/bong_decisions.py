@@ -25,7 +25,7 @@ _INCOMPLETE = Decision("Hold", "Incomplete input", "Identify the missing or inva
 _EFFECTS = frozenset({"edit_test", "implement", "refactor", "request_review", "check_event"})
 _SELECTION_STATUSES = frozenset({"satisfied", "unmet", "unconfirmed", "not_required"})
 _APPROVALS = frozenset({"approved", "pending", "denied", "withdrawn", "invalidated", "unconfirmed"})
-_OBSERVATIONS = frozenset({"intended_failure", "environment_error", "wrong_failure", "skipped", "no_tests", "already_passing", "missing"})
+_OBSERVATIONS = frozenset({"intended_failure", "baseline_recorded", "environment_error", "wrong_failure", "skipped", "no_tests", "already_passing", "missing"})
 _SEQUENCES = frozenset({"valid", "test_after_fix", "reordered", "changed_expectation", "unknown"})
 
 
@@ -216,7 +216,9 @@ def _effect_decision(action: str, data: Mapping) -> Decision:
         return Decision("Hold", "Invalid observation", "Correct the setup and rerun")
     if evidence is not None and evidence["observation"] == "already_passing":
         return Decision("Hold", "Behavior already present", "Inspect for characterization")
-    if (evidence is None or evidence["sequence"] != "valid" or evidence["observation"] != "intended_failure"
+    # baseline_recorded stands for Red only where the approved method is not tdd; the Authority enforces that.
+    if (evidence is None or evidence["sequence"] != "valid"
+            or evidence["observation"] not in ("intended_failure", "baseline_recorded")
             or evidence["assurance"] not in ("enforced", "witnessed")):
         return Decision("Hold", "Red required", "Observe the intended failure")
     if action == "implement":

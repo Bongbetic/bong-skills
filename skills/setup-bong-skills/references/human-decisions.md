@@ -1,7 +1,7 @@
-# Human decisions
+# Decisions by the user
 
-Bind each decision to the project, scope, exact revision, destination, current policy and decision owner. Record the exact question and explicit answer in protected authority. A local projection, timeout, recommendation or copied approval cannot grant an effect. Reuse a matching decision while its inputs remain current. An edited scope, rule, preview, head, base, command or applicable risk requires fresh affected approval. Preserve the old decision as history and ask only about unresolved changes.
+Only the user decides. A worker or reviewer never approves its own work or decides for the user. Silence, a recommendation or an earlier answer to a different question is not a decision.
 
-Separate approval of behavior and a plan from authorization to execute exact arguments in a specific directory, transfer data to a provider, spend, publish, install or merge. Show a concrete reviewable action before asking. Open a pending question before presenting it, retain its unique revision and answer once, and reconcile an interrupted response rather than assuming it was recorded. Workers never approve their own work or make decisions for the user.
+Ask with a concrete thing to approve: the exact plan revision, the exact preview, the exact push. An approval covers what was shown. A changed plan, preview or scope needs a new approval, and the earlier answer stays as history.
 
-For a screen, bind approval to the exact preview and current design revision. For an unversioned dynamic preview, require a witnessed decision against the locked design. For an escalation, retry, release and abandon are distinct decisions. Retry or release also needs independent settlement or isolation of the prior attempt. If the owner record is unreachable, hold both sides. The stock CLI's projections and caller-supplied evidence do not replace protected authority.
+The controller records each answer it is given as `reported`. Its flags that record an answer, such as `--confirm`, are used only after the user said yes.

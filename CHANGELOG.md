@@ -2,6 +2,49 @@
 
 All notable changes to bong-skills are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [10.1.0] - Unreleased
+
+Bong Skills now runs through one controller, `bong_build.py`, and nothing is installed into the project.
+
+### Changed
+
+- The six skills are rewritten as short numbered steps in plain words. They name the scripts folder in words and never name one harness's tool: a fresh agent starts with the harness's own subagent tool, or else a fresh session of the same harness.
+- One plan approval now covers the local steps: branches, worktrees, commits, checks and merging tickets into the plan's branch. The session asks again only to accept a changed plan, once to push and open a pull request, and before deleting data, spending money, using credentials or going outside the approved scope. This replaces the v10.0 rule that held these steps until a trusted host integration could enforce them.
+- Every recorded fact is labelled `observed` (the controller saw it) or `reported` (it was told). Bong catches mistakes and does not prevent deliberate misuse.
+- `setup-bong-skills` installs nothing. It checks Python, Git and the harness with `bong_build.py capabilities`, and offers the project documents without overwriting any. An older `.bong` installation is left untouched and not run, and `accept` warns about it.
+
+### Added
+
+- `bong-plan` sizes the request (an obvious edit is just done), reads the project's existing documents before asking, and writes a plan that `accept` takes as is. The accept preview lists each ticket's ID, title, method, files and blockers.
+- Ticket methods: `tdd`, `check` for refactoring and configuration, and `inspection` for documents. The review brief states what each method did not prove.
+- Plan-level `Setup:` and `Tests:` lines: any test runner that writes JUnit XML. A failure that is not an assertion needs the user's confirmation, recorded as reported.
+- An `Architecture Review` section is required for a plan with several tickets. Every blocker needs the user's decision. The reviewer model is remembered per harness.
+- A `Sources` section records the version of each current document. `begin` and `status` warn when one changes.
+- Delivery as a local branch, or as a draft pull request on GitHub after the user approves the push.
+- A changed plan that is still being built continues on its branch. The preview lists unchanged, changed, new and removed tickets. Merged unchanged tickets are carried over after their checks pass again on the branch, and the final review covers every criterion.
+- `accept --tracking github` keeps GitHub issues as a readable copy of the plan and its tickets. A failed update never blocks local work; it waits for the next command or `sync`, and a marker in each issue prevents duplicates.
+- Criterion IDs must be unique across a plan. A test that was already in the file with the same code is not evidence for a criterion by its name.
+- A criterion marked `(keeps)` already works and must keep working: its tests pass before and after the change, and no failure is recorded for it.
+- `red --redo` re-records a test that the worker or a review found wrong. The first redo after a blocked review repairs that review and costs no try; any other redo is a try. Three blocked reviews still stop the ticket. The review brief shows the test change and asks for every blocking finding in one answer.
+- The accept preview runs every check that accept makes on the plan's own text and files, including the Verification, Setup and Tests commands and the Sources lines, and lists what fails under `open`. Accept is never the first to refuse a plan the user already approved.
+- A `current` source must be committed, unchanged, in the commit the plan starts from; Bong never commits it for the user. When a plan is revised, the version committed in the checkout's HEAD counts: accept brings exactly those documents into the plan's branch, the preview lists which changed and warns when merged tickets may no longer fit them, and the final review is told that the change did not come from a ticket. A document that a ticket changed on the branch is never overwritten. Every worker, repair, review and final review brief lists the current sources at their paths in the agent's own folder, and reviewers block a result that contradicts one. A screen is reviewed item by item against its design document.
+- Git identity: without a configured name and email, the preview names it with the two `git config` commands, and Bong never commits under a guessed author.
+- Every command reports what the user must see in one field, `warnings`, a list left out when empty.
+
+### Removed
+
+- The v10.0 scripts `bong_flow.py`, `bong_runtime.py`, `bong_worktree.py` and `bong_migrate.py`, and the v10.0 command lines of `bong_tracker.py` (`lint-plan`, `publish-plan` and the issue commands). `bong_build.py` is the only command. `bong_flow.py capabilities` is now `bong_build.py capabilities`, with the same output.
+- Installing into a project: the pinned runtime generations, migration, host launch and hand-over, and escalation through an advisor.
+- The `.bong/config.json` template, and the setup and orchestration references that only the v10.0 flow read.
+
+### Upgrading from v9 or v10.0
+
+The new version never reads, runs or converts an older installation (`.bong/runtime/`, `.bong/scripts/` or `.bong/config.json`). Finish or abandon its open work with its own copy first. Then accept the plan again with `bong_build.py accept` and choose the models, tracking and delivery when asked: the old settings are not taken over. Delete the old folder once no older session uses it.
+
+### Limits
+
+Tickets are tracked as files in Git. GitHub issues are an optional readable copy. GitHub issue tracking was tested on 2026-12-16 with scripted workers for outage, changed plan and edits by hand, and one agent run in pi. A draft pull request was opened on 2026-12-16 by one agent run in Copilot CLI, from a two-ticket plan, in a private GitHub repository, and a repeat reused the same pull request. Gitea and GitLab tracking are not in this version. On 2026-12-16 a three-ticket plan was delivered in Claude Code, Codex, Copilot CLI and pi (Claude Code found the skills by itself; Codex and Copilot CLI were told which folder held them; pi had only these skills loaded). On 2026-12-17 a requirement changed during the build was shown, waited for approval, kept the merged ticket and was delivered in all four. The screen, empty project, small bug, draft pull request and GitHub issue runs were made on earlier builds of this version. Tested on Linux only, with Python 3.10 and the test machine's default Python. Not tested: desktop apps, macOS, pytest and Jest.
+
 ## [10.0.0](https://github.com/Bongbetic/bong-skills/releases/tag/v10.0.0) - 2026-12-16
 
 This release aligns the public version with runtime generation 10. The previous public preview was v0.1.0. Version 9 was a development milestone.

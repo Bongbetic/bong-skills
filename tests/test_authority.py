@@ -60,15 +60,6 @@ class TestProtectedAuthority(unittest.TestCase):
         with self.assertRaises(AuthorityError):
             self.auth.finish_operation("project-1", "parent", "operation-1", "completed", self.generation, proof={"readback": "other"})
 
-    def test_pending_effect_cannot_outlive_its_grant(self):
-        payload = {"title": "fixture"}
-        self.effect_grant("parent", "operation-1", "issue", payload, "grant-1")
-        args = ("project-1", "parent", "operation-1", "issue", payload, self.generation)
-        self.auth.begin_operation(*args, grant_id="grant-1")
-        self.auth.revoke_approval("project-1", "approval-grant-1", self.generation)
-        with self.assertRaises(AuthorityError):
-            self.auth.require_effect(*args, grant_id="grant-1")
-        self.assertEqual(self.auth.begin_operation(*args, grant_id="grant-1")["state"], "pending")
 
     def test_create_identity_blocks_new_ids_until_confirmed_absent(self):
         for kind, parent, body in (("create-parent", "plan", "parent"),
@@ -88,22 +79,6 @@ class TestProtectedAuthority(unittest.TestCase):
             with self.assertRaises(AuthorityError):
                 self.auth.begin_operation(*args("third"), grant_id=kind + "third")
 
-    def test_create_identity_survives_parent_binding_and_distinguishes_assignments(self):
-        parent_payload = {"body": "plan"}
-        self.effect_grant("plan", "parent-op", "create-parent", parent_payload, "parent-op")
-        self.auth.begin_operation("project-1", "plan", "parent-op", "create-parent", parent_payload,
-                                  self.generation, grant_id="parent-op")
-        self.auth.finish_operation("project-1", "plan", "parent-op", "completed", self.generation, proof={"created": True})
-        self.auth.bind_parent("project-1", "plan", "101", self.generation)
-        self.effect_grant("101", "parent-other", "create-parent", parent_payload, "parent-other")
-        with self.assertRaises(AuthorityError):
-            self.auth.begin_operation("project-1", "plan", "parent-other", "create-parent", parent_payload,
-                                      self.generation, grant_id="parent-other")
-        for ref in ("T1", "T2"):
-            payload = {"body": f"<!-- bong-v10-assignment: {ref} -->\n<!-- bong-operation: {ref} -->\n"}
-            self.effect_grant("101", ref, "create-assignment", payload, ref)
-            self.assertEqual(self.auth.begin_operation("project-1", "101", ref, "create-assignment", payload,
-                                                      self.generation, grant_id=ref)["state"], "new")
 
     def test_proposal_identity_ignores_title_and_draft(self):
         first = {"head": "a", "base": "b", "destination": "main", "title": "one", "draft": True}
@@ -127,26 +102,6 @@ class TestProtectedAuthority(unittest.TestCase):
         self.auth.finish_operation("project-1", "p", "one", "completed", self.generation, proof={})
         self.assertEqual(self.auth.begin_operation("project-1", "p", "two", "create-proposal", second, self.generation, grant_id="two")["state"], "new")
 
-    def test_launch_progress_fences_reissue_and_settlement(self):
-        import json
-        digest = "d" * 64
-        with self.auth._transaction(self.generation) as db:
-            for op in ("accepted", "issued"):
-                db.execute("INSERT INTO operations VALUES (?,?,?,?,?,?,?,?,?,?)", ("project-1", "p", op, "launch", json.dumps({"host_request_digest": digest}), "hash", self.generation, "pending", None, None))
-        def mark(op, stage, handle=None):
-            return self.auth.mark_launch_progress("project-1", "p", op, self.generation, digest, stage, handle=handle)
-        self.assertTrue(mark("accepted", "accepted", "handle-1"))
-        self.assertFalse(mark("accepted", "accepted", "handle-1"))
-        for outcome, proof in (("confirmed_absent", {}), ("completed", {"handle": "other"})):
-            with self.assertRaises(AuthorityError):
-                self.auth.finish_operation("project-1", "p", "accepted", outcome, self.generation, proof=proof)
-        self.auth.finish_operation("project-1", "p", "accepted", "completed", self.generation, proof={"handle": "handle-1"})
-        self.assertTrue(mark("issued", "issued"))
-        self.assertFalse(mark("issued", "issued"))
-        with self.assertRaises(AuthorityError):
-            self.auth.finish_operation("project-1", "p", "issued", "completed", self.generation, proof={})
-        self.assertTrue(mark("issued", "claiming"))
-        self.assertFalse(mark("issued", "claiming"))
 
     def test_cross_parent_resource_claim_and_release_leave_other_reservation_intact(self):
         rules = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
@@ -211,38 +166,6 @@ class TestProtectedAuthority(unittest.TestCase):
                                            operation_id="release-a", grant_id="release-a", payload=payload)["state"], "released")
         self.assertEqual(self.auth.get_reservation("project-1", "parent-b", "b", "attempt-b")["state"], "reserved")
 
-    def test_transfer_blocks_pending_invalidates_grants_and_rejects_old_handle(self):
-        payload = {"title": "fixture"}
-        self.effect_grant("parent", "operation-1", "issue", payload, "grant-1")
-        self.effect_grant("parent", "operation-2", "issue", payload, "grant-2")
-        self.auth.begin_operation("project-1", "parent", "operation-1", "issue", payload, self.generation, grant_id="grant-1")
-        details = {"version": 1, "parent": "parent", "scope_revision": "rev-1", "assignment": None, "attempt": None,
-                   "checkout": str(self.repo), "base": "base-1", "permission_limits": "test",
-                   "expected_return": "review", "claim_location": "protected"}
-        self.approve("scope-approval", "parent", "scope")
-        transfer_payload = {"recipient": "owner-2", "scope_fingerprint": "scope", "details": details}
-        self.effect_grant("parent", "transfer:transfer-1", "owner-transfer", transfer_payload, "transfer-grant")
-        self.auth.prepare_transfer("project-1", "transfer-1", "owner-2", self.generation, scope_fingerprint="scope", details=details, grant_id="transfer-grant")
-        self.auth.ack_transfer("project-1", "transfer-1", "owner-2", "scope", self.generation, proof={"identity": "observed"})
-        with self.assertRaises(AuthorityError):
-            self.auth.commit_transfer("project-1", "transfer-1", self.generation)
-        self.auth.finish_operation("project-1", "parent", "operation-1", "confirmed_absent", self.generation, proof={"settled": True})
-        self.auth.commit_transfer("project-1", "transfer-1", self.generation)
-        new_generation = self.auth.owner_generation()
-        with self.assertRaises(AuthorityError):
-            self.auth.require_owner(new_generation)
-        new_owner = Authority.open_existing(self.repo, authority_path=self.db, verify_boundary=self.boundary,
-            verify_settlement=self.verify, verify_actor=self.actor, actor_id="owner-2", effect_marker=self.mark)
-        self.assertEqual(new_owner.require_owner(new_generation)["owner_generation"], new_generation)
-        with self.assertRaises(AuthorityError):
-            new_owner.commit_transfer("project-1", "transfer-1", new_generation)
-        with self.assertRaises(AuthorityError):
-            new_owner.begin_operation("project-1", "parent", "operation-2", "issue", payload, new_generation, grant_id="grant-2")
-        with self.assertRaises(AuthorityError):
-            self.auth.record_event("project-1", "assignment", "attempt", "late", {"ordinal": 1}, new_generation)
-        quarantined = new_owner.quarantine_event("project-1", "assignment", "attempt", "late", {"ordinal": 1},
-                                                 self.generation, new_generation, proof={"source": "host"})
-        self.assertEqual(quarantined["state"], "quarantined")
 
     def test_refuses_missing_boundary_or_migration_marker(self):
         with self.assertRaises(AuthorityError):

@@ -16,7 +16,6 @@ import os
 import re
 import sqlite3
 import stat
-import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -43,11 +42,6 @@ def _fingerprint(value):
 
 def intent_set_fingerprint(intents):
     return _fingerprint(intents)
-
-
-def command_fingerprint(project_id, parent, assignment, args, cwd, policy_revision):
-    return _fingerprint({"project": project_id, "parent": parent, "assignment": assignment,
-                         "args": args, "cwd": cwd, "policy_revision": policy_revision})
 
 
 def effect_fingerprint(project_id, parent, operation_id, kind, payload):
@@ -325,12 +319,6 @@ class Authority:
             db.execute("INSERT INTO approvals VALUES (?,?,?,?,?,?)", (approval_id, *values))
             return {"state": "recorded", "approval_id": approval_id}
 
-    def revoke_approval(self, project_id, approval_id, owner_generation):
-        self._project(project_id)
-        with self._transaction(owner_generation) as db:
-            cursor = db.execute("UPDATE approvals SET active=0 WHERE project=? AND id=?", (project_id, approval_id))
-            if cursor.rowcount != 1:
-                raise AuthorityError("approval not found")
 
     def save_intents(self, project_id, parent, intents, owner_generation, *, approval):
         self._project(project_id)
@@ -357,24 +345,6 @@ class Authority:
                            [(project_id, parent, *item, approval) for item in prepared])
             return {"state": "recorded", "count": len(prepared)}
 
-    def bind_parent(self, project_id, publication_key, parent_id, owner_generation):
-        self._project(project_id)
-        _require_texts(publication_key, parent_id)
-        with self._transaction(owner_generation) as db:
-            row = db.execute("SELECT parent_id FROM parent_bindings WHERE project=? AND publication_key=?", (project_id, publication_key)).fetchone()
-            if row:
-                if row[0] != parent_id:
-                    raise AuthorityError("publication key is already bound to another parent")
-                return {"state": "already_recorded", "parent": parent_id}
-            if db.execute("SELECT 1 FROM attempts WHERE project=? AND parent=?", (project_id, publication_key)).fetchone():
-                raise AuthorityError("cannot rebind a parent with attempts")
-            if db.execute("SELECT 1 FROM operations WHERE project=? AND parent=? AND state!='completed'", (project_id, publication_key)).fetchone():
-                raise AuthorityError("cannot rebind while an effect is unresolved")
-            db.execute("UPDATE grants SET active=0 WHERE project=? AND parent=?", (project_id, publication_key))
-            for table in ("approvals", "intents", "grants", "operations"):
-                db.execute(f"UPDATE {table} SET parent=? WHERE project=? AND parent=?", (parent_id, project_id, publication_key))
-            db.execute("INSERT INTO parent_bindings VALUES (?,?,?)", (project_id, publication_key, parent_id))
-            return {"state": "recorded", "parent": parent_id}
 
     def bind_ticket(self, project_id, parent, local_ref, ticket_id, observed_fingerprint, owner_generation):
         self._project(project_id)
@@ -417,9 +387,6 @@ class Authority:
         return {"local_ref": row["local_ref"], "ticket_id": row["ticket_id"], "approval_id": row["approval_id"],
                 "fingerprint": row["fingerprint"], "content": json.loads(row["content"])}
 
-    def lookup_ticket_id(self, project_id, parent, local_ref):
-        row = self.load_intent_by_ref(project_id, parent, local_ref)
-        return None if row is None else row["ticket_id"]
 
     def lookup_managed_ticket(self, project_id, parent, ticket_id):
         """Find a binding even if its protected approval was withdrawn."""
@@ -435,18 +402,6 @@ class Authority:
         return {"local_ref": row["local_ref"], "ticket_id": row["ticket_id"], "fingerprint": row["fingerprint"],
                 "content": json.loads(row["content"]), "active": bool(row["active"])}
 
-    def load_parent_intents(self, project_id, parent):
-        """Return the complete current approved intent set and its bindings."""
-        self._project(project_id)
-        _require_texts(parent)
-        with self._connection() as db:
-            parent = self._parent(db, project_id, parent)
-            rows = db.execute("SELECT i.local_ref,i.ticket_id,i.fingerprint,i.content,i.approval_id,a.active FROM intents i JOIN approvals a ON a.id=i.approval_id WHERE i.project=? AND i.parent=?", (project_id, parent)).fetchall()
-        if not rows or any(not row["active"] for row in rows):
-            raise AuthorityError("current complete approved intent set is required")
-        return {row["local_ref"]: {"local_ref": row["local_ref"], "ticket_id": row["ticket_id"],
-                                   "fingerprint": row["fingerprint"], "content": json.loads(row["content"]),
-                                   "approval_id": row["approval_id"]} for row in rows}
 
     def _record_grant(self, db, project, parent, grant_id, kind, fingerprint, approval_id, starts_at, expires_at):
         _require_texts(grant_id, approval_id)
@@ -487,42 +442,6 @@ class Authority:
             return self._record_grant(db, project_id, parent, grant_id, "effect",
                 effect_fingerprint(project_id, parent, operation_id, kind, payload), approval_id, starts_at, expires_at)
 
-    def record_command_grant(self, project_id, parent, assignment, args, cwd, policy_revision, grant_id, owner_generation, *, approval_id, starts_at, expires_at):
-        self._project(project_id)
-        _require_texts(parent, assignment, cwd, policy_revision)
-        if not isinstance(args, list) or not args or not all(_text(arg) for arg in args):
-            raise AuthorityError("exact argument vector is required")
-        with self._transaction(owner_generation) as db:
-            parent = self._parent(db, project_id, parent)
-            return self._record_grant(db, project_id, parent, grant_id, "command",
-                command_fingerprint(project_id, parent, assignment, args, cwd, policy_revision), approval_id, starts_at, expires_at)
-
-    def load_command_grant(self, project_id, parent, assignment, args, cwd, policy_revision, owner_generation):
-        self._project(project_id)
-        with self._transaction(owner_generation, readonly=True) as db:
-            parent = self._parent(db, project_id, parent)
-            self._require_policy(db, project_id, policy_revision)
-            fingerprint = command_fingerprint(project_id, parent, assignment, args, cwd, policy_revision)
-            for row in db.execute("SELECT id FROM grants WHERE project=? AND parent=? AND kind='command' AND fingerprint=? AND active=1", (project_id, parent, fingerprint)):
-                try:
-                    self._grant(db, project_id, parent, row[0], "command", fingerprint)
-                    return row[0]
-                except AuthorityError:
-                    continue
-            return None
-
-    def require_command(self, project_id, parent, assignment, args, cwd, policy_revision, grant, owner_generation):
-        self._project(project_id)
-        with self._transaction(owner_generation) as db:
-            parent = self._parent(db, project_id, parent)
-            self._require_policy(db, project_id, policy_revision)
-            fingerprint = command_fingerprint(project_id, parent, assignment, args, cwd, policy_revision)
-            self._grant(db, project_id, parent, grant, "command", fingerprint)
-            operation_id = "command-" + uuid.uuid4().hex
-            payload = {"assignment": assignment, "args": args, "cwd": cwd, "policy_revision": policy_revision}
-            db.execute("INSERT INTO operations VALUES (?,?,?,?,?,?,?,?,?,?)", (project_id, parent, operation_id,
-                       "command", _json(payload), _fingerprint(payload), owner_generation, "pending", None, None))
-            return {"state": "new", "operation_id": operation_id, "parent": parent}
 
     def begin_operation(self, project_id, parent, operation_id, kind, payload, owner_generation, *, grant_id, decision_snapshot=None, work_grant_id=None):
         self._project(project_id)
@@ -575,27 +494,6 @@ class Authority:
                        encoded, payload_hash, owner_generation, "pending", None, None))
             return {"state": "new", "operation_id": operation_id}
 
-    def mark_launch_progress(self, project_id, parent, operation_id, owner_generation, request_digest, stage, *, handle=None):
-        """Atomically fence irreversible launch submission and observer claims."""
-        self._project(project_id)
-        _require_texts(parent, operation_id, request_digest)
-        with self._transaction(owner_generation) as db:
-            parent = self._parent(db, project_id, parent)
-            row = db.execute("SELECT kind,payload,generation,state,proof FROM operations WHERE project=? AND parent=? AND operation_id=?",
-                             (project_id, parent, operation_id)).fetchone()
-            if (row is None or row["kind"] != "launch" or row["state"] != "pending"
-                    or row["generation"] != owner_generation
-                    or json.loads(row["payload"]).get("host_request_digest") != request_digest):
-                return False
-            previous = json.loads(row["proof"]) if row["proof"] is not None else None
-            allowed = ((previous is None and stage == "accepted" and _text(handle))
-                       or (previous is None and stage == "issued" and handle is None)
-                       or (previous == {"stage": "issued", "handle": None} and stage == "claiming" and handle is None))
-            if not allowed:
-                return False
-            db.execute("UPDATE operations SET proof=? WHERE project=? AND parent=? AND operation_id=?",
-                       (_json({"stage": stage, "handle": handle}), project_id, parent, operation_id))
-            return True
 
     def require_effect(self, project_id, parent, operation_id, kind, payload, owner_generation, *, grant_id,
                        decision_snapshot=None, work_grant_id=None):
@@ -779,22 +677,6 @@ class Authority:
             ).fetchone()
             return None if row is None else {"payload": json.loads(row["payload"]), "generation": row["generation"]}
 
-    def quarantine_event(self, project_id, assignment, attempt_key, event_id, payload, reported_generation, owner_generation, *, proof):
-        """Current owner records a stale callback as an observation, never accepted work."""
-        self._project(project_id)
-        _require_texts(assignment, attempt_key, event_id)
-        if type(reported_generation) is not int or reported_generation == owner_generation:
-            raise AuthorityError("a distinct stale generation is required")
-        encoded, fingerprint = _json(payload), _fingerprint(payload)
-        if len(encoded) > 262144:
-            raise AuthorityError("event exceeds the size limit")
-        with self._transaction(owner_generation, allow_paused=True) as db:
-            context = {"project": project_id, "assignment": assignment, "attempt": attempt_key,
-                       "event_id": event_id, "fingerprint": fingerprint, "reported_generation": reported_generation}
-            if not callable(self._settlement_verifier) or self._settlement_verifier(context, "quarantine_observation", proof) is not True:
-                raise AuthorityError("callback observation is unverified")
-            db.execute("INSERT OR IGNORE INTO quarantined_events VALUES (?,?,?,?,?,?,?)", (project_id, assignment, attempt_key, event_id, fingerprint, encoded, str(reported_generation)))
-            return {"state": "quarantined", "event_id": event_id}
 
     def record_policy(self, project_id, parent, policy_revision, rules_status, rules_fingerprint, approval_id, owner_generation):
         self._project(project_id)
@@ -820,10 +702,6 @@ class Authority:
             return {"revision": row["revision"], "rules_status": row["rules_status"],
                     "rules_fingerprint": row["rules_fingerprint"], "approval_id": row["approval_id"]}
 
-    def _require_policy(self, db, project_id, policy_revision):
-        row = db.execute("SELECT p.revision,a.active FROM policies p JOIN approvals a ON a.id=p.approval_id WHERE p.project=?", (project_id,)).fetchone()
-        if row is None or not row["active"] or row["revision"] != policy_revision:
-            raise AuthorityError("current protected policy and rules decision are required")
 
     def _predecessor_binding(self, db, project, parent, predecessor, content, binding, policy, *, integrated):
         """Check a protected child binding without revisiting tracker dependencies."""
@@ -1290,171 +1168,6 @@ class Authority:
                 payload, owner_generation)
             return {"state": status, "attempt_key": attempt_key, "outcome": outcome}
 
-    def escalation_status(self, project_id, parent, assignment, fingerprint, revision, owner_generation):
-        self._project(project_id)
-        with self._transaction(owner_generation, readonly=True) as db:
-            parent = self._parent(db, project_id, parent)
-            state = self._escalation_history(db, project_id, parent, assignment, fingerprint, revision)
-            last = state["resolutions"][-1]["payload"]["proposal"]["action"] if state["resolutions"] else None
-            return {"failed_attempts": state["failures"], "advisor_answered": state["reply"] is not None,
-                    "post_advice_attempts": state["post_attempts"], "resolution": last,
-                    "unresolved": bool(state["failures"])}
-
-    def prepare_escalation_advice(self, project_id, parent, assignment, fingerprint, revision, owner_generation, *,
-                                  request_id, advisor, question, proof):
-        self._project(project_id)
-        _require_texts(parent, assignment, fingerprint, revision, request_id, advisor, question)
-        if not isinstance(proof, dict) or not proof:
-            raise AuthorityError("independent advisor request evidence is required")
-        with self._transaction(owner_generation) as db:
-            parent = self._parent(db, project_id, parent)
-            aliases = self._escalation_scope(db, project_id, parent, assignment, fingerprint, revision)
-            prior = db.execute("SELECT e.payload FROM events e JOIN attempts a ON a.project=e.project "
-                               "AND a.assignment=e.assignment AND a.attempt_key=e.attempt_key "
-                               "WHERE a.project=? AND a.parent=? AND a.assignment IN (?,?) AND e.event_id=?",
-                               (project_id, parent, *aliases, "escalation:request:" + request_id)).fetchone()
-            if prior is not None:
-                previous = json.loads(prior["payload"])
-                if any(previous.get(key) != value for key, value in {
-                    "project": project_id, "parent": parent, "assignment": aliases[0],
-                    "scope_fingerprint": fingerprint, "revision": revision, "request_id": request_id,
-                    "advisor": advisor, "question": question, "proof": proof}.items()):
-                    raise AuthorityError("advisor request identifier conflicts with protected history")
-                return {"state": "already_recorded", "request_id": request_id}
-            state = self._escalation_history(db, project_id, parent, assignment, fingerprint, revision)
-            if len(state["failures"]) < 4 or state["reply"] is not None:
-                raise AuthorityError("a current fourth-failure escalation is required")
-            anchor = state["failures"][-1]
-            attempt = next(row for row in state["attempts"] if row["attempt_key"] == anchor)
-            payload = {"kind": "escalation-advisor-request", "project": project_id, "parent": parent,
-                       "assignment": state["aliases"][0], "scope_fingerprint": fingerprint, "revision": revision,
-                       "request_id": request_id, "advisor": advisor, "question": question,
-                       "failed_attempts": state["failures"], "proof": proof}
-            event_id = "escalation:request:" + request_id
-            prior = db.execute("SELECT assignment,attempt_key,payload FROM events WHERE project=? AND event_id=?",
-                               (project_id, event_id)).fetchall()
-            if prior and (len(prior) != 1 or prior[0]["assignment"] != attempt["assignment"]
-                          or prior[0]["attempt_key"] != anchor or prior[0]["payload"] != _json(payload)):
-                raise AuthorityError("advisor request identifier conflicts with protected history")
-            for request in state["requests"].values():
-                if (request["payload"]["failed_attempts"] == state["failures"]
-                        and request["payload"]["request_id"] != request_id):
-                    raise AuthorityError("an advisor request for these failures is already pending")
-            context = {key: value for key, value in payload.items() if key != "proof"}
-            if not callable(self._settlement_verifier) or self._settlement_verifier(context, "advisor_request", proof) is not True:
-                raise AuthorityError("selected advisor and current request are unverified")
-            status = self._append_escalation_event(db, project_id, attempt["assignment"], anchor,
-                                                   event_id, payload, owner_generation)
-            return {"state": status, "request_id": request_id}
-
-    def record_escalation_advice(self, project_id, parent, assignment, fingerprint, revision, owner_generation, *,
-                                 request_id, advisor, answer, decision, proof):
-        self._project(project_id)
-        _require_texts(parent, assignment, fingerprint, revision, request_id, advisor, answer, decision)
-        if not isinstance(proof, dict) or not proof:
-            raise AuthorityError("independent advisor reply evidence is required")
-        with self._transaction(owner_generation) as db:
-            parent = self._parent(db, project_id, parent)
-            aliases = self._escalation_scope(db, project_id, parent, assignment, fingerprint, revision)
-            prior = db.execute("SELECT e.payload FROM events e JOIN attempts a ON a.project=e.project "
-                               "AND a.assignment=e.assignment AND a.attempt_key=e.attempt_key "
-                               "WHERE a.project=? AND a.parent=? AND a.assignment IN (?,?) AND e.event_id=?",
-                               (project_id, parent, *aliases, "escalation:reply:" + request_id)).fetchone()
-            if prior is not None:
-                previous = json.loads(prior["payload"])
-                if any(previous.get(key) != value for key, value in {
-                    "project": project_id, "parent": parent, "assignment": aliases[0],
-                    "scope_fingerprint": fingerprint, "revision": revision, "request_id": request_id,
-                    "advisor": advisor, "answer": answer, "decision": decision, "proof": proof}.items()):
-                    raise AuthorityError("advisor reply conflicts with protected history")
-                return {"state": "already_recorded", "request_id": request_id}
-            state = self._escalation_history(db, project_id, parent, assignment, fingerprint, revision)
-            request = state["requests"].get(request_id)
-            if (request is None or request["payload"]["advisor"] != advisor
-                    or request["payload"]["failed_attempts"] != state["failures"]):
-                raise AuthorityError("advisor reply is stale or differs from the pending request")
-            if state["reply"] is not None and state["reply"]["payload"]["request_id"] != request_id:
-                raise AuthorityError("a different advisor reply already resolved this escalation")
-            attempt = next(row for row in state["attempts"] if row["attempt_key"] == request["attempt"])
-            payload = {"kind": "escalation-advisor-reply", "project": project_id, "parent": parent,
-                       "assignment": state["aliases"][0], "scope_fingerprint": fingerprint, "revision": revision,
-                       "request_id": request_id, "advisor": advisor, "answer": answer, "decision": decision,
-                       "proof": proof}
-            context = {"request": request["payload"], "reply": {key: value for key, value in payload.items() if key != "proof"}}
-            if not callable(self._settlement_verifier) or self._settlement_verifier(context, "advisor_reply", proof) is not True:
-                raise AuthorityError("advisor reply is not independently verified")
-            status = self._append_escalation_event(db, project_id, attempt["assignment"], request["attempt"],
-                                                   "escalation:reply:" + request_id, payload, owner_generation)
-            return {"state": status, "request_id": request_id}
-
-    def _escalation_proposal(self, db, project, parent, assignment, fingerprint, revision, action, retry_attempt):
-        state = self._escalation_history(db, project, parent, assignment, fingerprint, revision)
-        if (len(state["failures"]) < 4 or state["reply"] is None or len(state["post_attempts"]) < 2
-                or action not in ("retry", "release", "abandon")):
-            raise AuthorityError("a post-advice human resolution is not currently due")
-        if any(item["payload"]["proposal"]["action"] in ("release", "abandon") for item in state["resolutions"]):
-            raise AuthorityError("escalation already has a final resolution")
-        if action == "retry":
-            if not _text(retry_attempt) or any(item["payload"]["proposal"]["action"] == "retry"
-                                               for item in state["resolutions"]):
-                raise AuthorityError("only one identified bounded retry may be approved")
-            if db.execute("SELECT 1 FROM attempts WHERE project=? AND attempt_key=?", (project, retry_attempt)).fetchone():
-                raise AuthorityError("human retry attempt key was already used")
-        elif retry_attempt is not None:
-            raise AuthorityError("release and abandonment cannot authorize a retry")
-        reply = state["reply"]
-        return {"project": project, "parent": parent, "assignment": state["aliases"][0],
-                "scope_fingerprint": fingerprint, "revision": revision,
-                "request_id": reply["payload"]["request_id"], "anchor_attempt": reply["attempt"],
-                "failed_attempts": state["failures"], "post_advice_attempts": state["post_attempts"],
-                "action": action, "retry_attempt": retry_attempt}
-
-    def prepare_escalation_resolution(self, project_id, parent, assignment, fingerprint, revision, owner_generation, *,
-                                      action, retry_attempt=None):
-        self._project(project_id)
-        with self._transaction(owner_generation, readonly=True) as db:
-            parent = self._parent(db, project_id, parent)
-            proposal = self._escalation_proposal(db, project_id, parent, assignment, fingerprint, revision,
-                                                 action, retry_attempt)
-            return {"proposal": proposal, "approval_fingerprint": _fingerprint(proposal)}
-
-    def resolve_escalation(self, project_id, parent, assignment, fingerprint, revision, owner_generation, *,
-                           proposal, approval_id, proof):
-        self._project(project_id)
-        _require_texts(approval_id)
-        if not isinstance(proposal, dict) or not isinstance(proof, dict) or not proof:
-            raise AuthorityError("exact human decision and evidence are required")
-        with self._transaction(owner_generation) as db:
-            parent = self._parent(db, project_id, parent)
-            aliases = self._escalation_scope(db, project_id, parent, assignment, fingerprint, revision)
-            action, anchor = proposal.get("action"), proposal.get("anchor_attempt")
-            event_id = "escalation:resolution:" + ("retry" if action == "retry" else "final")
-            prior = db.execute("SELECT e.payload FROM events e JOIN attempts a ON a.project=e.project "
-                               "AND a.assignment=e.assignment AND a.attempt_key=e.attempt_key "
-                               "WHERE a.project=? AND a.parent=? AND a.assignment IN (?,?) "
-                               "AND e.attempt_key=? AND e.event_id=?",
-                               (project_id, parent, *aliases, anchor, event_id)).fetchone()
-            if prior is not None:
-                payload = {"kind": "escalation-resolution", "proposal": proposal,
-                           "approval_id": approval_id, "proof": proof}
-                if prior["payload"] != _json(payload):
-                    raise AuthorityError("human resolution conflicts with protected history")
-                self._approval(db, approval_id, project_id, parent, _fingerprint(proposal))
-                return {"state": "already_recorded", "action": action, "unresolved": True}
-            expected = self._escalation_proposal(db, project_id, parent, assignment, fingerprint, revision,
-                                                 proposal.get("action"), proposal.get("retry_attempt"))
-            if proposal != expected:
-                raise AuthorityError("human resolution no longer matches the current escalation")
-            self._approval(db, approval_id, project_id, parent, _fingerprint(proposal))
-            if not callable(self._settlement_verifier) or self._settlement_verifier(proposal, "escalation_resolution", proof) is not True:
-                raise AuthorityError("human escalation choice is not independently verified")
-            attempt = db.execute("SELECT assignment FROM attempts WHERE project=? AND parent=? AND attempt_key=?",
-                                 (project_id, parent, proposal["anchor_attempt"])).fetchone()
-            payload = {"kind": "escalation-resolution", "proposal": proposal,
-                       "approval_id": approval_id, "proof": proof}
-            status = self._append_escalation_event(db, project_id, attempt["assignment"], proposal["anchor_attempt"],
-                                                   event_id, payload, owner_generation)
-            return {"state": status, "action": proposal["action"], "unresolved": True}
 
     def reserve(self, project_id, parent, assignment, attempt_key, owner_generation, fingerprint,
                 checkout, base, phase, permitted_actions, *, selectors, resource_groups,
@@ -1623,7 +1336,8 @@ class Authority:
             if not isinstance(evidence, dict) or not _text(evidence.get("event_id")):
                 raise AuthorityError("protected Red event reference is required")
             red = _load_observation(db, project_id, assignment, attempt_key, evidence["event_id"])
-            _check_red(red, evidence, cycle, decision_snapshot["condition"]["current"], request["actor"])
+            method = content.get("method", "tdd")  # Only the approved intent decides the method.
+            _check_red(red, evidence, cycle, decision_snapshot["condition"]["current"], request["actor"], method)
             if phase in ("refactor", "review"):
                 if not _text(cycle.get("green_event_id")) or not _text(cycle.get("implementation_event_id")):
                     raise AuthorityError("protected implementation and Green event references are required")
@@ -1631,7 +1345,7 @@ class Authority:
                 green = _load_observation(db, project_id, assignment, attempt_key, cycle["green_event_id"])
                 _check_implementation(implementation, red, evidence["event_id"], cycle, request["actor"])
                 _check_green(green, red, evidence["event_id"], cycle, request["actor"], implementation,
-                             cycle["implementation_event_id"])
+                             cycle["implementation_event_id"], method)
                 if phase == "review":
                     _check_host_result(db, project_id, parent, assignment, attempt, launch_payload,
                                        request["actor"], cycle["candidate_revision"], green)
@@ -1693,6 +1407,14 @@ class Authority:
                 or any(not isinstance(cycle, dict) for cycle in cycles)
                 or {cycle.get("condition") for cycle in cycles} != set(criteria)):
             raise AuthorityError("review must bind every approved condition")
+        method = content.get("method", "tdd")
+        if any(item.get("keeps") for item in criteria_items) and (
+                method != "tdd" or all(item.get("keeps") for item in criteria_items)):
+            raise AuthorityError("keeps criteria need a tdd ticket with a criterion that is not keeps")
+        evidence = review.get("criteria")
+        if method == "inspection" and (not isinstance(evidence, dict) or set(evidence) != set(criteria)
+                                       or not all(_text(value) for value in evidence.values())):
+            raise AuthorityError("an inspection review needs evidence for every approved condition")
         for item in cycles:
             red_id, impl_id, green_id = (item.get(key) for key in ("red_event_id", "implementation_event_id", "green_event_id"))
             if not all(_text(value) for value in (red_id, impl_id, green_id)):
@@ -1701,12 +1423,14 @@ class Authority:
                                           for event_id in (red_id, impl_id, green_id))
             cycle = {"attempt": attempt_key, "baseline": attempt["base"], "candidate_revision": head,
                      "verified_revision": head}
-            evidence = {key: red.get(key) for key in ("condition_fingerprint", "attempt", "baseline", "sequence", "observation", "assurance")}
-            _check_red(red, evidence, cycle, _fingerprint(criteria[item["condition"]]), actor)
+            fields = ("condition_fingerprint", "attempt", "baseline", "sequence", "observation", "assurance")
+            kind = "keeps" if criteria[item["condition"]].get("keeps") else method
+            _check_red(red, {key: red.get(key) for key in fields}, cycle, _fingerprint(criteria[item["condition"]]),
+                       actor, kind)
             _check_implementation(implementation, red, red_id, cycle, actor)
-            _check_green(green, red, red_id, cycle, actor, implementation, impl_id)
+            _check_green(green, red, red_id, cycle, actor, implementation, impl_id, kind)
             _check_host_result(db, project_id, parent, assignment, attempt, launch_payload, actor, head, green)
-            _check_review_cycle(item, red, implementation, green, content["spec_revision"], actor)
+            _check_review_cycle(item, red, implementation, green, content["spec_revision"], actor, kind)
         return {"state": "verified", "head": head, "actor": actor}
 
     def get_reservation(self, project_id, parent, assignment, attempt_key):
@@ -1834,85 +1558,6 @@ class Authority:
             db.execute("UPDATE attempts SET state='released' WHERE project=? AND parent=? AND assignment=? AND attempt_key=?", (project_id, parent, assignment, attempt_key))
             return {"state": "released", "attempt_key": attempt_key}
 
-    def prepare_transfer(self, project_id, transfer_id, recipient, owner_generation, *, scope_fingerprint, details, grant_id):
-        self._project(project_id)
-        _require_texts(transfer_id, recipient, scope_fingerprint)
-        if (not isinstance(details, dict) or details.get("version") != 1
-                or not all(_text(details.get(key)) for key in
-                    ("parent", "scope_revision", "checkout", "base", "permission_limits", "expected_return", "claim_location"))
-                or any(key not in details or (details[key] is not None and not _text(details[key])) for key in ("assignment", "attempt"))):
-            raise AuthorityError("transfer scope is incomplete")
-        encoded = _json(details)
-        with self._transaction(owner_generation, allow_paused=True) as db:
-            row = db.execute("SELECT * FROM transfers WHERE project=? AND transfer_id=?", (project_id, transfer_id)).fetchone()
-            if row:
-                if (row["recipient"], row["generation"], row["scope_fingerprint"], row["details"], row["grant_id"]) != (recipient, owner_generation, scope_fingerprint, encoded, grant_id):
-                    raise AuthorityError("transfer identifier conflicts with protected history")
-                return {"state": row["state"], "transfer_id": transfer_id}
-            parent = self._parent(db, project_id, details["parent"])
-            if not db.execute("SELECT 1 FROM approvals WHERE project=? AND parent=? AND fingerprint=? AND active=1", (project_id, parent, scope_fingerprint)).fetchone():
-                raise AuthorityError("current protected transfer scope approval is required")
-            payload = {"recipient": recipient, "scope_fingerprint": scope_fingerprint, "details": details}
-            transfer_hash = effect_fingerprint(project_id, parent, "transfer:" + transfer_id, "owner-transfer", payload)
-            self._grant(db, project_id, parent, grant_id, "effect", transfer_hash)
-            paused = db.execute("SELECT value FROM meta WHERE key='paused'").fetchone()[0]
-            if paused != "0":
-                raise AuthorityError("another transfer is already pending")
-            db.execute("INSERT INTO transfers VALUES (?,?,?,?,?,?,?,?,?)", (project_id, transfer_id, recipient, owner_generation, scope_fingerprint, encoded, "prepared", None, grant_id))
-            db.execute("UPDATE meta SET value='1' WHERE key='paused'")
-            return {"state": "prepared", "transfer_id": transfer_id}
-
-    def ack_transfer(self, project_id, transfer_id, recipient, scope_fingerprint, owner_generation, *, proof):
-        self._project(project_id)
-        with self._transaction(owner_generation, allow_paused=True) as db:
-            row = db.execute("SELECT * FROM transfers WHERE project=? AND transfer_id=?", (project_id, transfer_id)).fetchone()
-            if row is None or row["state"] not in ("prepared", "acknowledged") or row["recipient"] != recipient or row["scope_fingerprint"] != scope_fingerprint:
-                raise AuthorityError("transfer recipient or scope mismatch")
-            if not isinstance(proof, dict):
-                raise AuthorityError("recipient proof is required")
-            if row["state"] == "acknowledged":
-                if row["ack_proof"] != _json(proof):
-                    raise AuthorityError("recipient acknowledgement conflicts with history")
-                return {"state": "acknowledged", "transfer_id": transfer_id}
-            if not callable(self._settlement_verifier) or self._settlement_verifier(dict(row), "recipient_acknowledged", proof) is not True:
-                raise AuthorityError("recipient acknowledgement is not independently verified")
-            db.execute("UPDATE transfers SET state='acknowledged',ack_proof=? WHERE project=? AND transfer_id=?", (_json(proof), project_id, transfer_id))
-            return {"state": "acknowledged", "transfer_id": transfer_id}
-
-    def commit_transfer(self, project_id, transfer_id, owner_generation):
-        self._project(project_id)
-        with self._transaction(owner_generation, allow_paused=True) as db:
-            row = db.execute("SELECT * FROM transfers WHERE project=? AND transfer_id=?", (project_id, transfer_id)).fetchone()
-            if row is None or row["state"] != "acknowledged" or row["generation"] != owner_generation:
-                raise AuthorityError("current acknowledged transfer is required")
-            details = json.loads(row["details"])
-            parent = self._parent(db, project_id, details["parent"])
-            if not db.execute("SELECT 1 FROM approvals WHERE project=? AND parent=? AND fingerprint=? AND active=1", (project_id, parent, row["scope_fingerprint"])).fetchone():
-                raise AuthorityError("transfer scope approval is no longer current")
-            payload = {"recipient": row["recipient"], "scope_fingerprint": row["scope_fingerprint"], "details": details}
-            transfer_hash = effect_fingerprint(project_id, parent, "transfer:" + transfer_id, "owner-transfer", payload)
-            self._grant(db, project_id, parent, row["grant_id"], "effect", transfer_hash)
-            if db.execute("SELECT 1 FROM operations WHERE project=? AND state IN ('prepared','pending')", (project_id,)).fetchone():
-                raise AuthorityError("pending operation blocks transfer")
-            if db.execute("SELECT 1 FROM attempts WHERE project=? AND state NOT IN ('settled','released')", (project_id,)).fetchone():
-                raise AuthorityError("unsettled writer blocks transfer")
-            db.execute("UPDATE transfers SET state='consumed' WHERE project=? AND transfer_id=?", (project_id, transfer_id))
-            db.execute("UPDATE grants SET active=0 WHERE project=?", (project_id,))
-            db.execute("UPDATE meta SET value=? WHERE key='owner'", (row["recipient"],))
-            db.execute("UPDATE meta SET value=? WHERE key='generation'", (str(owner_generation + 1),))
-            db.execute("UPDATE meta SET value='0' WHERE key='paused'")
-            return {"state": "transferred", "owner": row["recipient"], "generation": owner_generation + 1}
-
-    def cancel_transfer(self, project_id, transfer_id, owner_generation):
-        self._project(project_id)
-        with self._transaction(owner_generation, allow_paused=True) as db:
-            row = db.execute("SELECT state FROM transfers WHERE project=? AND transfer_id=?", (project_id, transfer_id)).fetchone()
-            if row is None or row["state"] not in ("prepared", "acknowledged"):
-                raise AuthorityError("no uncommitted transfer to cancel")
-            db.execute("UPDATE transfers SET state='cancelled' WHERE project=? AND transfer_id=?", (project_id, transfer_id))
-            db.execute("UPDATE meta SET value='0' WHERE key='paused'")
-            return {"state": "cancelled", "transfer_id": transfer_id}
-
 
 def _load_observation(db, project_id, assignment, attempt_key, event_id):
     row = db.execute("SELECT payload,fingerprint FROM events WHERE project=? AND assignment=? AND attempt_key=? AND event_id=?",
@@ -1922,8 +1567,27 @@ def _load_observation(db, project_id, assignment, attempt_key, event_id):
     return json.loads(row["payload"])
 
 
-def _check_red(red, evidence, cycle, condition, implementer):
+# Methods other than tdd record a "before" observation in place of Red and an "after" one in place of Green.
+_BEFORE = {"tdd": ("red", "intended_failure", ()), "check": ("before", "baseline_recorded", ("passed", "failed")),
+           "inspection": ("before", "baseline_recorded", ("not_run",)),
+           "keeps": ("before", "baseline_recorded", ("passed",))}  # A tdd criterion approved as already holding.
+_AFTER = {"tdd": ("green", "passed"), "check": ("after", "passed"), "inspection": ("after", "inspected"),
+          "keeps": ("after", "passed")}
+
+
+def _check_red(red, evidence, cycle, condition, implementer, method="tdd"):
     fields = ("condition_fingerprint", "attempt", "baseline", "sequence", "observation", "assurance")
+    kind, observation, outcomes = _BEFORE[method]
+    if method != "tdd":
+        if (red.get("kind") != kind or any(red.get(key) != evidence.get(key) for key in fields)
+                or red.get("condition_fingerprint") != condition or red.get("attempt") != cycle.get("attempt")
+                or red.get("baseline") != cycle.get("baseline") or red.get("source_revision") != cycle.get("baseline")
+                or red.get("sequence") != "valid" or red.get("observation") != observation
+                or red.get("outcome") not in outcomes or red.get("assurance") not in ("enforced", "witnessed")
+                or red.get("actor") == implementer or type(red.get("ordinal")) is not int or not all(_text(red.get(key))
+                for key in ("actor", "test_fingerprint", "fixture_fingerprint", "runner_id", "selected_case"))):
+            raise AuthorityError("protected before-observation does not prove the current cycle")
+        return
     if (red.get("kind") != "red" or any(red.get(key) != evidence.get(key) for key in fields)
             or red.get("condition_fingerprint") != condition or red.get("attempt") != cycle.get("attempt")
             or red.get("baseline") != cycle.get("baseline") or red.get("source_revision") != cycle.get("baseline")
@@ -1944,8 +1608,21 @@ def _check_implementation(implementation, red, red_id, cycle, implementer):
         raise AuthorityError("protected implementation evidence does not follow the current Red")
 
 
-def _check_green(green, red, red_id, cycle, implementer, implementation, implementation_id):
+def _check_green(green, red, red_id, cycle, implementer, implementation, implementation_id, method="tdd"):
     matching = ("condition_fingerprint", "attempt", "baseline", "test_fingerprint", "fixture_fingerprint", "runner_id", "selected_case")
+    kind, observation = _AFTER[method]
+    if method != "tdd":
+        if (green.get("kind") != kind or green.get("red_event_id") != red_id
+                or any(green.get(key) != red.get(key) for key in matching)
+                or green.get("implementation_event_id") != implementation_id
+                or type(green.get("ordinal")) is not int or green["ordinal"] <= implementation["ordinal"]
+                or green.get("observation") != observation or green.get("assurance") not in ("enforced", "witnessed")
+                or not _text(green.get("actor")) or green.get("actor") == implementer
+                or green.get("candidate_revision") != cycle.get("candidate_revision")
+                or green.get("source_revision") != cycle.get("candidate_revision")
+                or cycle.get("verified_revision") != cycle.get("candidate_revision")):
+            raise AuthorityError("protected after-observation does not match this candidate")
+        return
     if (green.get("kind") != "green" or green.get("red_event_id") != red_id
             or any(green.get(key) != red.get(key) for key in matching)
             or green.get("implementation_event_id") != implementation_id
@@ -1982,10 +1659,14 @@ def _check_host_result(db, project_id, parent, assignment, attempt, launch_paylo
         raise AuthorityError("accepted host result does not match the reviewed candidate")
 
 
-def _check_review_cycle(cycle, red, implementation, green, spec_revision, actor):
+def _check_review_cycle(cycle, red, implementation, green, spec_revision, actor, method="tdd"):
     red_summary, impl_summary, green_summary = (cycle.get(key) for key in ("red", "implementation", "green"))
     if not all(isinstance(item, dict) for item in (red_summary, impl_summary, green_summary)):
         raise AuthorityError("review cycle summary is incomplete")
+    if method != "tdd":  # The before outcome is whatever was observed; reason and expectation do not apply.
+        red_summary = {**red_summary, "outcome": "fail" if red_summary.get("outcome") == red.get("outcome") else None,
+                       "reason_kind": "behavior", "reason": red.get("observed_reason"),
+                       "expected": red.get("expected"), "actual": red.get("actual")}
     mapping = {"case": "selected_case", "test_fingerprint": "test_fingerprint",
                "fixture_fingerprint": "fixture_fingerprint", "runner": "runner_id"}
     if (cycle.get("actor") != actor or cycle.get("observer") != red.get("actor")
@@ -2041,21 +1722,3 @@ def _implicit_groups(paths):
             if part.lower() in ("migration", "migrations"):
                 groups.add("migration:shared")
     return groups
-
-
-def add_authority_commands(subparsers):
-    parser = subparsers.add_parser("authority", help="inspect an injected protected authority")
-    parser.add_argument("operation", choices=("status",))
-    return parser
-
-
-def handle_authority(args, *, authority_factory=None):
-    if not callable(authority_factory):
-        return {"status": "hold", "reason": "trusted authority integration is unavailable"}
-    try:
-        authority = authority_factory(Path(args.repo or ".").resolve())
-        if not isinstance(authority, Authority):
-            raise AuthorityError("authority factory did not return a protected Authority")
-        return {"status": "ok", "owner": authority.owner_record()}
-    except (AuthorityError, OSError, ValueError) as exc:
-        return {"status": "hold", "reason": str(exc)}
