@@ -8,7 +8,7 @@
   <p>Software engineering skills for coding agents.</p>
 </div>
 
-**Bong Skills v10.1.0 (unreleased)** · [Changelog](CHANGELOG.md)
+**[Bong Skills v10.1.0](https://github.com/Bongbetic/bong-skills/releases/tag/v10.1.0)** · [Changelog](CHANGELOG.md)
 
 Bong Skills is a pack of six skills for coding agents. You agree on a plan, and the agent builds it ticket by ticket: a fresh worker writes a failing test, then the code, a fresh reviewer checks the exact commit, and the finished work arrives as a branch or a draft pull request for you to merge.
 
@@ -70,7 +70,7 @@ Shown live: the three-ticket plan on 2026-12-16, the requirement changed during 
 | Copilot CLI | Delivered | Change shown and approved, merged ticket kept, delivered |
 | pi | Delivered | Change shown and approved, merged ticket kept, delivered |
 
-How the skills were found: Claude Code found them by itself. Codex and Copilot CLI were told in the request which folder held the skills. pi was started with only these skills loaded. The screen, empty project, small bug, draft pull request and GitHub issue runs were made on earlier builds of this version.
+How the skills were found: Claude Code found them by itself. Codex and Copilot CLI were told in the request which folder held the skills. pi was started with only these skills loaded. The screen, empty project, draft pull request and GitHub issue runs were made on earlier builds of this version. On 2026-12-17 three bug cases (a one-line bug, a "bug" the SRS requires, a fix in two files) were run in all four CLIs. Claude Code, Codex and Copilot CLI handled all three. pi with a small model opened the skill by itself in 4 of 9 runs, so name the skill in the request when using a small model. The four-CLI build with a changed requirement ran before the last wording change to `bong-plan`.
 
 GitHub issues: scripted workers for outage, changed plan and edits by hand, and one agent run in pi. Draft pull request: opened on 2026-12-16 by one agent run in Copilot CLI, from a two-ticket plan, in a private GitHub repository, and a repeat reused the same pull request. **Not tested**: desktop apps, macOS, pytest and Jest, Gitea and GitLab.
 

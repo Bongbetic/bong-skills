@@ -2,7 +2,7 @@
 
 All notable changes to bong-skills are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [10.1.0] - Unreleased
+## [10.1.0](https://github.com/Bongbetic/bong-skills/releases/tag/v10.1.0) - 2026-12-17
 
 Bong Skills now runs through one controller, `bong_build.py`, and nothing is installed into the project.
 
@@ -44,7 +44,7 @@ The new version never reads, runs or converts an older installation (`.bong/runt
 
 ### Limits
 
-Tickets are tracked as files in Git. GitHub issues are an optional readable copy. GitHub issue tracking was tested on 2026-12-16 with scripted workers for outage, changed plan and edits by hand, and one agent run in pi. A draft pull request was opened on 2026-12-16 by one agent run in Copilot CLI, from a two-ticket plan, in a private GitHub repository, and a repeat reused the same pull request. Gitea and GitLab tracking are not in this version. On 2026-12-16 a three-ticket plan was delivered in Claude Code, Codex, Copilot CLI and pi (Claude Code found the skills by itself; Codex and Copilot CLI were told which folder held them; pi had only these skills loaded). On 2026-12-17 a requirement changed during the build was shown, waited for approval, kept the merged ticket and was delivered in all four. The screen, empty project, small bug, draft pull request and GitHub issue runs were made on earlier builds of this version. Tested on Linux only, with Python 3.10 and the test machine's default Python. Not tested: desktop apps, macOS, pytest and Jest.
+Tickets are tracked as files in Git. GitHub issues are an optional readable copy. GitHub issue tracking was tested on 2026-12-16 with scripted workers for outage, changed plan and edits by hand, and one agent run in pi. A draft pull request was opened on 2026-12-16 by one agent run in Copilot CLI, from a two-ticket plan, in a private GitHub repository, and a repeat reused the same pull request. Gitea and GitLab tracking are not in this version. On 2026-12-16 a three-ticket plan was delivered in Claude Code, Codex, Copilot CLI and pi (Claude Code found the skills by itself; Codex and Copilot CLI were told which folder held them; pi had only these skills loaded). On 2026-12-17 a requirement changed during the build was shown, waited for approval, kept the merged ticket and was delivered in all four. The screen, empty project, draft pull request and GitHub issue runs were made on earlier builds of this version. On 2026-12-17 three bug cases (a one-line bug, a "bug" the SRS requires, a fix in two files) were run in all four CLIs. Claude Code, Codex and Copilot CLI handled all three. pi with a small model opened the skill by itself in 4 of 9 runs, so name the skill in the request when using a small model. The four-CLI build with a changed requirement ran before the last wording change to `bong-plan`. Tested on Linux only, with Python 3.10 and the test machine's default Python. Not tested: desktop apps, macOS, pytest and Jest.
 
 ## [10.0.0](https://github.com/Bongbetic/bong-skills/releases/tag/v10.0.0) - 2026-12-16
 
