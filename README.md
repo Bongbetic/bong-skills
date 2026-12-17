@@ -30,7 +30,7 @@ You always stay in the driver's seat. Nothing goes into your main project unless
 - **Node.js** (gives you the `npx` command used to install and update the skills)
 - **Python 3.10 or newer** (runs the built-in helper script behind the scenes)
 - **Git** (the standard tool for saving project history and tracking file changes)
-- **An AI coding assistant** (such as Claude Code, Codex, Copilot CLI, or `pi`)
+- **An AI coding assistant** (such as Claude Code, Codex, Copilot CLI, Antigravity, or `pi`)
 
 ### Install all six skills
 
@@ -264,9 +264,9 @@ Bong Skills works with AI coding tools that support skills and running terminal 
 
 **Details from live testing:**
 - **Skill discovery:** Claude Code found the skills automatically. Codex and Copilot CLI were told which folder held the skills. `pi` was started with only Bong Skills loaded. On 2026-12-17, three bug scenarios (a one-line bug, an intentional "bug" required by docs, and a two-file fix) passed in Claude Code, Codex, and Copilot CLI. When using `pi` with a small model, it opened the skill automatically in 4 out of 9 runs—so mention the skill name in your prompt when using a smaller model. *(Note: the four-tool mid-build requirement-change test ran just before the final wording edit to `bong-plan`.)*
-- **Fresh helper sessions:** Claude Code (`2.1.348`), Codex (`0.174.0`), and Copilot CLI (`1.0.126`) use their built-in helper-agent (`subagent`) feature to start fresh workers and reviewers. `pi` (`1.7.0`) has no subagent tool, so it opens a fresh `pi` session instead. In Codex's restricted `workspace-write` mode, Codex blocks creating Git branches, temporary work folders, or files outside the project; Bong cleanly reports any blocked command so you can decide what to allow.
+- **Fresh helper sessions:** Claude Code (`2.1.348`), Codex (`0.174.0`), Copilot CLI (`1.0.126`), and Antigravity (Desktop and `agy` CLI) use their built-in helper-agent (`subagent`) feature to start fresh workers and reviewers. `pi` (`1.7.0`) has no subagent tool, so it opens a fresh `pi` session instead. In Codex's restricted `workspace-write` mode, Codex blocks creating Git branches, temporary work folders, or files outside the project; Bong cleanly reports any blocked command so you can decide what to allow.
 - **GitHub issues & pull requests:** GitHub issue tracking was tested on 2026-12-16 (with scripted outage/edit tests and one live `pi` run). Opening a GitHub draft pull request was tested on 2026-12-16 in Copilot CLI on a private repository (and re-running reused the same pull request). Screen prototypes, empty projects, and GitHub tracking were verified on earlier builds of v10.1.0.
-- **What is still** **not tested**: desktop apps (such as Codex IDE extension, ChatGPT desktop in Codex mode, Claude desktop Code tab, VS Code with Copilot, Copilot desktop app—note Claude desktop Cowork is not detected), macOS, `pytest` and `Jest` test runners, and Gitea or GitLab issue tracking. Any other AI tool can still follow the exact same `bong_build.py` steps manually.
+- **What is still** **not tested**: Antigravity (Desktop and `agy` CLI are auto-detected, end-to-end builds **not tested**), other desktop apps (such as Codex IDE extension, ChatGPT desktop in Codex mode, Claude desktop Code tab, VS Code with Copilot, Copilot desktop app—note Claude desktop Cowork is not detected), macOS, `pytest` and `Jest` test runners, and Gitea or GitLab issue tracking. Any other AI tool can still follow the exact same `bong_build.py` steps manually.
 
 ---
 

@@ -87,6 +87,14 @@ HARNESSES: dict[str, dict[str, Any]] = {
         "current": ("PI_MODEL", "PI_REASONING_LEVEL"), "provider": "PI_PROVIDER",
         "delegate": None,  # no built-in subagent tool; start a fresh pi session instead
     },
+    "antigravity": {
+        "markers": ("ANTIGRAVITY_CONVERSATION_ID",),
+        "processes": ("agy", "antigravity", "Antigravity", "language_server"), "binary": "agy",
+        "weak": (("ANTIGRAVITY_AGENT", "1"),), "list": None,
+        "aliases": ("inherit", "pro", "flash", "flash_lite"),
+        "current": (None, None),
+        "delegate": "invoke_subagent tool with its Model parameter",
+    },
 }
 
 

@@ -33,6 +33,11 @@ class DetectTests(unittest.TestCase):
         env = {"CLAUDECODE": "1", "COPILOT_CLI": "1"}
         self.assertEqual(bong_harness.detect(env, ["sh", "copilot", "bash", "claude"])["harness"], "copilot")
         self.assertEqual(bong_harness.detect(env, ["sh", "claude", "bash", "copilot"])["harness"], "claude-code")
+        agy_env = {"CLAUDECODE": "1", "ANTIGRAVITY_CONVERSATION_ID": "conv-1"}
+        self.assertEqual(bong_harness.detect(agy_env, ["bash", "agy", "claude"])["harness"], "antigravity")
+        self.assertEqual(bong_harness.detect(agy_env, ["bash", "language_server", "antigravity", "claude"])["harness"],
+                         "antigravity")
+        self.assertEqual(bong_harness.detect(agy_env, ["bash", "claude", "agy"])["harness"], "claude-code")
 
     def test_codex_sandbox_hides_its_parents(self) -> None:
         found = bong_harness.detect({"CLAUDECODE": "1", "CODEX_THREAD_ID": "x"}, ["sh"])
@@ -50,6 +55,9 @@ class DetectTests(unittest.TestCase):
         self.assertEqual(bong_harness.detect({**vscode, "CODEX_THREAD_ID": "x"}, [])["harness"], "codex")
         self.assertEqual(bong_harness.detect({**vscode, "CLAUDECODE": "1"}, [])["harness"], "claude-code")
         self.assertIsNone(bong_harness.detect({"TERM_PROGRAM": "vscode"}, [])["harness"])
+        agy_weak = {"ANTIGRAVITY_AGENT": "1"}
+        self.assertEqual(bong_harness.detect(agy_weak, [])["harness"], "antigravity")
+        self.assertEqual(bong_harness.detect({**agy_weak, "CLAUDECODE": "1"}, [])["harness"], "claude-code")
 
     def test_surface_is_reported_only_when_the_harness_names_it(self) -> None:
         self.assertEqual(bong_harness.surface("claude-code", {"CLAUDE_CODE_ENTRYPOINT": "claude-desktop"}), "claude-desktop")
@@ -94,8 +102,10 @@ class ModelTests(unittest.TestCase):
         self.assertEqual(self.listed("pi", PI, env)["current"], {"model": "acme/fast-1", "effort": "high"})
 
     def test_claude_code_runs_nothing(self) -> None:
-        result = bong_harness.models("claude-code", {}, lambda argv: self.fail("no command expected"))
-        self.assertEqual(result["source"], "aliases")
+        for name in ("claude-code", "antigravity"):
+            with self.subTest(name=name):
+                result = bong_harness.models(name, {}, lambda argv: self.fail("no command expected"))
+                self.assertEqual(result["source"], "aliases")
 
 
 class SourceRunTests(unittest.TestCase):
