@@ -19,7 +19,7 @@ def main():
     parser.add_argument('--group', choices=('all', 'standard', 'dev'), default='all')
     args = parser.parse_args()
     if args.group in ('all', 'dev') and any(
-            importlib.util.find_spec(name) is None for name in ('hypothesis', 'ruff')):
+            importlib.util.find_spec(name) is None for name in ('ruff',)):
         print('Development tools missing. Create a Python 3.13 venv at .venv and run '
               '.venv/bin/python -m pip install -r requirements-dev.txt; '
               'then run .venv/bin/python scripts/verify.py.', file=sys.stderr)
@@ -29,11 +29,9 @@ def main():
             run(sys.executable, '-m', 'unittest', 'discover', '-s', 'tests', '-v')
             run(sys.executable, 'tests/check_skill.py', '--self-test')
             run(sys.executable, 'tests/check_skill.py', '--all')
-            for name in ('flow', 'tracker', 'runtime', 'worktree'):
-                run(sys.executable, f'skills/setup-bong-skills/scripts/bong_{name}.py', '--help')
+            run(sys.executable, 'skills/setup-bong-skills/scripts/bong_build.py', '--help')
         if args.group in ('all', 'dev'):
             run(sys.executable, '-m', 'ruff', 'check', 'skills', 'tests', 'scripts')
-            run(sys.executable, '-m', 'unittest', 'tests.properties', '-v')
     except (OSError, subprocess.CalledProcessError) as exc:
         print(f'Verification failed: {exc}', file=sys.stderr)
         return 1

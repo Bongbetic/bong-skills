@@ -1,6 +1,7 @@
 """Contract examples for v10. These tests require a disposable test environment."""
 
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -65,6 +66,20 @@ class ContractExamples(unittest.TestCase):
         for selector in (".", "src/**", "literal:../outside", "glob:/src/**", "literal:C:/foo", "glob:**"):
             with self.subTest(selector=selector), self.assertRaises(ValueError):
                 bong_contract.validate_selector(selector)
+
+    def test_a_changed_file_must_stay_inside_its_checkout(self):
+        with tempfile.TemporaryDirectory() as folder:
+            checkout, outside = Path(folder) / "checkout", Path(folder) / "outside"
+            (checkout / "src").mkdir(parents=True)
+            outside.mkdir()
+            (checkout / "src" / "app.py").write_text("x")
+            (checkout / "src" / "escape.py").symlink_to(outside / "secret.py")
+            (checkout / "linked").symlink_to(outside, target_is_directory=True)
+            self.assertTrue(bong_contract.contained_path(checkout, "src/app.py"))
+            for name in ("src/escape.py", "linked/file.py", "../outside/file.py", "/etc/passwd", "src/./app.py",
+                         ".bong/runtime/current.json"):
+                with self.subTest(name=name):
+                    self.assertFalse(bong_contract.contained_path(checkout, name))
 
     def test_glob_double_star_obeys_directory_boundaries(self):
         self.assertTrue(bong_contract.selector_matches("glob:src/**/view?.tsx", "src/view1.tsx"))

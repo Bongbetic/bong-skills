@@ -16,9 +16,9 @@ from typing import Any
 
 SCRIPT_VERSION = 10
 VERSION = 1
-_FIELD = re.compile(r"^\s*(?:-\s*)?(Parent|Blocked\s+by|Touches|Verification|Review\s+depth|Labels)\s*:\s*(.*?)\s*$", re.I)
+_FIELD = re.compile(r"^\s*(?:-\s*)?(Parent|Blocked\s+by|Touches|Verification|Review\s+depth|Labels|Method)\s*:\s*(.*?)\s*$", re.I)
 _HEADING = re.compile(r"^\s*(?:#{1,6}\s+(.+?)|\*\*([^*]+)\*\*)\s*$")
-_CRITERION = re.compile(r"^\s*-\s*\[[ xX]\]\s*([A-Za-z][A-Za-z0-9._-]*)\s*:\s*(\S.*)$")
+_CRITERION = re.compile(r"^\s*-\s*\[[ xX]\]\s*([A-Za-z][A-Za-z0-9._-]*)(\s*\(keeps\))?\s*:\s*(\S.*)$")
 _CHECKBOX = re.compile(r"^\s*-\s*\[[ xX]\]")
 _FENCE = re.compile(r"^\s*(`{3,}|~{3,})")
 _EMPTY = {"none", "n/a", "-"}
@@ -93,11 +93,11 @@ def parse_body(body: str) -> dict[str, Any]:
     for line in cleaned.pop("acceptance criteria", "").splitlines():
         match = _CRITERION.match(line)
         if match:
-            ident, text = match.groups()
+            ident, keeps, text = match.groups()
             if ident in ids:
                 raise ValueError(f"duplicate acceptance condition {ident}")
-            ids.add(ident)
-            criteria.append({"id": ident, "text": text.strip()})
+            ids.add(ident)  # A "(keeps)" criterion already holds and must keep holding; absent keeps the fingerprint.
+            criteria.append({"id": ident, "text": text.strip(), **({"keeps": True} if keeps else {})})
         elif _CHECKBOX.match(line):
             raise ValueError("acceptance conditions require a stable ID and text")
         elif line.strip():
@@ -191,7 +191,10 @@ def canonical_intent(title: str, body: str, dependencies: list[str]) -> dict[str
     if any(not item for item in deps) or len(deps) != len(set(deps)):
         raise ValueError("invalid or duplicate dependency")
     verification = fields.get("verification", "").strip().strip("`")
-    return {"version": VERSION, "title": title.strip(), "sections": parsed["sections"],
+    method = {"method": fields["method"].strip().lower()} if "method" in fields else {}  # Absent keeps old fingerprints.
+    if method and method["method"] not in ("tdd", "check", "inspection"):
+        raise ValueError("method must be tdd, check or inspection")
+    return {**method, "version": VERSION, "title": title.strip(), "sections": parsed["sections"],
             "criteria": sorted(parsed["criteria"], key=lambda item: item["id"]), "touches": sorted(touches),
             "dependencies": sorted(deps), "verification": verification,
             "review_depth": fields.get("review_depth", "standard").strip()}

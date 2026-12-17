@@ -1,12 +1,9 @@
 """Local plan revisions and safe capability discovery."""
-import contextlib
-from pathlib import Path
-import tempfile
 import unittest
 from unittest import mock
 
 import helpers
-import bong_flow
+import bong_harness
 import bong_tracker
 
 
@@ -58,72 +55,12 @@ class PlanningV2(unittest.TestCase):
         self.assertEqual(bong_tracker.lint_plan(plan().replace('REQ-1: Saving a draft persists it', 'REQ-1: <binary observable outcome>'), strict=True)['status'], 'fail')
         self.assertEqual(bong_tracker.lint_plan(plan().replace('Domain data: resolved | Confirmed in interview', 'Domain data: deferred | owner=A gate=T1 impacts=T1'), strict=True)['status'], 'fail')
 
-    def test_capabilities_require_live_host_report_without_probing(self):
-        with mock.patch.object(bong_flow.subprocess, 'run') as probe:
-            self.assertEqual(bong_flow.capabilities()['source'], 'live-host-report-required')
+    def test_capabilities_without_a_known_harness_run_no_listing(self):
+        with mock.patch.dict(bong_harness.os.environ, {}, clear=True), \
+                mock.patch.object(bong_harness, 'ancestors', return_value=[]), \
+                mock.patch.object(bong_harness.subprocess, 'run') as probe:
+            self.assertEqual(bong_harness.capabilities()['status'], 'unknown')
             probe.assert_not_called()
-
-
-class PublicationSafety(unittest.TestCase):
-    def test_incomplete_manifest_blocks_resume_and_start_before_mutation(self):
-        key = 'a' * 32
-        parent = {'number': 10, 'body': f'<!-- bong-publication: {key}:parent -->\n<!-- bong-expected-tickets: ["T1","T2"] -->'}
-        child = {'number': 11, 'body': f'Parent: #10\n<!-- bong-publication: {key}:T1 -->', 'state': 'closed'}
-        with contextlib.ExitStack() as stack:
-            stack.enter_context(mock.patch.object(bong_tracker, 'list_issues', return_value=[parent, child]))
-            view = stack.enter_context(mock.patch.object(bong_tracker, 'ticket_view'))
-            result = bong_flow.resume({}, Path('.'), 10, 'unused')
-            self.assertEqual(result['stage'], 'publication_problem')
-            result = bong_flow._start_ticket_locked({}, Path('.'), 10, 11, 'unused')
-            self.assertEqual(result['stage'], 'authority')
-            view.assert_not_called()
-        self.assertTrue(bong_tracker._publication_problem(None, [child]))
-        self.assertFalse(bong_tracker._publication_problem({'number': 10, 'body': 'legacy parent'}, [child]))
-        self.assertTrue(bong_tracker._publication_problem({'number': 10, 'body': 'Bong plan format: 2'}, [child]))
-        self.assertIn('parent issue is missing', bong_tracker._publication_problem(None, []))
-        second = {'number': 12, 'body': f'Parent: #10\n<!-- bong-publication: {key}:T2 -->', 'state': 'open'}
-        self.assertFalse(bong_tracker._publication_problem(parent, [child, second]))
-
-    def test_approval_cannot_be_bypassed_by_no_lint_or_removing_format(self):
-        text = plan()
-        with tempfile.TemporaryDirectory() as temp:
-            path = Path(temp) / 'plan.md'
-            path.write_text(text)
-            revision = bong_tracker.lint_plan(text, strict=True)['revision']
-            with mock.patch.object(bong_tracker, 'verify_remote_lock') as verify:
-                path.write_text(text.replace('Users can', 'Users must'))
-                with self.assertRaises(RuntimeError):
-                    bong_tracker._publish_plan(path, {}, Path(temp), lint=False, approved_revision=revision)
-                path.write_text(text.replace('Bong plan format: 2', ''))
-                with self.assertRaises(RuntimeError):
-                    bong_tracker._publish_plan(path, {}, Path(temp), lint=False, approved_revision=revision)
-                verify.assert_not_called()
-
-    def test_publication_without_protected_authority_has_no_effect(self):
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            path = root / 'plan.md'
-            path.write_text(plan())
-            with mock.patch.object(bong_tracker, 'run_cmd') as run:
-                with self.assertRaises(RuntimeError):
-                    bong_tracker.publish_plan(path, {}, root)
-                run.assert_not_called()
-
-    def test_v2_metadata_requires_single_valid_revision_and_is_preserved(self):
-        key, revision = 'a' * 32, 'b' * 64
-        child = {'body': f'<!-- bong-publication: {key}:T1 -->'}
-        body = (f'<!-- bong-publication: {key}:parent -->\n'
-                f'<!-- bong-approved-revision: {revision} -->\n'
-                '<!-- bong-expected-tickets: ["T1"] -->\nBong plan format: 2')
-        parent = {'number': 10, 'body': body}
-        self.assertFalse(bong_tracker._publication_problem(parent, [child]))
-        for changed in (body.replace(revision, 'bad'), body + f'\n<!-- bong-approved-revision: {revision} -->',
-                        body.replace(f'<!-- bong-publication: {key}:parent -->', '').replace('<!-- bong-expected-tickets: ["T1"] -->', '')):
-            self.assertTrue(bong_tracker._publication_problem({'body': changed}, [child]))
-        with mock.patch.object(bong_tracker, 'run_cmd') as run:
-            with self.assertRaises(RuntimeError):
-                bong_tracker.ticket_edit({}, Path('.'), '10', body_text='new body')
-            run.assert_not_called()
 
 
 class MoreCoverage(unittest.TestCase):
@@ -162,14 +99,10 @@ class MoreCoverage(unittest.TestCase):
     def test_workflow_safeguards_remain_present(self):
         skill = (helpers.REPO_ROOT / 'skills/bong-plan/SKILL.md').read_text().lower()
         reference = (helpers.REPO_ROOT / 'skills/bong-plan/references/interview.md').read_text().lower()
-        for text in ('plan only', 'plan and publish', 'full workflow', 'references/interview.md'):
+        for text in ('do it and check it', 'a one-ticket plan', 'one line of product code in total', 'references/interview.md'):
             self.assertIn(text, skill)
-        for text in ('## portable handoff and continuation', 'approved revision:', 'exact next action:',
-                     'unapproved draft', 'tracker-only continuation', 'non-bong agent',
-                     'plan approval does not grant command approval',
-                     'reconcile its absence against the original intent and current tracker manifest',
-                     'for an external handoff include the exact plan revision and selected work',
-                     'do not transmit it to another provider until the user authorizes that destination'):
+        for text in ('use this only for complex or risky work', 'never treat silence as approval',
+                     'asking the user to confirm the decisions and the plan'):
             self.assertIn(text, reference)
         for domain in bong_tracker.PLAN_DOMAINS:
             self.assertIn(f'**{domain}:**', reference)

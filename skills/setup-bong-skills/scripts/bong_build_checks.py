@@ -1,0 +1,403 @@
+"""Git plumbing and test runs for bong_build.py. Nothing here touches the records or the Authority."""
+from __future__ import annotations
+
+import ast
+import contextlib
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from xml.etree import ElementTree
+
+TEST_TIMEOUT_S = 600
+CHECK_TIMEOUT_S = 1800
+
+
+WORKTREE_NOISE = [":(exclude,glob)**/__pycache__/**", ":(exclude,glob)**/*.pyc"]
+RUNNER = r'''
+import importlib, json, sys, traceback, unittest
+root, out, files = sys.argv[1], sys.argv[2], sys.argv[3:]
+sys.path.insert(0, root)
+results = []
+def missing(exc):
+    if isinstance(exc, ModuleNotFoundError):
+        return {"kind": "module", "name": exc.name}
+    if isinstance(exc, ImportError):
+        return {"kind": "name", "name": exc.name, "file": exc.path}
+    if isinstance(exc, AttributeError) and hasattr(exc, "obj"):
+        owner = exc.obj if isinstance(exc.obj, (type, type(sys))) else type(exc.obj)
+        module = owner if isinstance(owner, type(sys)) else sys.modules.get(owner.__module__)
+        return {"kind": "attribute", "name": exc.name, "file": getattr(module, "__file__", None)}
+    return None
+asserts = [0]
+def counted(method):
+    def call(*args, **kwargs):
+        asserts[0] += 1
+        return method(*args, **kwargs)
+    return call
+for attribute in dir(unittest.TestCase):
+    if attribute.startswith("assert") and callable(getattr(unittest.TestCase, attribute)):
+        setattr(unittest.TestCase, attribute, counted(getattr(unittest.TestCase, attribute)))
+def note(name, outcome, err=None, reason=None):
+    item = {"test": name, "outcome": outcome, "asserts": asserts[0]}
+    if err:
+        item.update(type=err[0].__name__, message=str(err[1])[:2000], missing=missing(err[1]),
+                    text="".join(traceback.format_exception(*err))[-4000:])
+    if reason is not None:
+        item["message"] = str(reason)
+    results.append(item)
+class Collector(unittest.TestResult):
+    def startTest(self, test):
+        asserts[0] = 0
+        super().startTest(test)
+    def addSuccess(self, test): note(test.id(), "pass")
+    def addFailure(self, test, err): note(test.id(), "fail", err)
+    def addError(self, test, err): note(test.id(), "error", err)
+    def addSkip(self, test, reason): note(test.id(), "skip", reason=reason)
+    def addExpectedFailure(self, test, err): note(test.id(), "expected_failure", err)
+    def addUnexpectedSuccess(self, test): note(test.id(), "unexpected_success")
+    def addSubTest(self, test, sub, err):  # Recorded under its test, once, so red and green name it alike.
+        if err is not None and all(item["test"] != test.id() for item in results):
+            note(test.id(), "fail" if issubclass(err[0], test.failureException) else "error", err)
+suite = unittest.TestSuite()
+for path in files:
+    name = path[:-3].replace("/", ".")
+    try:
+        suite.addTests(unittest.defaultTestLoader.loadTestsFromModule(importlib.import_module(name)))
+    except BaseException:
+        note(name, "import_error", sys.exc_info())
+suite.run(Collector())
+with open(out, "w", encoding="utf-8") as handle:
+    json.dump(results, handle)
+'''
+
+
+def sha(data) -> str:
+    raw = data if isinstance(data, bytes) else json.dumps(data, sort_keys=True, separators=(",", ":")).encode()
+    return hashlib.sha256(raw).hexdigest()
+
+
+# --- Git -------------------------------------------------------------------------------------------
+
+# Nothing Bong starts may wait for input: no stdin, and no Git or gh prompts.
+QUIET = {"GIT_TERMINAL_PROMPT": "0", "GH_PROMPT_DISABLED": "1", "PYTHONDONTWRITEBYTECODE": "1"}
+
+
+def quiet(args, cwd, **kwargs):
+    return subprocess.run(args, cwd=str(cwd), env={**os.environ, **QUIET, **kwargs.pop("env", {})},
+                          stdin=kwargs.pop("stdin", subprocess.DEVNULL), capture_output=True, **kwargs)
+
+
+def git(cwd, *args, env=None, data=None, check=True, text=True):
+    extra = {"stdin": None, "input": data} if data is not None else {}
+    proc = quiet(["git", *args], cwd, env={"GIT_OPTIONAL_LOCKS": "0", **(env or {})}, text=text, **extra)
+    if check and proc.returncode:
+        error = proc.stderr if text else proc.stderr.decode(errors="replace")
+        raise RuntimeError(f"git {' '.join(args)} failed: {error.strip()}")
+    return proc.stdout.strip() if text else proc.stdout
+
+
+def work_tree(cwd, exclude=()) -> tuple[str, str]:
+    """Return (staged tree, working tree) without touching the real index or files."""
+    index = Path(git(cwd, "rev-parse", "--git-path", "index"))
+    index = index if index.is_absolute() else Path(cwd) / index
+    with tempfile.TemporaryDirectory(prefix="bong-index-") as folder:
+        temp = Path(folder) / "index"
+        if index.exists():
+            shutil.copy2(index, temp)  # Keeps the time, so Git still rehashes racily clean entries.
+        env = {"GIT_INDEX_FILE": str(temp)}
+        staged = git(cwd, "write-tree", env=env)
+        git(cwd, "add", "-A", "--", ".", *exclude, env=env)
+        return staged, git(cwd, "write-tree", env=env)
+
+
+def changed(root, old, new) -> list[str]:
+    out = git(root, "diff-tree", "-r", "--name-only", "--no-renames", "-z", old, new)
+    return [name for name in out.split("\0") if name]
+
+
+def is_commit(root, revision) -> bool:
+    return quiet(["git", "cat-file", "-e", f"{revision}^{{commit}}"], root).returncode == 0
+
+
+def blob(root, tree, path):
+    return git(root, "rev-parse", "-q", "--verify", f"{tree}:{path}", check=False) or None
+
+
+def commit(root, tree, parents, message) -> str:
+    # user.useConfigOnly: Git refuses rather than guessing an author from the account and host name.
+    return git(root, "-c", "user.useConfigOnly=true", "commit-tree", tree, *[x for p in parents for x in ("-p", p)],
+               "-m", message)
+
+
+def main_state(root) -> dict:
+    staged, files = work_tree(root)
+    return {"head": git(root, "rev-parse", "-q", "--verify", "HEAD", check=False),
+            "branch": git(root, "symbolic-ref", "-q", "HEAD", check=False), "staged": staged, "files": files}
+
+
+def backup(root, attempt, step) -> str:
+    """Save the main checkout's uncommitted work, tracked and untracked, to a private ref."""
+    state = main_state(root)
+    saved = commit(root, state["files"], [state["head"]], f"Bong backup of the main checkout before {step}")
+    git(root, "update-ref", f"refs/bong/backup/{attempt}/{step}", saved)
+    return saved
+
+
+@contextlib.contextmanager
+def clean_checkout(root, revision, overlay=None):
+    """Check out a commit in a temporary detached worktree, optionally replacing files from another tree."""
+    folder = Path(tempfile.mkdtemp(prefix="bong-run-"))
+    target = folder / "checkout"
+    try:
+        git(root, "-c", "core.hooksPath=/dev/null", "worktree", "add", "--detach", str(target), revision)
+        for path, (tree, name) in (overlay or {}).items():
+            (target / path).parent.mkdir(parents=True, exist_ok=True)
+            (target / path).write_bytes(git(root, "cat-file", "blob", f"{tree}:{name}", text=False))
+        yield folder, target
+    finally:
+        git(root, "worktree", "remove", "--force", str(target), check=False)
+        shutil.rmtree(folder, ignore_errors=True)
+        git(root, "worktree", "prune", check=False)
+
+
+# --- Test runs -------------------------------------------------------------------------------------
+
+def run_unittest(folder: Path, checkout: Path, tests: list) -> dict:
+    (folder / "runner.py").write_text(RUNNER, encoding="utf-8")
+    out = folder / "result.json"
+    try:
+        proc = quiet([sys.executable, str(folder / "runner.py"), str(checkout), str(out), *tests], checkout,
+                     text=True, timeout=TEST_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        return {"crash": f"the test run did not finish in {TEST_TIMEOUT_S} seconds", "results": []}
+    try:
+        results = json.loads(out.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"crash": f"the test run stopped without a result (exit {proc.returncode}): "
+                         + (proc.stderr or proc.stdout)[-2000:], "results": []}
+    return {"crash": None, "results": results, "exit": proc.returncode}
+
+
+def missing_in_sources(item: dict, sources: list, checkout: Path) -> bool:
+    found = item.get("missing")
+    if not found:  # Another runner: a clear missing-name text that names a new approved source file.
+        text = f"{item.get('type') or ''}: {item.get('message') or ''}\n{item.get('text') or ''}"
+        return bool(MISSING.search(text)) and any(
+            re.search(re.escape(name) + r"(?![\w/])", text) for s in sources if not (checkout / s).exists()
+            for stem in [s.rsplit(".", 1)[0] if "." in s.rsplit("/", 1)[-1] else s] for name in (s, stem, stem.replace("/", ".")))
+    if found["kind"] == "module":
+        name = found.get("name") or ""
+        dotted = [s[:-3].replace("/", ".") for s in sources if s.endswith(".py") and not (checkout / s).exists()]
+        return bool(name) and any(d == name or d.endswith("." + name) or d.startswith(name + ".") for d in dotted)
+    path = found.get("file")
+    if not path:
+        return False
+    return os.path.relpath(os.path.realpath(path), os.path.realpath(checkout)).replace(os.sep, "/") in sources
+
+
+def judge_red(run: dict, sources: list, checkout: Path, confirmed: bool = False) -> dict:
+    """Accept an assertion failure, a missing name in the approved source files, or a failure the user confirmed.
+
+    Skips, zero tests, all tests passing and a run without a result can never be confirmed."""
+    if run["crash"]:
+        return {"valid": False, "problem": "crash", "detail": run["crash"]}
+    results = run["results"]
+    if not results:
+        return {"valid": False, "problem": "zero tests", "detail": "the test files contain no tests"}
+    for item in results:
+        if item["outcome"] in ("skip", "expected_failure", "unexpected_success"):
+            return {"valid": False, "problem": "skipped", "detail": f"{item['test']}: {item['outcome']} "
+                                                                    f"{item.get('message', '')}".strip()}
+        if item["outcome"] in ("error", "import_error") and not missing_in_sources(item, sources, checkout):
+            if not confirmed:
+                return {"valid": False, "problem": "error that is not an assertion failure", "confirmable": True,
+                        "detail": item.get("text") or item.get("message")}
+            item["confirmed"] = True
+    failing = [item for item in results if item["outcome"] != "pass"]
+    if not failing:
+        return {"valid": False, "problem": "already passing", "detail": "every test passed before any source change"}
+    kind = ("failure confirmed by the user" if any(item.get("confirmed") for item in failing) else "assertion"
+            if any(item["outcome"] == "fail" for item in failing) else "missing name in approved source")
+    return {"valid": True, "kind": kind, "failing": [item["test"] for item in failing],
+            "reason": f"{failing[0]['type']}: {failing[0]['message']}"[:1000], "detail": failing[0].get("text")}
+
+
+def bare_assert(checkout: Path, tests: list) -> bool:
+    for path in tests:
+        try:
+            tree = ast.parse((checkout / path).read_text(encoding="utf-8"))
+        except (OSError, SyntaxError, ValueError):
+            continue
+        if any(isinstance(node, ast.Assert) for node in ast.walk(tree)):
+            return True
+    return False
+
+
+def judge_green(run: dict) -> dict:
+    if run["crash"]:
+        return {"passed": False, "problem": "crash", "detail": run["crash"]}
+    results = run["results"]
+    bad = [item for item in results if item["outcome"] != "pass"]
+    if not results or bad:
+        first = bad[0] if bad else {}
+        return {"passed": False, "problem": "no tests ran" if not results else f"{len(bad)} test(s) did not pass",
+                "detail": first.get("text") or f"{first.get('test', '')}: {first.get('outcome', '')}"}
+    if run.get("runner_exit"):  # A configured runner whose own exit failed has not passed (e.g. a file did not load).
+        return {"passed": False, "problem": f"the test command exited {run['runner_exit']}", "detail": run["tail"]}
+    return {"passed": True, "count": len(results)}
+
+
+def run_check(checkout: Path, line: str) -> dict:
+    try:
+        proc = quiet(shlex.split(line), checkout, text=True, timeout=CHECK_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        return {"exit": None, "passed": False, "timeout": True, "tail": f"did not finish in {CHECK_TIMEOUT_S} seconds"}
+    except (OSError, ValueError) as exc:
+        return {"exit": None, "passed": False, "tail": str(exc)}
+    output = proc.stdout + proc.stderr
+    tail = "\n".join(output.splitlines()[-30:])
+    empty = proc.returncode == 0 and unittest_ran_nothing(output)
+    if empty:  # Before Python 3.12, unittest exits 0 after running no test.
+        tail = f"{tail}\n{empty}"
+    return {"exit": proc.returncode, "passed": proc.returncode == 0 and not empty, "tail": tail}
+
+
+def unittest_ran_nothing(output: str) -> str | None:
+    """unittest's own summary of zero tests, or of only skipped tests. Other runners are judged by exit code."""
+    ran = re.findall(r"(?m)^Ran (\d+) tests? in ", output)
+    if not ran:
+        return None
+    count = int(ran[-1])
+    skipped = re.findall(r"(?m)^OK \(skipped=(\d+)\)", output)
+    if count == 0:
+        return "unittest ran 0 tests. A run without tests never counts as a pass."
+    if skipped and int(skipped[-1]) == count:
+        return "unittest skipped every test. A run where every test was skipped never counts as a pass."
+    return None
+
+
+def check_problem(root, head, line: str, installed: bool = True):
+    """A command line must be one plain command whose program exists (unless a setup command installs it)."""
+    try:
+        lexer = shlex.shlex(line, posix=True, punctuation_chars=True)
+        lexer.whitespace_split = True
+        words = list(lexer)
+    except ValueError as exc:
+        return str(exc)
+    operators = [w for w in words if w and set(w) <= set("();<>|&")]
+    if operators:
+        return "shell operators are not run: " + " ".join(operators)
+    if not words:
+        return "it is empty"
+    program = words[0]
+    if not installed:
+        return None
+    if "/" in program:
+        return None if blob(root, head, program.removeprefix("./")) else f"{program} is not in the project"
+    return None if shutil.which(program) else f"{program} is not installed"
+
+
+def test_ids(checkout: Path, path: str) -> list:
+    """unittest IDs of the test methods in one file, for a file that failed to import as a whole."""
+    try:
+        tree = ast.parse((checkout / path).read_text(encoding="utf-8"))
+    except (OSError, SyntaxError, ValueError):
+        return []
+    module = path[:-3].replace("/", ".")
+    return [f"{module}.{node.name}.{item.name}" for node in tree.body if isinstance(node, ast.ClassDef)
+            for item in node.body if isinstance(item, ast.FunctionDef) and item.name.startswith("test")]
+
+
+def unchanged_cases(root, base: str, tree: str, files: list, names: list) -> set:
+    """Tests that were already in the base's version of their file with the same code: not evidence by name.
+
+    Python tests are compared method by method. For other runners only the name is seen: a test whose name is
+    in the base file counts as unchanged even if its body changed."""
+    old = set()
+    for path in files:
+        if not blob(root, base, path):
+            continue
+        was, now = git(root, "show", f"{base}:{path}"), git(root, "show", f"{tree}:{path}")
+        if not path.endswith(".py"):
+            old |= {n for n in names if "::" in n and case_name(n) in was}
+            continue
+        try:
+            a, b = ({f"{c.name}.{f.name}": ast.dump(f) for c in ast.parse(text).body if isinstance(c, ast.ClassDef)
+                     for f in c.body if isinstance(f, ast.FunctionDef)} for text in (was, now))
+        except (SyntaxError, ValueError):
+            continue
+        old |= {f"{path[:-3].replace('/', '.')}.{k}" for k in b if a.get(k) == b[k]}
+    return old
+
+
+def cases_for(criterion: str, failing: list) -> list:
+    """Failing tests whose method name holds the criterion ID: AC-1 as ac1 or ac_1, never ac10."""
+    pattern = re.compile("[-_ ]?".join(re.findall(r"[a-z]+|[0-9]+", criterion.lower())) + r"(?![0-9])")
+    return [name for name in failing if pattern.search(case_name(name).lower())]
+
+
+def case_name(test_id: str) -> str:
+    """The test's own name: after "::" for JUnit results, else the method after the last dot."""
+    return test_id.rsplit("::", 1)[-1] if "::" in test_id else test_id.rsplit(".", 1)[-1]
+
+
+ASSERTION = re.compile(r"assert|expect\(", re.I)  # In the failure's type or message.
+ASSERTION_CAUSE = re.compile(r"AssertionError|ERR_ASSERTION")  # In its text, as Node reports it.
+ERROR_CLASS = re.compile(r"(?:^|cause: )\s*([A-Za-z_][\w.]*(?:Error|Exception))\b", re.M)  # In a message or text.
+MISSING = re.compile(r"cannot find module|module not found|no module named|ERR_MODULE_NOT_FOUND|failed to resolve|could not resolve|"
+                     r"does not provide an export named|is not exported|no such file|undefined: |cannot find symbol|"
+                     r"package \S+ does not exist|ClassNotFoundException|ModuleNotFoundError|cannot import name", re.I)
+
+
+def run_junit(folder: Path, checkout: Path, line: str, files: list) -> dict:
+    """Run the plan's Tests command and read its JUnit XML report, written outside the checkout."""
+    report = folder / "report.xml"
+    report.unlink(missing_ok=True)
+    args = []
+    for word in shlex.split(line):
+        args += list(files) if word == "{files}" else [word.replace("{report}", str(report)).replace("{files}", " ".join(files))]
+    try:
+        proc = quiet(args, checkout, text=True, timeout=TEST_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        return {"crash": f"the test run did not finish in {TEST_TIMEOUT_S} seconds", "results": []}
+    except OSError as exc:
+        return {"crash": f"the Tests command could not start: {exc}", "results": []}
+    try:
+        root = ElementTree.parse(report).getroot()
+    except (OSError, ElementTree.ParseError) as exc:
+        return {"crash": f"no JUnit report ({exc}); exit {proc.returncode}: " + (proc.stderr or proc.stdout)[-2000:],
+                "results": []}
+    results = []
+    for case in root.iter("testcase"):  # Also inside nested testsuites.
+        item = {"test": f"{case.get('classname', '')}::{case.get('name', '')}", "outcome": "pass"}
+        for tag, outcome in (("failure", "fail"), ("error", "error"), ("skipped", "skip")):
+            found = case.find(tag)
+            if found is not None:
+                text = (found.text or "").strip()
+                item.update(outcome=outcome, type=found.get("type") or tag, message=found.get("message") or text[:2000],
+                            text=text[-4000:])
+                break
+        # The error class decides when one is named: in the type, as the message's prefix, or as Node's cause.
+        named = item["outcome"] == "fail" and ERROR_CLASS.findall(f"{item['type']}\n{item['message']}\n{item['text']}")
+        if item["outcome"] == "fail" and not ("assert" in named[0].lower() if named else (
+                ASSERTION.search(f"{item['type']} {item['message']}") or ASSERTION_CAUSE.search(item["text"]))):
+            item["outcome"] = "error"  # Many runners report any exception as a failure.
+        results.append(item)
+    return {"crash": None, "results": results, "runner_exit": proc.returncode, "tail": (proc.stderr or proc.stdout)[-2000:]}
+
+
+DOCUMENTS = (".md", ".rst", ".txt", ".adoc")
+
+
+def is_test(path: str) -> bool:
+    parts = path.split("/")
+    name = parts[-1]
+    return (name.startswith("test_") or name.endswith(("_test.py", "_test.go", "_spec.rb", "Test.java"))
+            or ".test." in name or ".spec." in name or bool({"tests", "test", "spec", "__tests__"} & set(parts[:-1])))

@@ -8,109 +8,87 @@
   <p>Software engineering skills for coding agents.</p>
 </div>
 
-**[Bong Skills v10.0.0](https://github.com/Bongbetic/bong-skills/releases/tag/v10.0.0)** · [Changelog](CHANGELOG.md) · [Upgrade guide](#project-installation-and-upgrade)
+**Bong Skills v10.1.0 (unreleased)** · [Changelog](CHANGELOG.md)
 
-Bong Skills is a pack of six skills for coding agents. Start with an observable result, agree on how to test it, and review the finished change against that specification. The pack follows the skills.sh directory layout.
+Bong Skills is a pack of six skills for coding agents. You agree on a plan, and the agent builds it ticket by ticket: a fresh worker writes a failing test, then the code, a fresh reviewer checks the exact commit, and the finished work arrives as a branch or a draft pull request for you to merge.
 
-## What changed in v10
+## Install
 
-- **Choose the coordinator and worker separately.** Keep your current session in charge or request a transfer. A fresh worker can inherit the coordinator’s model or use a different verified model. Herdr is no longer required.
-- **Connect each change to a test.** Record the approved behavior, observe the intended failure, run the same check after implementation and review the integrated result.
-- **Resume interrupted work.** The runtime remembers accepted worker handles and checks existing GitHub issues and pull requests before resolving an interrupted submission. Uncertain outcomes stay on hold.
-- **Upgrade the whole pack together.** Projects pin one verified generation of all six skills. Preview an upgrade before activation and preserve local edits during recovery.
+```bash
+npx -y skills@latest add Bongbetic/bong-skills -g -s '*' -y
+```
 
-## Quickstart
+This uses the [skills](https://skills.sh) installer to add all six skills (`-s '*'`) to your user folder (`-g`) without asking (`-y`). Without `-a`, it installs for the coding agent you run it in, or else for the agents it detects. Nothing is installed into your projects. The skills need Python 3.10 or newer and Git. To check a project, ask your agent to set up Bong Skills there.
 
-Try a local plan with this prompt.
+## How it works
 
-> Plan a change to show only active items. Keep the original order, exclude records with no active flag, and include an empty-list test. Stop after the plan. Do not edit files or publish issues.
+1. **Plan.** Ask for a feature, a bug fix or a change. `bong-plan` reads the documents your project already has, asks only what they do not answer, and writes a plan with tickets. A bug with a certain cause, no document that intends it, and a fix of one line in one file gets a failing test and the fix, with no plan. A plan with several tickets gets an architecture review by a model you choose.
+2. **Approve.** The agent shows the plan, its tickets and the choices: which models work and review, and whether the result arrives as a branch or a draft pull request. Your approval covers the local steps: branches, worktrees, commits, checks and merging tickets into the plan's branch.
+3. **Build.** `bong-orchestrate` follows the controller, `bong_build.py`. For each ticket a fresh worker writes a test that must fail for the right reason, then the code that makes it pass. A fresh reviewer checks the exact commit in its own copy. After a failure a fresh worker continues in the same folder, up to three tries.
+4. **Deliver.** A final review checks the whole plan. Bong then leaves a branch for you to merge, or, once you approve the push, opens a draft pull request. A person merges.
 
-Local planning needs no project setup or tracker login. The stock CLI can also lint plans, preview migrations and assess supplied role information. It does not authenticate those observations.
+The agent asks you again only to accept a changed plan, once to push and open the pull request, and before deleting data, spending money, using credentials or going outside the approved scope.
 
-**Before you enable automation**, check that your host provides the installation authorizer, scoped worker access and independent verification. The stock CLI holds activation, dispatch, protected checks, publication and cleanup without those integrations. See [what was tested](#verification-and-support-limits) before choosing a host or provider.
+Each ticket has a method. `tdd` needs a failing test first. `check` is for refactoring and configuration: a command must pass. `inspection` is for documents: the reviewer gives evidence for every criterion. Tests can use any runner that writes JUnit XML, given in the plan's `Tests:` line.
+
+The controller prints one JSON object per command, and its `next` field says what to do. For example:
+
+```bash
+python3 <skills folder>/setup-bong-skills/scripts/bong_build.py status
+```
+
+The skills folder depends on your agent and the installer. The skills tell the agent where to find the script.
 
 ## Skills
 
 | Skill | Purpose |
 | --- | --- |
-| `setup-bong-skills` | Inspect and plan a project installation or upgrade. |
-| `bong-plan` | Agree on the observable result, decisions, checks and a proportional plan. Local planning needs no setup. |
-| `bong-prototype` | Obtain approval for affected UI screens before production UI work. |
-| `bong-triage` | Clarify and classify a scoped issue queue. |
-| `bong-orchestrate` | Coordinate authorized work, recovery and independent acceptance when the host can enforce the required boundaries. |
-| `bong-review` | Independently evaluate the exact candidate, evidence and user journey. |
+| `setup-bong-skills` | Check Python, Git and the harness, and offer the project documents. |
+| `bong-plan` | Turn a request into an approved plan, or just do an obvious edit or a tested one-line bug fix. |
+| `bong-orchestrate` | Build an accepted plan, resume it, show its status and deliver it. |
+| `bong-review` | Review a ticket's commit, or any branch or diff you name, without touching your checkout. |
+| `bong-prototype` | Get a screen's design approved before production UI is built. |
+| `bong-triage` | Sort and prepare issues in GitHub, Gitea or GitLab with the tracker's own tool. |
 
-## Project installation and upgrade
+## What Bong cannot protect against
 
-The v10 runtime uses only the Python standard library. Git and a provider CLI are required only for operations using them. Possessing a tool or authentication is not a grant to contact a service. The project uses the configuration in `skills/setup-bong-skills/templates/config.example.json` as a starting point. It does not store personal worker model choices in shared configuration.
+The agent session, the workers and the controller all run as you. Any of them could edit files elsewhere, change Bong's records or skip the controller. Bong catches mistakes; it does not prevent deliberate misuse.
 
-**Upgrading from v9 or earlier?** Use the complete [v10.0.0 source archive](https://github.com/Bongbetic/bong-skills/archive/refs/tags/v10.0.0.tar.gz). Verify the source independently and extract it outside the target project. Do not run the old runtime or copy individual scripts into an existing installation.
+- Test results are labelled `observed`: the controller ran them. They still assume an honest worker, because the tests are code the worker wrote.
+- Approvals, model names and a reviewer's independence are labelled `reported`: Bong was told them and cannot prove them.
+- Before each agent turn Bong saves your checkout's uncommitted work to a private Git ref and compares your checkout afterwards. A difference stops the run and prints how to restore the saved state.
+- Bong is not a sandbox. If you need prevention, run your agent in a container of your own and protect your main branch.
 
-Set `TRUSTED_CANDIDATE` to the absolute path of the extracted package root and `PROJECT` to the absolute project path. The following preview reads the project without changing it.
+## Supported harnesses
 
-```bash
-python3 "$TRUSTED_CANDIDATE"/skills/setup-bong-skills/scripts/bong_runtime.py --repo "$PROJECT" migrate preview --candidate "$TRUSTED_CANDIDATE"
-```
+Shown live: the three-ticket plan on 2026-12-16, the requirement changed during the build on 2026-12-17.
 
-The preview reports the candidate inventory, proposed fingerprint and project state. Inspect it with the owner, preserve existing edits and decisions, and reconcile any missing files, mixed versions, active or uncertain writers, and pending effects. The preview is not an approval or a host capability report.
+| Harness | Three-ticket plan | Requirement changed during the build |
+| --- | --- | --- |
+| Claude Code | Delivered | Change shown and approved, merged ticket kept, delivered |
+| Codex | Delivered | Change shown and approved, merged ticket kept, delivered |
+| Copilot CLI | Delivered | Change shown and approved, merged ticket kept, delivered |
+| pi | Delivered | Change shown and approved, merged ticket kept, delivered |
 
-Activation and recovery require a trusted in-process `installation_authorizer` that independently verifies the project, action, fingerprint, permissions and boundary. The stock CLI provides no such authorizer and therefore cannot perform either operation. Supplying `--evidence` as JSON cannot change that. Once an integrated host is available, obtain approval for the exact candidate and preview, settle old writers and pending effects, and have that host stage a complete generation. The active pointer is `.bong/runtime/current.json`, and the installed generation lives under `.bong/runtime/generations/<inventory SHA256>/skills/`. It verifies pointer, journal and inventory before loading its modules. Never repair an old installation by executing it or by copying individual scripts into `.bong/scripts/`.
+How the skills were found: Claude Code found them by itself. Codex and Copilot CLI were told in the request which folder held the skills. pi was started with only these skills loaded. The screen, empty project, small bug, draft pull request and GitHub issue runs were made on earlier builds of this version.
 
-An interrupted changeover permits recovery only through the separately trusted source and the trusted authorizer. Recovery evidence must include `generation` and `activation_id` from the preview's `recovery` object, together with the independently verified shutdown and revocation evidence. These identify one particular changeover; supplying them does not grant authority. Restore only when the backup and target are verified and no new or possible effect occurred. After an approval, edit, tracker change, launch or ambiguous external effect, preserve the current state and reconcile first. Never stop unrelated sessions.
+GitHub issues: scripted workers for outage, changed plan and edits by hand, and one agent run in pi. Draft pull request: opened on 2026-12-16 by one agent run in Copilot CLI, from a two-ticket plan, in a private GitHub repository, and a repeat reused the same pull request. **Not tested**: desktop apps, macOS, pytest and Jest, Gitea and GitLab.
 
-For an active verified generation, let the trusted host resolve `$BONG_SCRIPTS` and `$BONG_REFS` to the setup skill's `scripts/` and `references/` directories within that generation. Check the required version before installed operations:
+Fresh agents start with the harness's own subagent tool (Claude Code 2.1.348, Codex 0.174.0, Copilot CLI 1.0.126) or, in pi 1.7.0, which has none, a fresh pi session. Codex's `workspace-write` mode refuses branches, worktrees and files outside the project; Bong reports the refused command.
 
-```bash
-python3 "$BONG_SCRIPTS"/bong_flow.py preflight --need 10
-```
+Documented by the vendors and **not tested**: the Codex IDE extension and ChatGPT desktop in Codex mode, the Claude desktop Code tab, VS Code with Copilot and the Copilot desktop app. Claude desktop Cowork is not detected. Any other harness can follow the same commands by hand.
 
-A missing or failed preflight requires reconciliation. It does not authorize using an older installation. `bong_flow.py`, `bong_tracker.py`, `bong_runtime.py` and `bong_worktree.py` are the four public CLI entry points. Other Python modules are libraries. The runtime exposes `host pairing`, `host assess`, `host elevation`, `authority status`, `migrate preview`, `migrate activate`, `migrate recover`, `recover-attempt`, `failure`, `advisor-request`, `advisor-answer` and `resolve-failure`. Host snapshots and runtime projections are supplied observations. They are never authenticated evidence by themselves.
+## Tracking and delivery
 
-## Choosing roles
+Tickets are files committed with the plan to its own branch, `bong/spec-<n>`. These files stay the record. With `--tracking github`, Bong also keeps GitHub issues as a readable copy: one for the plan and one per ticket, with a state label and a short comment at each step. It never takes a decision from an issue. If GitHub fails, local work goes on and `bong_build.py sync` sends what waits. GitHub issue tracking was tested on 2026-12-16 with scripted workers for outage, changed plan and edits by hand, and one agent run in pi. Gitea and GitLab tracking are not in this version. Delivery is a local branch, or a draft pull request on GitHub.
 
-Only an implementation request prompts role choices, and only for choices the user has not already supplied:
-
-1. **Who orchestrates?** Keep the current session, which preserves its selected model, effort and permissions, or choose another agent and an explicit transfer.
-2. **Who implements?** Choose a fresh worker using the orchestrator's model when the host guarantees it, a particular available worker model with an optional strict difference, or an agent in another harness.
-
-Show the resolved pairing before work starts. An explicitly named worker stays attached to its selected harness. If the orchestrator transfers, only a relative “same model” choice follows the destination. An undisclosed current model can continue the existing session. A new worker cannot be claimed to match it without a reliable guarantee. Exact model and effort require an enforceable binding, and strict difference requires proof of distinct canonical models or an authenticated inequality assertion. Unknown or mismatched identity holds the request. Do not substitute a different choice automatically.
-
-A live host must independently establish the current session, policy, checkout, isolation, permissions, identity and recovery capabilities. Recheck at selection, resume, transfer, immediately before launch and before elevation. Native delegation, automatic cross-harness work and supervised handoff are distinct routes. An external handoff needs permission for its recipient and bounded content. A copied handoff cannot transfer authority. No role choice grants edits, provider access, spending, publication or merge.
-
-New worker launches and supervised claims honor `runtime.worker_timeout_ms` from the authoritative project's configuration. The requested whole-second limit must fit that value exactly, without rounding; an omitted setting defaults to 1,800,000 ms, and the host request also has a 600-second maximum. Missing or invalid configuration holds a new launch. Recovery of an already submitted attempt remains available with its original request and a separately bounded lookup, even if the configuration later changes.
-
-After a valid acknowledgement is recorded, later lookups and independent launch evidence must match its protected handle. A supervised claim with an unverified or lost acknowledgement stays on hold for independent reconciliation. It is not claimed again automatically. This requires a trusted host integration and an independent observer. A fixture or claimed report does not qualify a live host.
-
-## Planning and verification
-
-The approved specification governs behavior. Record the user, current and desired result, boundaries, failure and recovery cases, contracts and stable acceptance conditions. Derive tasks and checks from that revision. Apply planning review by risk: inspect a wording change directly, use a short ordered plan for a bounded reversible change, and obtain independent readiness review for a shared contract, uncertain interaction or multi-component journey. Permission, money, deletion, sensitive data, migration and operational risk also need a specialist and decision owner. Consult the chosen advisor on material architecture. A changed behavior, boundary, proof or risk creates a new revision and reopens affected work.
-
-New or changed testable behavior requires an independently observed Red on unchanged production for the intended reason, a scoped implementation, the same check passing, relevant regressions and refactoring or an explicit no-refactor decision. A crash, skipped case, zero discovery or changed assertion cannot establish Red. Existing behavior uses characterization, and an approved exception receives no TDD credit. A protected observer and check runner must be outside worker control. Every command needs current authorization for its exact arguments and directory. A tracker field is only a proposal.
-
-Use `literal:pages/[id].tsx` for a literal filename and `glob:src/**` for a pattern. A format 2 plan maps requirements to tickets and uses conditions such as `- [ ] AC-1: REQ-1 The saved draft appears after reload`. Account for both ends of a rename, shared manifests and migrations. Uncertain overlap serializes work. One coordinator and one writer are the initial limit until parallel isolation and capacity are qualified.
-
-Independently review the exact candidate and evidence in a fresh context, then verify the assembled journey against the current base. A passing component suite cannot substitute for a broken end-to-end result. Preserve failed cases, repairs and unresolved human observations. A changed head, base, rule or hold invalidates affected readiness. Publication requires its own current grant. A person rechecks the actual provider limits and makes the merge decision.
-
-A trusted integration can close an individually reviewed and integrated child, or a resolved human-only child, before the whole build is accepted. Each close needs its own exact grant, fresh tracker and hold checks, and a revision-bearing readback. Record a human observation with the trusted tracker and independent observer. Unresolved blockers hold it. Release a settled integrated claim with separate authorization before assigning overlapping work. Finish and publication still require exact-build acceptance.
-
-A managed dependency is complete only when its current closed revision and hold-free tracker details match its protected completed close. An out-of-band or uncertain close requires reconciliation before dependent work can proceed.
-
-For interrupted GitHub parent issue or proposal creation, a trusted host can inject a GET-only `get_json(relative_path)` into `github_creation_readback(repo, kind, payload, operation_id, get_json)`. The reader performs no writes. It checks marker candidates, remote identities and content, and proposal refs and commit IDs. The host must supply trustworthy, complete GitHub responses. This helper does not authenticate the transport or establish approval. Missing, ambiguous or stale evidence holds reconciliation. Older proposals without the parent marker require manual reconciliation.
+An older Bong installation in a project (`.bong/runtime/`, `.bong/scripts/` or a `.bong/config.json` from v9 or v10.0) is left untouched and not run, and `accept` warns about it. Finish or abandon its open work with its own copy first. Its settings are not taken over.
 
 Standard labels: `spec`, `ticket`, `prototype`, `needs-triage`, `needs-grilling`, `needs-human`, `ready-for-agent`, `in-progress`, `in-review`, `blocked`, `advisor-consulted`, `awaiting-merge`, `review-security`, `review-data`, `review-api`, `review-money`.
 
-## Verification and support limits
+## Development
 
-| Area | Evidence and limits |
-| --- | --- |
-| Local checks | The regression suite covers Python 3.10, 3.13 and 3.14, all six skills, migration and rollback. Protected locking and migration require `fcntl`. |
-| Native workers | A separate Codex test adapter ran a worker with the coordinator’s model and another with a different model. It restricted output to test data and recovered a live turn after the submitting process ended. The adapter and its test authorization are outside this package. |
-| GitHub | A private sandbox exercise recovered interrupted parent, assignment and draft pull request creation without duplicates. Reopening a prerequisite blocked work. Moving the pull request head invalidated the earlier evidence. |
-| Other integrations | Production host deployment, writers sharing one project, cross-harness transfers, Gitea and GitLab still need live qualification. A person must independently verify the final result and authorize a merge. |
-
-## Development and qualification
-
-Repository development requires Python 3.13 for the documented development environment. The shipped scripts have no third-party Python dependencies. To run the repository's full checks when authorized:
+The shipped scripts use only the Python standard library. Repository development uses Python 3.13:
 
 ```bash
 python3 -m venv .venv
@@ -118,9 +96,9 @@ python3 -m venv .venv
 .venv/bin/python scripts/verify.py
 ```
 
-`python3 scripts/verify.py --group standard` runs the standard suite without development packages. `--group dev` runs development checks. A static or synthetic pass cannot qualify a live host, provider, migration or release. The disposable rehearsal and GitHub, Gitea and GitLab provider matrix are in `tests/evals/smoke.md`. Qualify the exact frozen candidate, report limitations, and obtain separate authorization for real accounts, resources and publication.
+`python3 scripts/verify.py --group standard` runs the standard suite without development packages, and `--group dev` runs the development checks. Live rehearsals are in `tests/evals/smoke.md`. A passing suite does not qualify a harness or a release.
 
-Platform note: the protected lock and migration implementation requires a platform with `fcntl` support. Unsupported environments must hold protected operations.
+Platform note: the controller locks its records with `fcntl`, which native Windows lacks. It was tested on Linux only, with Python 3.10 and the test machine's default Python.
 
 ## License
 

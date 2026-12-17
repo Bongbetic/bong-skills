@@ -6,18 +6,131 @@ Evaluating supplied records does not attest that their events occurred.
 
 from __future__ import annotations
 
+import json
 import re
 from typing import Any
 
-import bong_hosts
-from bong_authority import Authority, intent_set_fingerprint
+from bong_authority import Authority
 from bong_contract import fingerprint
 
-SCRIPT_VERSION = 10
 _SHA = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
 _CONTEXT = ("project", "parent", "spec_revision", "scope_fingerprint", "head", "base", "destination",
             "policy_revision", "rules_fingerprint", "test_fingerprint", "implementer", "reviewer", "review_context",
             "component_heads")
+
+
+def _text(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _wire(value, maximum=65536):
+    try:
+        data = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
+    except (TypeError, ValueError, UnicodeError) as exc:
+        raise ValueError("non-JSON transport data") from exc
+    if len(data) > maximum:
+        raise ValueError("transport size limit exceeded")
+    return data
+
+
+def _token(value, maximum=256):
+    return (_text(value) and len(value) <= maximum
+            and all(ord(char) >= 32 and ord(char) != 127 for char in value))
+
+
+def _fresh_tracker(tracker, authority, request, *, accepting=False, allow_closed=False):
+    """Read complete canonical assignment, parent revision and blocker state from a trusted adapter."""
+    import bong_contract
+    import bong_tracker
+
+    if getattr(tracker, "project_id", None) != request["project"] or not request["parent"].isdigit():
+        raise ValueError("trusted tracker project and parent identity are required")
+    intent = (authority.load_intent(request["project"], request["parent"], request["assignment"])
+              or authority.load_intent_by_ref(request["project"], request["parent"], request["assignment"]))
+    if not isinstance(intent, dict) or not isinstance(intent.get("content"), dict):
+        raise ValueError("approved assignment is unavailable")
+    content = intent["content"]
+    revision = content.get("spec_revision")
+    ticket = intent.get("ticket_id")
+    if not _token(revision) or not isinstance(ticket, str) or not ticket.isdigit():
+        raise ValueError("approved revision or bound tracker assignment is missing")
+    parent_detail = tracker.read_issue(int(request["parent"]))
+    detail = tracker.read_issue(int(ticket))
+    spec = tracker.current_spec_revision(request["parent"])
+    if (not isinstance(parent_detail, dict) or parent_detail.get("complete") is not True
+            or not isinstance(parent_detail.get("issue"), dict) or not isinstance(detail, dict)
+            or detail.get("complete") is not True or not isinstance(detail.get("issue"), dict)
+            or not isinstance(spec, dict) or spec.get("complete") is not True or spec.get("revision") != revision):
+        raise ValueError("tracker detail or current spec revision is incomplete")
+    parent, issue = parent_detail["issue"], detail["issue"]
+    issue_status = bong_tracker._issue_state(issue)
+    allowed_issue_states = {"open", "closed"} if allow_closed and accepting else {"open"}
+    if (bong_tracker._issue_num(parent) != int(request["parent"]) or bong_tracker._issue_state(parent) != "open"
+            or bong_tracker._issue_num(issue) != int(ticket) or issue_status not in allowed_issue_states
+            or bong_tracker._extract_parent_from_issue(issue) != int(request["parent"])):
+        raise ValueError("tracker parent or assignment changed")
+    if (not isinstance(parent.get("labels"), list)
+            or bong_tracker._extract_labels(parent).intersection({"blocked", "needs-human", "needs-grilling", "needs-triage"})
+            or parent.get("_bong_external_blockers") or parent.get("_bong_blocker_error")
+            or parent.get("_bong_blockers_complete") is not True
+            or ("blockedBy" not in parent and "blocked_by" not in parent)):
+        raise ValueError("parent holds or blocker details are incomplete")
+    if not isinstance(issue.get("labels"), list):
+        raise ValueError("assignment labels are incomplete")
+    state = bong_contract.validate_labels(bong_tracker._extract_labels(issue))
+    states = ("ready-for-agent", "in-progress", "in-review") if accepting else ("ready-for-agent",)
+    if state not in states and not (accepting and allow_closed and issue_status == "closed" and state == "none"):
+        raise ValueError("assignment is held or not ready")
+    def lookup_for(approved_content):
+        refs = approved_content.get("dependencies", [])
+        def lookup(number):
+            explicit = f"#{number}"
+            return explicit if explicit in refs else authority.lookup_local_ref(request["project"], request["parent"], str(number))
+        return lookup
+    lookup = lookup_for(content)
+    if bong_tracker.compare_approved_intent(intent, issue, lookup, expected_state=state):
+        raise ValueError("current tracker assignment differs from approval")
+    blockers = sorted(bong_tracker._extract_blockers_from_issue(issue))
+    parent_blockers = sorted(bong_tracker._extract_blockers_from_issue(parent))
+    managed_predecessors = []
+    for blocker in sorted(set(blockers + parent_blockers)):
+        observation = tracker.read_issue(blocker)
+        if (not isinstance(observation, dict) or observation.get("complete") is not True
+                or not isinstance(observation.get("issue"), dict)
+                or bong_tracker._issue_num(observation["issue"]) != blocker
+                or bong_tracker._issue_state(observation["issue"]) != "closed"):
+            raise ValueError("a tracker blocker is unresolved or incomplete")
+        managed = authority.lookup_managed_ticket(request["project"], request["parent"], str(blocker))
+        if managed is None:
+            continue
+        previous = observation["issue"]
+        raw_labels = previous.get("labels")
+        if (not managed.get("active") or not isinstance(managed.get("content"), dict)
+                or not isinstance(raw_labels, list) or any(not (
+                    isinstance(label, str) and label.strip() or isinstance(label, dict)
+                    and isinstance(label.get("name"), str) and label["name"].strip()) for label in raw_labels)
+                or not isinstance(previous.get("revision"), str) or not previous["revision"].strip()
+                or bong_tracker._extract_parent_from_issue(previous) != int(request["parent"])):
+            raise ValueError("managed predecessor approval, parent, labels or revision is incomplete")
+        labels = sorted(bong_tracker._extract_labels(previous))
+        if set(labels) & {"spec", "blocked", "needs-human", "needs-grilling", "needs-triage"}:
+            raise ValueError("managed predecessor has an unresolved hold")
+        previous_state = bong_contract.validate_labels(labels)
+        if bong_tracker.compare_approved_intent(managed, previous, lookup_for(managed["content"]), expected_state=previous_state):
+            raise ValueError("managed predecessor differs from its approved intent")
+        fact = {"ticket": blocker, "local_ref": managed["local_ref"], "revision": previous["revision"],
+                "state": "closed", "labels": labels, "approved_fingerprint": managed["fingerprint"],
+                "spec_revision": managed["content"].get("spec_revision")}
+        authority.require_managed_predecessor(request["project"], request["parent"], fact, revision)
+        managed_predecessors.append(fact)
+    observed = {"source": "tracker_adapter", "project": request["project"], "parent": request["parent"],
+                "assignment": ticket, "spec_revision": revision, "approved_fingerprint": intent["fingerprint"],
+                "state": state, "issue_state": issue_status, "parent_state": "open", "parent_holds": False,
+                "blockers": blockers, "parent_blockers": parent_blockers,
+                "dependency_refs": sorted(lookup(number) or f"#{number}" for number in blockers),
+                "managed_predecessors": managed_predecessors}
+    _wire(observed)
+    return observed
 
 
 def tdd_problems(cycle: dict[str, Any]) -> list[str]:
@@ -55,6 +168,22 @@ def tdd_problems(cycle: dict[str, Any]) -> list[str]:
     return problems
 
 
+def method_problems(cycle: dict[str, Any]) -> list[str]:
+    """A check or inspection cycle: the same bindings and order as tdd, without a failing test."""
+    problems = [f"missing {key}" for key in ("condition", "spec_revision", "attempt", "observer", "actor") if not cycle.get(key)]
+    problems += [f"invalid {key}" for key in ("baseline", "source_revision")
+                 if not isinstance(cycle.get(key), str) or not _SHA.fullmatch(cycle[key])]
+    before, middle, after = (cycle.get(key) if isinstance(cycle.get(key), dict) else {}
+                             for key in ("red", "implementation", "green"))
+    sequences = [item.get("sequence") for item in (before, middle, after)]
+    if (not all(type(value) is int for value in sequences) or not 0 < sequences[0] < sequences[1] < sequences[2]
+            or before.get("source_revision") != cycle.get("baseline") or after.get("outcome") != "pass"
+            or middle.get("source_revision") != cycle.get("source_revision")
+            or after.get("source_revision") != cycle.get("source_revision")):
+        problems.append("before, implementation and after must be ordered and bound to the candidate")
+    return problems
+
+
 def next_unresolved(cases: list[dict[str, Any]], required: list[str] | None = None,
                     head: str | None = None) -> str | None:
     valid = [case for case in cases if isinstance(case, dict)]
@@ -69,41 +198,6 @@ def next_unresolved(cases: list[dict[str, Any]], required: list[str] | None = No
                  or matches[0].get("matches_expected") is not True or matches[0].get("expected") != matches[0].get("actual")))):
             return ident
     return None
-
-
-def record_case(history: list[dict[str, Any]], observation: dict[str, Any]) -> list[dict[str, Any]]:
-    """Append an observation without changing prior failures or silently rewriting the expectation."""
-    if (not isinstance(history, list) or not isinstance(observation, dict)
-            or not all(isinstance(observation.get(key), str) and observation[key].strip()
-                       for key in ("id", "event_id", "head", "status", "steps", "expected", "actual", "evidence"))
-            or observation["status"] not in {"passed", "failed", "blocked", "awaiting-human", "deferred"}
-            or not _SHA.fullmatch(observation["head"])):
-        raise ValueError("incomplete acceptance observation")
-    if any(not isinstance(item, dict) or item.get("event_id") == observation["event_id"] for item in history):
-        raise ValueError("invalid or duplicate acceptance event")
-    previous = next((item for item in reversed(history) if item.get("id") == observation["id"]), None)
-    if previous is not None:
-        if previous.get("expected") != observation["expected"]:
-            raise ValueError("changed expectation requires a new approved condition")
-        if previous.get("status") == "failed" and (observation.get("repair_of") != previous.get("event_id")
-                                                    or not observation.get("repair_evidence")):
-            raise ValueError("repair must link the failed observation and its evidence")
-    if observation["status"] == "passed" and (observation.get("matches_expected") is not True
-                                               or observation["expected"] != observation["actual"]):
-        raise ValueError("passing observation contradicts the expected outcome")
-    if observation["status"] == "deferred" and not all(observation.get(key) for key in ("owner", "reason", "follow_up")):
-        raise ValueError("deferral requires owner, reason and follow-up")
-    return [*history, dict(observation)]
-
-
-def current_cases(history: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Select each condition's latest observation while preserving first-seen order."""
-    latest: dict[str, dict[str, Any]] = {}
-    for item in history:
-        if not isinstance(item, dict) or not isinstance(item.get("id"), str):
-            raise ValueError("invalid acceptance history")
-        latest[item["id"]] = item
-    return list(latest.values())
 
 
 def evaluate(record: dict[str, Any], current: dict[str, Any], conditions: list[str]) -> dict[str, Any]:
@@ -204,7 +298,7 @@ def _check_tracker(authority: Authority, tracker: Any, parent: str, ticket: str,
                    policy: dict[str, Any], verify_observation: Any, *, allow_closed: bool = False) -> None:
     """Refresh the same complete parent, assignment and blocker proof used at launch."""
     project = authority.project_id
-    observed = bong_hosts._fresh_tracker(tracker, authority,
+    observed = _fresh_tracker(tracker, authority,
         {"project": project, "parent": parent, "assignment": ticket}, accepting=True, allow_closed=allow_closed)
     if (approved["content"].get("initial_state") in {"needs-human", "needs-grilling"}
             and observed.get("state") != "in-review"
@@ -222,34 +316,6 @@ def _check_tracker(authority: Authority, tracker: Any, parent: str, ticket: str,
                     "request": {"policy_revision": policy.get("revision")}, "tracker_observation": observed}
         authority.require_tracker_context(project, parent, ticket, authority.owner_generation(), approved["fingerprint"],
                                           snapshot, allow_closed=allow_closed)
-
-
-def _human_observation(authority: Authority, parent: str, ticket: str, operation_id: str,
-                       approved: dict[str, Any]) -> dict[str, Any]:
-    """Load an exact completed human decision for its approved human-only intent."""
-    project = authority.project_id
-    operation = authority.load_operation(project, parent, operation_id)
-    observation = operation.get("payload") if isinstance(operation, dict) else None
-    if (approved["content"].get("initial_state") not in {"needs-human", "needs-grilling"}
-            or not isinstance(observation, dict) or operation.get("kind") != "human-observation"
-            or operation.get("state") != "completed" or operation.get("outcome") != "completed"
-            or operation.get("proof") != {"kind": "human-observation", "observation": observation}
-            or observation.get("project") != project or observation.get("parent") != parent
-            or observation.get("ticket") != ticket or observation.get("scope_fingerprint") != approved["fingerprint"]
-            or observation.get("spec_revision") != approved["content"].get("spec_revision")
-            or not all(isinstance(observation.get(key), str) and observation[key].strip()
-                       for key in ("owner", "actor", "screen", "revision", "evidence"))
-            or observation.get("owner") != observation.get("actor")):
-        raise ValueError("protected human decision is missing or stale")
-    conditions = [item["id"] for item in approved["content"].get("criteria", [])]
-    cases = observation.get("cases")
-    if (not conditions or len(conditions) != len(set(conditions)) or not isinstance(cases, list)
-            or len(cases) != len(conditions) or any(not isinstance(case, dict) for case in cases)
-            or {case.get("id") for case in cases} != set(conditions)
-            or any(case.get("status") != "passed" or not all(case.get(key) for key in ("expected", "actual", "evidence"))
-                   or case.get("expected") != case.get("actual") for case in cases)):
-        raise ValueError("protected human conditions are unresolved or contradictory")
-    return observation
 
 
 def record_review(authority: Authority, parent: str, ticket: str, attempt_key: str, review: dict[str, Any], *,
@@ -290,8 +356,11 @@ def record_review(authority: Authority, parent: str, ticket: str, attempt_key: s
     by_condition = {cycle.get("condition"): cycle for cycle in cycles if isinstance(cycle, dict)}
     if len(by_condition) != len(cycles) or set(by_condition) != set(required):
         raise ValueError("review conditions are missing or duplicated")
-    for cycle in cycles:
-        if (tdd_problems(cycle) or cycle.get("attempt") != attempt_key
+    tdd = approved["content"].get("method", "tdd") == "tdd"
+    keeps = {item["id"] for item in approved["content"].get("criteria", []) if item.get("keeps")}
+    for cycle in cycles:  # A keeps criterion was seen passing before the change, as a check records it.
+        check = tdd_problems if tdd and cycle.get("condition") not in keeps else method_problems
+        if (check(cycle) or cycle.get("attempt") != attempt_key
                 or cycle.get("baseline") != attempt["base"] or cycle.get("source_revision") != review["head"]
                 or cycle.get("actor") != review["implementer"]
                 or cycle.get("spec_revision") != review["spec_revision"]):
@@ -309,171 +378,3 @@ def record_review(authority: Authority, parent: str, ticket: str, attempt_key: s
         raise ValueError("policy changed while the review was recorded")
     _trusted(verify_observation, "review", review)
     return {**result, "parent": parent, "ticket": ticket, "attempt": attempt_key, "review": review}
-
-
-def record_human_observation(authority: Authority, parent: str, ticket: str, observation: dict[str, Any], *,
-                             operation_id: str, grant_id: str, tracker: Any, verify_observation: Any) -> dict[str, Any]:
-    """Record a named human decision under its own grant, without a writer reservation."""
-    if not isinstance(authority, Authority) or not isinstance(observation, dict):
-        raise ValueError("protected authority and human observation are required")
-    project, generation = authority.project_id, authority.owner_generation()
-    authority.require_owner(generation)
-    authority.require_no_pending_effects(project, generation, except_operation=(parent, operation_id))
-    approved = authority.load_intent(project, parent, ticket)
-    if (not isinstance(approved, dict) or approved["content"].get("initial_state") not in {"needs-human", "needs-grilling"}
-            or observation.get("project") != project or observation.get("parent") != parent
-            or observation.get("ticket") != ticket or observation.get("scope_fingerprint") != approved["fingerprint"]
-            or observation.get("spec_revision") != approved["content"].get("spec_revision")
-            or not all(isinstance(observation.get(key), str) and observation[key].strip() for key in
-                       ("owner", "actor", "screen", "revision", "evidence"))
-            or observation.get("owner") != observation.get("actor")):
-        raise ValueError("human owner, approved scope or decision revision is invalid")
-    conditions = [item["id"] for item in approved["content"].get("criteria", [])]
-    cases = observation.get("cases")
-    if (not conditions or len(conditions) != len(set(conditions)) or not isinstance(cases, list)
-            or len(cases) != len(conditions)):
-        raise ValueError("human decision must cover each approved condition")
-    by_id = {case.get("id"): case for case in cases if isinstance(case, dict)}
-    if len(by_id) != len(cases) or set(by_id) != set(conditions):
-        raise ValueError("human condition observations are missing or duplicated")
-    for case in cases:
-        if (case.get("status") != "passed" or not all(case.get(key) for key in ("expected", "actual", "evidence"))
-                or case.get("expected") != case.get("actual")):
-            raise ValueError("human condition is unresolved or contradictory")
-    policy = authority.load_policy(project)
-    if not isinstance(policy, dict):
-        raise ValueError("current protected policy is required")
-    _check_tracker(authority, tracker, parent, ticket, approved, policy, verify_observation)
-    _trusted(verify_observation, "human", observation)
-    kind = "human-observation"
-    operation = authority.begin_operation(project, parent, operation_id, kind, observation, generation, grant_id=grant_id)
-    state = operation["state"]
-    if state not in {"new", "pending", "completed"}:
-        raise ValueError("human observation requires reconciliation")
-    if state != "completed":
-        authority.require_effect(project, parent, operation_id, kind, observation, generation, grant_id=grant_id)
-    if authority.load_intent(project, parent, ticket) != approved:
-        raise ValueError("approved human decision changed")
-    _check_tracker(authority, tracker, parent, ticket, approved, policy, verify_observation)
-    _trusted(verify_observation, "human", observation)
-    proof = {"kind": kind, "observation": observation}
-    authority.finish_operation(project, parent, operation_id, "completed", generation, proof=proof)
-    if authority.load_intent(project, parent, ticket) != approved or authority.load_policy(project) != policy:
-        raise ValueError("human decision scope or policy changed while recorded")
-    _check_tracker(authority, tracker, parent, ticket, approved, policy, verify_observation)
-    _trusted(verify_observation, "human", observation)
-    return {"state": "recorded", "parent": parent, "ticket": ticket, "operation_id": operation_id}
-
-
-def record_build_acceptance(authority: Authority, parent: str, bindings: list[dict[str, str]],
-                            record: dict[str, Any], current: dict[str, Any], *, verify_observation: Any,
-                            tracker: Any, event_id: str, ordinal: int) -> dict[str, Any]:
-    """Accept the exact integrated build using all current protected assignments.
-
-    An implementation binding contains ticket, attempt and review_event. A
-    human-only binding contains ticket and human_operation. The event is kept
-    against the first implementation binding and preserves the complete set.
-    """
-    if (not isinstance(authority, Authority) or not isinstance(bindings, list) or not bindings
-            or not isinstance(record, dict) or not isinstance(current, dict)):
-        raise ValueError("protected authority, complete bindings and build evidence are required")
-    project = authority.project_id
-    generation = authority.owner_generation()
-    authority.require_owner(generation)
-    authority.require_no_pending_effects(project, generation)
-    manifest = authority.load_parent_intents(project, parent)
-    if (any(not isinstance(item, dict) or set(item) not in ({"ticket", "attempt", "review_event"},
-                                                            {"ticket", "human_operation"})
-            or any(not isinstance(value, str) or not value.strip() for value in item.values()) for item in bindings)
-            or len({item["ticket"] for item in bindings}) != len(bindings)
-            or {item["ticket"] for item in bindings} != {item.get("ticket_id") for item in manifest.values()}):
-        raise ValueError("every approved assignment needs exactly one bound attempt and review")
-    approved_set = {ref: {"content": item["content"], "fingerprint": item["fingerprint"]}
-                    for ref, item in manifest.items()}
-    conditions = sorted(criterion["id"] for item in manifest.values() for criterion in item["content"].get("criteria", []))
-    if not conditions or len(conditions) != len(set(conditions)):
-        raise ValueError("approved condition IDs must be present and unique across the build")
-    policy = authority.load_policy(project)
-    if (current.get("project") != project or current.get("parent") != parent or record.get("parent") != parent
-            or current.get("scope_fingerprint") != intent_set_fingerprint(approved_set)
-            or any(not item["content"].get("spec_revision")
-                   or item["content"]["spec_revision"] != current.get("spec_revision") for item in manifest.values())
-            or not isinstance(policy, dict) or current.get("policy_revision") != policy.get("revision")
-            or current.get("rules_fingerprint") != policy.get("rules_fingerprint")):
-        raise ValueError("build scope, parent or policy is stale")
-    reviewed: dict[str, dict[str, Any]] = {}
-    implementation_bindings = [binding for binding in bindings if "attempt" in binding]
-    if not implementation_bindings:
-        raise ValueError("integrated build acceptance requires at least one reviewed component")
-    for binding in bindings:
-        current_intent = authority.load_intent(project, parent, binding["ticket"])
-        if not isinstance(current_intent, dict):
-            raise ValueError("approved assignment is unavailable")
-        _check_tracker(authority, tracker, parent, binding["ticket"], current_intent, policy, verify_observation,
-                       allow_closed=True)
-        if "human_operation" in binding:
-            observation = _human_observation(authority, parent, binding["ticket"], binding["human_operation"], current_intent)
-            result_cases = {case.get("id"): case for case in record.get("cases", []) if isinstance(case, dict)}
-            for observed in observation["cases"]:
-                case = result_cases.get(observed["id"], {})
-                if any(case.get(key) != observed.get(key) for key in ("status", "expected", "actual", "evidence")):
-                    raise ValueError("integrated human case differs from the protected observation")
-            _trusted(verify_observation, "human", observation)
-            continue
-        approved, _ = _settled_attempt(authority, parent, binding["ticket"], binding["attempt"], allow_released=True)
-        event = authority.load_event(project, parent, binding["ticket"], binding["attempt"], binding["review_event"])
-        payload = event.get("payload") if isinstance(event, dict) else None
-        review = payload.get("record") if isinstance(payload, dict) and payload.get("kind") == "independent-review" else None
-        if (not isinstance(review, dict) or review.get("scope_fingerprint") != approved["fingerprint"]
-                or review.get("assignment") != binding["ticket"] or review.get("attempt") != binding["attempt"]
-                or review.get("project") != project or review.get("parent") != parent
-                or review.get("verdict") != "pass" or review.get("independent") is not True
-                or review.get("reviewer") == review.get("implementer")
-                or review.get("policy_revision") != policy["revision"]
-                or review.get("rules_fingerprint") != policy["rules_fingerprint"]
-                or review.get("spec_revision") != current.get("spec_revision")):
-            raise ValueError("protected independent component review is missing or stale")
-        authority.require_delivery(project, parent, binding["ticket"], binding["attempt"], generation, review)
-        if review["head"] in reviewed:
-            raise ValueError("duplicate component review head")
-        reviewed[review["head"]] = review
-    components = record.get("component_reviews")
-    if not isinstance(components, list) or not isinstance(current.get("component_heads"), list):
-        raise ValueError("component review evidence is missing")
-    for component in components:
-        review = reviewed.get(component.get("head")) if isinstance(component, dict) else None
-        if (not review or component.get("reviewer") != review.get("reviewer")
-                or component.get("evidence") != review.get("evidence")):
-            raise ValueError("component report does not match protected review")
-    if set(current.get("component_heads", [])) != set(reviewed):
-        raise ValueError("candidate components differ from protected reviews")
-    outcome = evaluate(record, current, conditions)
-    if not outcome["eligible"]:
-        raise ValueError("integrated build is not eligible: " + "; ".join(outcome["problems"]))
-    witness = {"parent": parent, "bindings": bindings, "record": record, "current": current, "conditions": conditions}
-    _trusted(verify_observation, "build", witness)
-    payload = {"ordinal": ordinal, "kind": "build-acceptance", **witness}
-    anchor = implementation_bindings[0]
-    result = authority.record_event(project, anchor["ticket"], anchor["attempt"], event_id, payload, generation)
-    authority.require_no_pending_effects(project, generation)
-    if authority.load_parent_intents(project, parent) != manifest or authority.load_policy(project) != policy:
-        raise ValueError("approved scope or policy changed while acceptance was recorded")
-    for binding in bindings:
-        current_intent = authority.load_intent(project, parent, binding["ticket"])
-        if not isinstance(current_intent, dict):
-            raise ValueError("approved assignment changed while acceptance was recorded")
-        _check_tracker(authority, tracker, parent, binding["ticket"], current_intent, policy, verify_observation,
-                       allow_closed=True)
-        if "attempt" in binding:
-            _settled_attempt(authority, parent, binding["ticket"], binding["attempt"], allow_released=True)
-            event = authority.load_event(project, parent, binding["ticket"], binding["attempt"], binding["review_event"])
-            if not isinstance(event, dict) or not isinstance(event.get("payload"), dict):
-                raise ValueError("protected component review disappeared")
-            authority.require_delivery(project, parent, binding["ticket"], binding["attempt"], generation,
-                                       event["payload"].get("record"))
-        else:
-            observation = _human_observation(authority, parent, binding["ticket"], binding["human_operation"], current_intent)
-            _trusted(verify_observation, "human", observation)
-    _trusted(verify_observation, "build", witness)
-    return {**result, "parent": parent, "ticket": anchor["ticket"], "attempt": anchor["attempt"],
-            "conditions": conditions, "current": current}
