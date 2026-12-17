@@ -3,7 +3,7 @@
 | | |
 |---|---|
 | Baseline | v10.0.0 |
-| Status | Approved by the owner on 2026-12-16, with the improvements from a second assessment. Implementation in progress, uncommitted. |
+| Status | Approved by the owner on 2026-12-16, with the improvements from a second assessment. Released as v10.1.0 on 2026-12-17. The unchecked items below are still open. |
 | Roles | The owner's session orchestrates and reviews. Claude Opus 5.5 at medium effort writes all code. |
 | Architecture review | Done on 2026-12-16 by Fable 5.2 at max effort. Verdict: rework Step 2, the rest sound with changes. This version includes the findings. |
 | Improvement assessment | Done on 2026-12-16 by Fable 5.2 at max effort. Keep the six skills, add none, and connect the flow. Included here. |
