@@ -12,4 +12,5 @@ Bong Skills needs no installation in the project. The skills run from where they
 3. **For the rules,** ask: "What project-specific rules must we follow? What should we avoid?" Write the answers to `docs/rules.md`. No rules is a valid answer.
 4. **For the design,** ask whether the project has a user interface. If it does and the design is not settled, offer "Decide later" and keep `docs/design.md` pending.
 5. **An older installation:** if the project has a `.bong/runtime/` or `.bong/scripts/` folder or a `.bong/config.json` from Bong v9 or v10.0, it is left untouched and not run, and its settings are not taken over. Tell the user to finish or abandon its open work with its own copy first, and that they may delete it once no older session uses it.
-6. Tell the user how to start: ask for a plan, and bong-plan takes it from there.
+6. Inventory existing local checks, CI, build artifacts, deployment, rollback and monitoring tools from project docs. Record gaps. Never run release commands during setup.
+7. Tell the user how to start: ask for a plan, and bong-plan takes it from there.

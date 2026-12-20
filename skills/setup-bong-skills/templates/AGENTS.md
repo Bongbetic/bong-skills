@@ -13,3 +13,5 @@
 - A worker follows its brief: it works only in the folder the brief names, changes only the listed files and does not commit. A reviewer works only in its own copy of the commit.
 - For changed behaviour, the test fails first for the right reason, then passes after the change.
 - Resolve a screen's design with `bong-prototype` before building production UI for it.
+
+- New plans list risk, checks and justified omissions. A failed required check blocks delivery. Every external rollout or rollback step requires separate user approval. A reported deployment never substitutes for the verified candidate.

@@ -12,4 +12,4 @@ No production UI before approval. Other work can continue while a screen waits. 
 3. Show the user the exact preview and ask for approval. Change it or try another direction when asked. Only an explicit yes approves it.
 4. Record the approved design in the project's own design document so a reviewer can check each item: the preview's path, the decision, the exact colours, type, texts and headings, layout and sizes, components, states, screen sizes and page settings such as a viewport tag, and the accessibility target. If `docs/design.md` already exists and is the project's own document, do not overwrite it: ask which other file to add the design to. Keep earlier approved screens.
 5. Ask before committing the preview and the design document together, on the branch the user names. A plan lists that document as `current`, and it must be committed first.
-6. Tell the user the screen is ready for planning or building. A later change to the design needs a new approval.
+6. Record critical journeys, accessibility checks and error states for E2E coverage. Tell the user the screen is ready for planning. A later change to the design needs a new approval.

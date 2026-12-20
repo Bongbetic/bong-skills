@@ -8,7 +8,7 @@
   <p>Step-by-step guardrails that help AI coding assistants plan clearly, build safely, and double-check their own work.</p>
 </div>
 
-**[Bong Skills v10.1.0](https://github.com/Bongbetic/bong-skills/releases/tag/v10.1.0)** · [Changelog](CHANGELOG.md)
+**v10.2 development candidate · unqualified** · Last release **[Bong Skills v10.1.0](https://github.com/Bongbetic/bong-skills/releases/tag/v10.1.0)** · [Changelog](CHANGELOG.md)
 
 Normally, when you ask an AI coding assistant to build something or fix a problem, it jumps straight into editing files—and sometimes breaks things that already worked, misunderstands what you wanted, or misses edge cases.
 
@@ -239,6 +239,21 @@ Your AI skills know how to locate the script folder automatically based on which
 
 ---
 
+## v10.2 production readiness
+
+New plans use `bong_build.py accept --compact --require-readiness <plan>`. See the [risk and check format](skills/bong-plan/references/readiness.md). Each gate needs an approved command or an explicit reason for omission. The old command still accepts legacy plans without a readiness section. Already accepted plans retain their checks. They cannot claim release readiness.
+
+- **Before delivery**, the controller checks mapped integration cases before moving the last affected ticket. Required suites then run against the assembled commit. Failed, skipped, empty and incomplete reports block delivery. Performance compares matched workloads and repeated samples. Required builds must produce the same digest twice. Local check commands run with your permissions. Review their contents and the accuracy of their reports.
+- **Final review** requires reported evidence for risk and each applicable gate. The findings override is unavailable for readiness plans. A local branch or draft PR still requires a person to merge it.
+- **Release handoff** uses the [operator protocol](skills/bong-orchestrate/references/release.md). The controller retains the frozen artifact and a runbook in the project's private records. Use `bong_build.py release <plan> --compact` to inspect state. Each step requires separate explicit approval. Existing delivery tools perform the operation. A receipt records what the operator reported. Bong cannot prove that an external action ran or that monitoring is continuously active.
+- **Progress** moves through PLANNED, IMPLEMENTED, VERIFIED and REVIEWED. A reviewed, reproducible release can reach RELEASE_READY. Reported staging, rehearsal and canary precede DEPLOYED and PRODUCTION_VERIFIED. Failed receipts halt progress. A verified rollback receipt records ROLLED_BACK. A new revision requires fresh evidence. A missing or changed active branch reports STALE and blocks further work on that candidate.
+
+### Candidate qualification
+
+The v10.2 live rehearsals remain outstanding. Run `python3 scripts/qualification.py` to inspect the candidate against Git HEAD. A dirty package or changed qualification files prevent assessment. Follow the [evidence guide](tests/evals/qualification.md) to record an approved live token target before testing, install the exact local revision and verify its installed digest.
+
+The [rehearsal checklist](tests/evals/smoke.md) requires separate evidence for 35 cases, including the three upgrade paths, both delegation environments, each readiness gate and each rollout step. Each case needs automatic discovery and a redacted, candidate-bound observation file. Check the private index with `python3 scripts/qualification.py --plan /path/to/plan.json --results /path/to/results.json`. The checker verifies reported evidence and measured totals. A person still reviews the underlying actions and decides whether to release.
+
 ## What Bong cannot protect against
 
 Bong Skills is built to catch honest mistakes—not to lock down or block deliberate misuse. Because your AI assistant session, the helper workers, and the `bong_build.py` script all run under your own computer account with your permissions, any of them could technically edit files elsewhere, alter Bong's records, or skip the script.
@@ -272,8 +287,10 @@ Bong Skills works with AI coding tools that support skills and running terminal 
 
 ## Tracking, Delivery, and Labels
 
-- **Plans and tasks live in Git:** Your plan and task files are saved directly on the plan's own Git branch (`bong/spec-<n>`). These files are always the main record.
-- **Optional GitHub issue mirror:** If you accept a plan with `--tracking github`, Bong also creates readable mirror issues on GitHub (one for the plan, one per task) and updates them with short comments and status labels. Bong never takes instructions from GitHub issues. If GitHub is temporarily unreachable, local building continues normally and you can catch up later with:
+- **Compact output.** Planning and coordination use `--compact` to avoid repeating brief text. The controller checks the file against its recorded text and falls back to the inline brief when needed. Use `bong_build.py status --compact` for a summary, `bong_build.py status --ticket 1-T1` for one ticket or `bong_build.py status` for full history. Other commands also keep full output by default.
+- **Source references and diagnostics.** Optional ticket section references point to relevant lines in unchanged Markdown documents. All applicable requirements still bind. Failed attempts save local logs under the project's records directory in `failures/`. Logs can contain sensitive command output. Keep them private. See the [protocol](skills/setup-bong-skills/references/protocol.md) and [measurement guide](docs/plans/token-usage.md).
+- **Plans and tasks live in Git:** Your plan and task files are saved directly on the plan's own Git branch (`bong/spec-<n>`). The plan is the parent spec. Each generated ticket links back to it. These files are always the main record.
+- **Optional GitHub issue mirror:** If you accept a plan with `--tracking github`, Bong creates a parent spec issue and attaches each task as a GitHub sub-issue. It updates them with short comments and status labels. `sync` also repairs missing links for active mirrored plans, leaving tickets with a different parent in place and reporting a warning. Native links have been tested with a simulated GitHub CLI only. Bong never takes instructions from GitHub issues. If GitHub is temporarily unreachable, local building continues normally and you can catch up later with:
 
 ```bash
 python3 <skills folder>/setup-bong-skills/scripts/bong_build.py sync

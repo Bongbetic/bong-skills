@@ -75,6 +75,8 @@ MUST_KEEP = {
         "blocker meaning": "not work the plan already contains",
         "user's words": "write only what the user said",
         "criteria not yet true": "a tdd criterion describes something that does not work yet",
+        "risk approval": "--require-readiness",
+        "compact plan": "bong_build.py accept --compact",
         "approval first": "only after they approve",
         "subagent": SUBAGENT,
         "fallback": SAME_HARNESS,
@@ -94,6 +96,9 @@ MUST_KEEP = {
         "commands": "a proposal, never something you run",
     },
     "bong-orchestrate": {
+        "release gate": "each step needs explicit approval",
+        "compact status": "bong_build.py status --compact",
+        "inline recovery": "exact inline brief",
         "follow next": "do exactly what its next says",
         "no own work": "never write tests, code or reviews yourself",
         "send back": "do not fix a worker's folder by hand: send it back",

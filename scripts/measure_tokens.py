@@ -1,0 +1,145 @@
+"""Compare isolated controller fixtures or paired session usage exports. Never starts a model."""
+from __future__ import annotations
+
+import argparse
+from collections import Counter, defaultdict
+import json
+from pathlib import Path
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+ROLES = ("coordinator", "worker", "reviewer")
+
+
+def paired_usage(lines):
+    """Sum per-call counters, grouping only matching projects, tasks, models and outcomes."""
+    groups = defaultdict(lambda: defaultdict(lambda: defaultdict(Counter)))
+    for n, line in enumerate(lines, 1):
+        row = json.loads(line)
+        required = ("project", "task", "scenario", "model", "mode", "role")
+        if (not isinstance(row, dict) or not all(isinstance(row.get(k), str) and row[k].strip() for k in required)
+                or type(row.get("pair")) not in (int, str) or not str(row["pair"]).strip()):
+            raise ValueError(f"Invalid comparison identifiers at line {n}")
+        key = tuple(row[k] for k in ("project", "task", "scenario", "pair"))
+        mode, role = row["mode"], row["role"]
+        if mode not in ("compact", "full") or role not in ROLES or not row["model"]:
+            raise ValueError(f"Invalid mode, role or model at line {n}")
+        values = {k: row.get(k) for k in ("input", "cached", "output", "file_read", "retries")}
+        if (any(type(x) is not int or x < 0 for x in values.values())
+                or max(values["cached"], values["file_read"]) > values["input"]):
+            raise ValueError(f"Invalid token or retry count at line {n}")
+        counts = groups[key][mode][role, row["model"]]
+        counts.update(values)
+        counts.update(calls=1, total=values["input"] + values["output"],
+                      uncached_input=values["input"] - values["cached"])
+    result = []
+    for key, modes in groups.items():
+        if not modes["full"] or modes["full"].keys() != modes["compact"].keys():
+            raise ValueError(f"Unpaired role or model for {key}")
+        totals = {mode: sum(c["total"] for c in roles.values()) for mode, roles in modes.items()}
+        result.append({"pair": key, "tokens": totals, "saved": totals["full"] - totals["compact"],
+                       "calls_by_role": {mode: [{"role": role, "model": model, **c}
+                                                for (role, model), c in roles.items()]
+                                         for mode, roles in modes.items()}})
+    if not result:
+        raise ValueError("No usage records")
+    return result
+
+
+def fixture(scenario, compact, count):
+    sys.path.insert(0, str(ROOT / "tests"))
+    try:
+        from test_build import BuildTests, BAD, TEST, GOOD
+        from test_readiness import DRIVER, config, plan
+    finally:
+        sys.path.remove(str(ROOT / "tests"))
+    case = BuildTests()
+    sizes = Counter()
+    outcomes = []
+    original = case.run_cmd
+    seen = set()
+
+    def measure(command, *args, **kwargs):
+        out = original(command, *(("--compact",) if compact else ()), *args, **kwargs)
+        tries = out.get("tries") if command != "status" else None
+        outcomes.append((command, out["status"], tries, bool(out.get("warnings")), out.get("ready"),
+                         out.get("readiness"), out.get("delivered"), out.get("findings"),
+                         out.get("review", {}).get("findings"), out.get("labels")))
+        options = {"separators": (",", ":")} if compact else {"indent": 1}
+        sizes["coordinator"] += count(json.dumps(out, ensure_ascii=False, **options))
+        path = out.get("brief_file")
+        if path and path not in seen:
+            seen.add(path)
+            role = "reviewer" if command in ("review", "finish") else "worker"
+            sizes[role] += count(Path(path).read_text(encoding="utf-8"))
+        return out
+
+    try:
+        case.setUp()
+        case.run_cmd = measure
+        if scenario == "success":
+            case.test_github_issues_copy_the_plan_and_follow_each_ticket()
+        elif scenario == "readiness":
+            case.commit_doc("driver.py", DRIVER)
+            profile = config()
+            case.assertEqual(case.accept(text=plan(profile))["readiness"], "PLANNED")
+            case.build("1-T1", {"tests/test_calc.py": TEST}, {"src/calc.py": GOOD})
+            review = case.ok("finish", "1")
+            answer = Path(case.answer_file("pass", review["commit"]))
+            answer.write_text(json.dumps({**json.loads(answer.read_text()), "assurance":
+                                          {k: "fixture evidence" for k in ["risk", *profile["checks"]]}}))
+            case.assertEqual(case.ok("finish", "1", "--result", str(answer))["readiness"], "RELEASE_READY")
+        elif scenario == "interrupted":
+            case.accept()
+            case.ok("begin", "1-T1")
+            case.ok("status")
+            case.write("tests/test_calc.py", TEST)
+            case.ok("red", "1-T1")
+            case.ok("status")
+            case.write("src/calc.py", GOOD)
+            case.ok("green", "1-T1")
+            case.pass_review("1-T1")
+            case.ok("merge", "1-T1")
+        else:
+            case.to_red()
+            for i in range(3):
+                case.write("src/calc.py", BAD + f"\n# try {i}\n")
+                case.assertEqual(case.run_cmd("green", "1-T1")["status"], "stopped" if i == 2 else "failed")
+        return sizes, outcomes
+    finally:
+        case.doCleanups()
+
+
+def benchmark(count):
+    rows = []
+    for scenario in ("success", "interrupted", "failed", "readiness"):
+        full, before = fixture(scenario, False, count)
+        compact, after = fixture(scenario, True, count)
+        if scenario in ("success", "readiness") and compact["coordinator"] > 0.55 * full["coordinator"]:
+            raise ValueError(f"Compact response budget exceeded for {scenario}")
+        if before != after:
+            raise ValueError(f"Different controller outcomes for {scenario}")
+        rows.append({"scenario": scenario, "commands": len(before), "full": full, "compact": compact,
+                     "coordinator_reduction_percent": round(100 * (1 - compact["coordinator"] / full["coordinator"]), 1)})
+    return rows
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    options = parser.add_mutually_exclusive_group()
+    options.add_argument("--usage", type=Path, help="JSONL per-call session counters")
+    options.add_argument("--tokens", action="store_true", help="Use optional tiktoken with o200k_base")
+    args = parser.parse_args()
+    if args.usage:
+        with args.usage.open(encoding="utf-8") as lines:
+            return paired_usage(lines)
+    if args.tokens:
+        import tiktoken
+        encode = tiktoken.get_encoding("o200k_base").encode_ordinary
+    else:
+        encode = str.encode
+    return {"unit": "o200k_base" if args.tokens else "bytes", "samples": benchmark(lambda text: len(encode(text)))}
+
+
+if __name__ == "__main__":
+    print(json.dumps(main(), indent=2))

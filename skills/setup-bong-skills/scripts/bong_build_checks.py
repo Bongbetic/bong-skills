@@ -47,6 +47,7 @@ for attribute in dir(unittest.TestCase):
 def note(name, outcome, err=None, reason=None):
     item = {"test": name, "outcome": outcome, "asserts": asserts[0]}
     if err:
+        traceback.print_exception(*err)
         item.update(type=err[0].__name__, message=str(err[1])[:2000], missing=missing(err[1]),
                     text="".join(traceback.format_exception(*err))[-4000:])
     if reason is not None:
@@ -169,12 +170,27 @@ def clean_checkout(root, revision, overlay=None):
 
 # --- Test runs -------------------------------------------------------------------------------------
 
-def run_unittest(folder: Path, checkout: Path, tests: list) -> dict:
+def captured_run(args, checkout, timeout, capture):
+    """Keep diagnostics separate from the verdict and the persisted evidence."""
+    try:
+        proc = quiet(args, checkout, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        if capture is not None:
+            for stream in (exc.stdout, exc.stderr):
+                if stream:
+                    capture.append(stream.decode(errors="replace") if isinstance(stream, bytes) else stream)
+        raise
+    if capture is not None:
+        capture.extend((proc.stdout, proc.stderr))
+    return proc
+
+
+def run_unittest(folder: Path, checkout: Path, tests: list, capture=None) -> dict:
     (folder / "runner.py").write_text(RUNNER, encoding="utf-8")
     out = folder / "result.json"
     try:
-        proc = quiet([sys.executable, str(folder / "runner.py"), str(checkout), str(out), *tests], checkout,
-                     text=True, timeout=TEST_TIMEOUT_S)
+        proc = captured_run([sys.executable, str(folder / "runner.py"), str(checkout), str(out), *tests],
+                            checkout, TEST_TIMEOUT_S, capture)
     except subprocess.TimeoutExpired:
         return {"crash": f"the test run did not finish in {TEST_TIMEOUT_S} seconds", "results": []}
     try:
@@ -254,9 +270,9 @@ def judge_green(run: dict) -> dict:
     return {"passed": True, "count": len(results)}
 
 
-def run_check(checkout: Path, line: str) -> dict:
+def run_check(checkout: Path, line: str, capture=None) -> dict:
     try:
-        proc = quiet(shlex.split(line), checkout, text=True, timeout=CHECK_TIMEOUT_S)
+        proc = captured_run(shlex.split(line), checkout, CHECK_TIMEOUT_S, capture)
     except subprocess.TimeoutExpired:
         return {"exit": None, "passed": False, "timeout": True, "tail": f"did not finish in {CHECK_TIMEOUT_S} seconds"}
     except (OSError, ValueError) as exc:
@@ -356,7 +372,7 @@ MISSING = re.compile(r"cannot find module|module not found|no module named|ERR_M
                      r"package \S+ does not exist|ClassNotFoundException|ModuleNotFoundError|cannot import name", re.I)
 
 
-def run_junit(folder: Path, checkout: Path, line: str, files: list) -> dict:
+def run_junit(folder: Path, checkout: Path, line: str, files: list, capture=None) -> dict:
     """Run the plan's Tests command and read its JUnit XML report, written outside the checkout."""
     report = folder / "report.xml"
     report.unlink(missing_ok=True)
@@ -364,7 +380,7 @@ def run_junit(folder: Path, checkout: Path, line: str, files: list) -> dict:
     for word in shlex.split(line):
         args += list(files) if word == "{files}" else [word.replace("{report}", str(report)).replace("{files}", " ".join(files))]
     try:
-        proc = quiet(args, checkout, text=True, timeout=TEST_TIMEOUT_S)
+        proc = captured_run(args, checkout, TEST_TIMEOUT_S, capture)
     except subprocess.TimeoutExpired:
         return {"crash": f"the test run did not finish in {TEST_TIMEOUT_S} seconds", "results": []}
     except OSError as exc:
@@ -374,6 +390,8 @@ def run_junit(folder: Path, checkout: Path, line: str, files: list) -> dict:
     except (OSError, ElementTree.ParseError) as exc:
         return {"crash": f"no JUnit report ({exc}); exit {proc.returncode}: " + (proc.stderr or proc.stdout)[-2000:],
                 "results": []}
+    if capture is not None:
+        capture.append(ElementTree.tostring(root, encoding="unicode"))
     results = []
     for case in root.iter("testcase"):  # Also inside nested testsuites.
         item = {"test": f"{case.get('classname', '')}::{case.get('name', '')}", "outcome": "pass"}

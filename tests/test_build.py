@@ -144,6 +144,27 @@ if cmd == "label create":
     st["labels"].append(args[2])
     done()
 if cmd == "api":
+    endpoint = next(a for a in args if a.startswith("repos/")).split("?")[0].split("/")
+    if len(endpoint) == 5:
+        n = endpoint[4]
+        done(json.dumps({"id": 8000 + int(n), "body": st["issues"][n]["body"]}))
+    if len(endpoint) == 6:
+        assert endpoint[5] == ("sub_issue" if opt("-X") == "DELETE" else "sub_issues")
+        parent = endpoint[4]
+        if "--paginate" in args:
+            done("".join(str(8000 + int(n)) + "\n"
+                         for n, i in st["issues"].items() if i.get("parent") == parent))
+        child = st["issues"][str(int(opt("-F").split("=")[1]) - 8000)]
+        if opt("-X") == "DELETE":
+            assert child.pop("parent") == parent
+        else:
+            assert opt("-X") == "POST" and opt("-F").startswith("sub_issue_id=")
+            if child.get("parent"):
+                done(code=1, err="already attached")
+            child["parent"] = parent
+            if st["fail"].pop("link", None):
+                done(code=1, err="lost response")
+        done()
     done("".join(json.dumps({"number": int(n), "body": i["body"]}) + "\n" for n, i in st["issues"].items()))
 if cmd == "issue create":
     n = str(len(st["issues"]) + 1)
@@ -274,6 +295,136 @@ class BuildTests(unittest.TestCase):
     def attempt(self, ticket: str = "1-T1") -> dict:
         state = json.loads(next((self.top / "home" / "projects").glob("*/state.json")).read_text())
         return state["attempts"][state["tickets"][ticket]["attempts"][-1]]
+
+    def test_compact_resume_checks_the_file_and_keeps_approval_boundaries(self):
+        self.accept(text=TWO)
+        begin = self.ok("begin", "1-T1", "--compact")
+        self.assertNotIn("brief", begin)
+        self.assertIn("red --compact", begin["next"])
+        path = Path(begin["brief_file"])
+        text = path.read_text()
+        self.assertEqual(self.ok("status", "--ticket", "1-T1")["brief"], text)
+        self.assertIn("brief", self.ok("status")["tickets"][0])  # No mode leaked to the next invocation.
+        for change in ("ok", "changed", "missing"):
+            if change == "changed":
+                path.write_text("wrong assignment")
+            elif change == "missing":
+                path.unlink()
+            data = subprocess.check_output([sys.executable, str(bong_build.SCRIPT), "status", "--compact"],
+                                           cwd=self.repo, text=True)
+            self.assertEqual(len(data.splitlines()), 1)
+            status = json.loads(data)
+            self.assertEqual(status["blocked_by"], {"1-T2": ["1-T1"]})
+            self.assertEqual(status["spec"], "1")
+            self.assertNotIn("tickets", status)
+            if change == "ok":
+                self.assertEqual(status["brief_file"], str(path))
+                self.assertNotIn("brief", status)
+            else:
+                self.assertEqual(status["brief"], text)
+                self.assertNotIn(str(path), status["next"])
+                self.assertIn("inline brief", status["warnings"][0])
+        refusal = self.run_cmd("abandon", "--compact", "1-T1")
+        self.assertEqual(refusal["status"], "refused")
+        self.assertIn("--confirm", refusal["next"])
+        self.assertEqual(self.attempt()["stage"], "test")
+        self.refused("status", "--compact", "--ticket", "missing", contains="Unknown ticket")
+
+    def test_compact_status_scales_with_ids_and_preserves_history_on_request(self):
+        import types
+        for size in (1, 10, 100):
+            keys = [f"3-T{i}" for i in range(size)]
+            tickets = {k: {"spec": "3", "attempts": [], "blocked_by": keys[:1] if i else []}
+                       for i, k in enumerate(keys)}
+            tickets.update({"1-old": {"spec": "1", "ref": "old", "attempts": [], "blocked_by": []},
+                            "1-done": {"spec": "1", "attempts": ["done"], "blocked_by": []}})
+            plans = {"1": {"replaced_by": "3"}, "3": {"number": "3", "tickets": keys, "carried": {"done": {}}}}
+            p = types.SimpleNamespace(home=self.top, state={"tickets": tickets, "plans": plans,
+                                      "attempts": {"done": {"stage": "merged"}}})
+            out = bong_build.cmd_status(p, types.SimpleNamespace(compact=True, ticket=None))
+            self.assertEqual(out["counts"], {"ready": size, "carried": 1, "replaced": 1})
+            self.assertEqual(out["ready"], keys[:1])
+            self.assertEqual(len(out["blocked_by"]), size - 1)
+            self.assertLess(len(json.dumps(out).encode()), 600 + 30 * size)
+
+    def test_compact_source_sections_are_revision_specific(self):
+        self.commit_doc("docs/spec.md", "# Product\n## Add\nDetails\n### Limits\nMore\n## Other\n")
+        plan = PLAN.format(verification=CHECK).replace("## Tickets", "## Sources\n- docs/spec.md | current\n\n## Tickets")
+        plan = plan.replace("**Scope**", "**Source sections**\n- docs/spec.md#Add\n\n**Scope**")
+        self.assertEqual(self.accept(text=plan)["status"], "ok")
+        brief = Path(self.ok("begin", "1-T1", "--compact")["brief_file"]).read_text()
+        self.assertIn("docs/spec.md (start at lines 2-5)", brief)
+        (self.wt() / "docs/spec.md").write_text("# Changed\n## Add\n")
+        state = self.state()
+        line = bong_build.sources_line(state["plans"]["1"], self.wt(), ticket=state["tickets"]["1-T1"])
+        self.assertNotIn("start at lines", line)
+        self.assertIn("docs/spec.md", line)
+
+    def test_compact_failed_check_retains_the_full_output_outside_the_project(self):
+        self.accept(text=CHECK_PLAN)
+        self.ok("begin", "1-T1", "--compact")
+        self.write("tests/test_calc.py", "print('FIRST')\nprint('long line' * 2000)\n" + TEST)
+        self.write("src/calc.py", BAD)
+        out = self.run_cmd("green", "1-T1", "--compact")
+        self.assertEqual((out["status"], out["tries"]), ("failed", 1))
+        log = Path(out["failure_log"])
+        self.assertFalse(log.is_relative_to(self.repo))
+        self.assertEqual(log.stat().st_mode & 0o077, 0)
+        self.assertIn("long line" * 2000, log.read_text())
+        self.assertLess(len(out["problems"]), 1300)
+        self.assertIn(str(log), Path(out["brief_file"]).read_text())
+        self.assertNotIn("brief", out)
+
+    def test_compact_final_review_recovery_and_reported_findings(self):
+        self.accept()
+        self.build("1-T1", {"tests/test_calc.py": TEST}, {"src/calc.py": GOOD})
+        final = self.ok("finish", "1", "--compact")
+        self.assertNotIn("brief", final)
+        self.assertEqual(self.ok("status", "--compact")["brief_file"], final["brief_file"])
+        path = Path(final["brief_file"])
+        expected = path.read_text()
+        path.unlink()
+        self.assertEqual(self.ok("status", "--compact")["brief"], expected)
+        findings = [{"file": "src/calc.py", "problem": "one"}, {"file": "tests/test_calc.py", "problem": "two"}]
+        blocked = self.run_cmd("finish", "--compact", "1", "--result",
+                               self.answer_file("blocked", final["commit"], findings))
+        self.assertEqual(blocked["status"], "blocked")
+        status = self.ok("status", "--compact")
+        self.assertEqual(status["findings"], findings)
+        self.assertIn("--deliver-with-findings", status["next"])
+        self.assertNotIn("brief_file", status)
+
+    def test_compact_review_keeps_all_findings_and_protects_the_candidate(self):
+        self.to_green()
+        review = self.ok("review", "--compact", "1-T1")
+        self.assertIn("Review commit", Path(review["brief_file"]).read_text())
+        self.refused("review", "--compact", "1-T1", "--result", self.answer_file("pass", "a" * 40),
+                     contains="commit to review is")
+        findings = [{"file": "src/calc.py", "problem": "a" * 1500}, {"file": "tests/test_calc.py", "problem": "two"}]
+        failed = self.run_cmd("review", "--compact", "1-T1", "--result",
+                              self.answer_file("blocked", review["commit"], findings))
+        self.assertEqual(failed["tries"], 1)
+        self.assertEqual(self.ok("status", "--compact")["failure_log"], failed["failure_log"])
+        for finding in findings:
+            self.assertIn(finding["problem"], failed["problems"])
+            self.assertIn(finding["problem"], Path(failed["brief_file"]).read_text())
+
+    def test_compact_two_ticket_byte_budget(self):
+        sizes = [0, 0]
+        original = self.run_cmd
+
+        def measure(*args, **kwargs):
+            result = original(*args, **kwargs)
+            compact = bong_build.compact_response(result)
+            for field in result.keys() - {"brief", "next"}:
+                self.assertEqual(result[field], compact[field])
+            sizes[0] += len(json.dumps(result, indent=1, ensure_ascii=False).encode())
+            sizes[1] += len(json.dumps(compact, separators=(",", ":"), ensure_ascii=False).encode())
+            return result
+
+        with mock.patch.object(self, "run_cmd", measure):
+            self.test_github_issues_copy_the_plan_and_follow_each_ticket()
+        self.assertLessEqual(sizes[1], sizes[0] * 0.55)
 
     # Happy path and the user's checkout --------------------------------------------------------------
 
@@ -902,6 +1053,7 @@ class BuildTests(unittest.TestCase):
         follow = self.repo / "docs/plans/next.md"
         follow.write_text(PLAN.format(verification=CHECK).replace("Subtraction", "Docs").replace("T1", "T9")
                           .replace("AC-1", "AC-9"))
+        self.assertIn("--onto 1", self.ok("accept", str(follow), "--onto", "1")["next"])
         accepted = self.run_cmd("accept", str(follow), "--revision", bong_tracker.plan_revision(follow.read_text()),
                                 "--onto", "1")
         self.assertEqual(git(self.repo, "rev-parse", f"{accepted['commit']}^"), git(self.repo, "rev-parse", "bong/spec-1"))
@@ -951,7 +1103,7 @@ class BuildTests(unittest.TestCase):
         self.accept()
         state_path = next((self.top / "home" / "projects").glob("*/state.json"))
         state = json.loads(state_path.read_text())
-        state["delivery"] = "pr"
+        state["plans"]["1"]["delivery"] = "pr"
         state_path.write_text(json.dumps(state))
         self.build("1-T1", {"tests/test_calc.py": TEST}, {"src/calc.py": GOOD})
         brief = self.ok("finish", "1")
@@ -1091,7 +1243,7 @@ class BuildTests(unittest.TestCase):
         self.accept()
         state_path = next((self.top / "home" / "projects").glob("*/state.json"))
         state = json.loads(state_path.read_text())
-        state["delivery"] = "pr"
+        state["plans"]["1"]["delivery"] = "pr"
         state_path.write_text(json.dumps(state))
         self.build("1-T1", {"tests/test_calc.py": TEST}, {"src/calc.py": GOOD})
         self.ok("finish", "1", "--result", self.answer_file("pass", self.ok("finish", "1")["commit"]))
@@ -2013,8 +2165,9 @@ class BuildTests(unittest.TestCase):
         issues = self.gh_state()["issues"]
         self.assertEqual([i["title"] for i in issues.values()], ["Subtraction", "[T1] Add subtraction", "[T2] Add multiplication"])
         self.assertEqual((issues["1"]["labels"], issues["2"]["labels"]), (["spec"], ["ticket", "ready-for-agent"]))
-        for text in ("Part of #1", "Method: tdd", "Blocked by: #2", "- [ ] AC-2: mul(2, 3) returns 6", "<!-- bong-issue"):
+        for text in ("Parent: #1", "Method: tdd", "Blocked by: #2", "- [ ] AC-2: mul(2, 3) returns 6", "<!-- bong-issue"):
             self.assertIn(text, issues["3"]["body"])
+        self.assertEqual([issues[n]["parent"] for n in ("2", "3")], ["1", "1"])
         self.assertIn("- T2: #3", issues["1"]["body"])
         self.assertEqual(sorted(self.gh_state()["labels"]), sorted(bong_build.USED_LABELS))
         self.build("1-T1", {"tests/test_calc.py": TEST}, {"src/calc.py": GOOD})
@@ -2030,6 +2183,42 @@ class BuildTests(unittest.TestCase):
         everything = json.dumps(self.gh_state())
         for private in (str(self.top), "dev@example.com", "small", "large", "Traceback"):
             self.assertNotIn(private, everything)
+
+    def test_github_recovers_links_and_respects_another_parent(self) -> None:
+        self.gh_state(fail={"link": True}, issues={"1": {"body": "unrelated"}})
+        accepted = self.github_accept()
+        self.assertIn("lost response", " ".join(accepted["warnings"]))
+        self.assertEqual(self.ok("sync")["github"]["pending"], 0)
+        issues = self.gh_state()["issues"]
+        self.assertEqual([issues[n]["parent"] for n in ("3", "4")], ["2", "2"])
+        self.assertIn("Parent: #2", issues["3"]["body"])
+        issues["4"].pop("parent")
+        issues["3"]["parent"] = "1"
+        self.gh_state(issues=issues)
+        self.assertIn("already attached", " ".join(self.ok("sync")["warnings"]))
+        issues = self.gh_state()["issues"]
+        self.assertEqual([issues[n]["parent"] for n in ("3", "4")], ["1", "2"])
+        self.ok("begin", "1-T1")
+        self.assertIn("in-progress", self.gh_state()["issues"]["3"]["labels"])
+
+    def test_local_ticket_links_to_the_approved_spec(self) -> None:
+        self.accept(name="sub one.md")
+        ticket = git(self.repo, "show", "bong/spec-1:docs/plans/sub one/tickets/T1.md")
+        self.assertIn("[Parent spec](../../sub%20one.md)", ticket)
+        self.ok("begin", "1-T1")
+
+    def test_github_revision_while_offline_reuses_the_spec_and_links_current_children(self) -> None:
+        self.gh_state(fail={"issue create": "network"})
+        self.assertGreater(self.github_accept()["github"]["pending"], 0)
+        text = self.revised()
+        self.ok("accept", str(self.write_plan(text)), "--revision", bong_tracker.plan_revision(text))
+        self.gh_state(fail={})
+        self.assertEqual(self.ok("sync")["github"]["pending"], 0)
+        issues = self.gh_state()["issues"]
+        self.assertEqual(len(issues), 4)
+        self.assertEqual([issues[n]["parent"] for n in ("2", "3", "4")], ["1"] * 3)
+        self.assertIn("- T3: #4", issues["1"]["body"])
+        self.assertNotIn("#pending", issues["1"]["body"])
 
     def test_github_failures_never_block_local_work_and_retries_create_no_duplicates(self) -> None:
         self.gh_state(fail={"issue create": "timeout"})
@@ -2062,6 +2251,8 @@ class BuildTests(unittest.TestCase):
         self.assertEqual((issues["3"]["state"], issues["4"]["title"]), ("closed", "[T3] Add division"))
         self.assertIn("before it was merged", issues["3"]["comments"][-1])
         self.assertIn("continues as plan", issues["1"]["comments"][-1])
+        self.assertNotIn("parent", issues["3"])
+        self.assertEqual([issues[n]["parent"] for n in ("2", "4")], ["1", "1"])
         self.assertIn("- T3: #4", issues["1"]["body"])
         self.assertIn("- T1: #2 (done)", issues["1"]["body"])  # Carried from the earlier revision.
 

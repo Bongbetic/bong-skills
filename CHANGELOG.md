@@ -2,6 +2,27 @@
 
 All notable changes to bong-skills are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## Unreleased
+
+### v10.2 candidate
+
+- Expanded live qualification to 35 independent cases. The checker now requires a committed candidate, an approved savings target, automatic discovery, installed package checks and digest-verified observations. The previous results-only format cannot qualify a release.
+- Added 24 matched live runs to the qualification requirements with per-scenario token and quality checks.
+- Added risk decisions, executable suite coverage, integration checks at merge, combined candidate verification, security review evidence and matched performance budgets.
+- Added reproducible artifact retention, an operational runbook, staged approval requests, monitoring receipts, halt and rollback handling. Deployment and monitoring use existing external tools.
+- Added package and rehearsal fingerprints. Live qualification remains outstanding. Legacy accepted plans retain their original obligations.
+- Bound readiness to the accepted branch tip and delivery choice. Repeated final review requests preserve findings and handoffs. Release approvals expire on a new preview.
+- Rejected ambiguous reports and mixed rehearsal revisions, corrected inclusive performance limits and extended compact response measurements to all six gates.
+
+### Changed
+
+- Planning and coordination use compact JSON, checked brief paths and a summary on resume. Full output remains available. Ticket section hints point to current Markdown lines and failed attempts keep private diagnostic logs.
+- Added controller byte budgets and an optional development tool for comparing token counts and paired session usage.
+
+### Fixed
+
+- Generated tickets link to their parent spec file. GitHub tracking attaches tickets as native sub-issues, detaches removed tickets on revision and repairs missing links for active plans on `sync`.
+
 ## [10.1.0](https://github.com/Bongbetic/bong-skills/releases/tag/v10.1.0) - 2026-12-17
 
 Bong Skills now runs through one controller, `bong_build.py`, and nothing is installed into the project.

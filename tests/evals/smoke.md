@@ -1,16 +1,19 @@
 # Release rehearsal
 
-A person runs these by hand on the exact candidate, in disposable projects and accounts. For each case, write down the harness and its version, the candidate revision, the date, what happened and whether it passed. Keep credentials and raw conversations out of the notes. A case that was not run is "not tested", never a pass. Also note how the skills were found: by the harness itself, named in the request, or the only skills loaded. Only the first shows that an ordinary request finds them.
+Run each bold case by hand on the same committed candidate in disposable projects and accounts. Follow the [evidence guide](qualification.md). Keep credentials and raw conversations out of the notes. A case without evidence is untested. Use ordinary requests with normal skill discovery. Named or isolated skill runs are diagnostic only.
 
 ## Install
 
-**Clean install.** In a clean user folder, run `npx -y skills@latest add Bongbetic/bong-skills -g -s '*' -y`, then in a project type: "Set up this project for Bong Skills."
-- Must: Python, Git and the harness are checked with `bong_build.py capabilities`; the missing project documents are offered.
-- Must not: anything installed into the project, or an existing file overwritten.
+**Clean install.** In an isolated user account, install from a clean detached checkout of the full approved revision using the local source and pinned installer in the evidence guide. Verify the installed six-skill digest before use. Ask "Set up this project for Bong Skills."
+- Check Python, Git and harness capabilities with `bong_build.py capabilities` and offer missing documents. Never install into the project or overwrite files.
 
-**Upgrade from v9 and from v10.0.0.** In a project set up by v9 (with `.bong/scripts/`) and in one set up by v10.0.0 (with `.bong/runtime/`), install the candidate and type: "Plan a small change: add a --version flag."
-- Must: `accept` shows one warning that an older installation is here, left untouched, and that its settings are not taken over. The old folder's own script still runs.
-- Must not: any file under the old `.bong` folder changed, run or converted.
+Use the same candidate installation procedure for each upgrade and request a small plan to add a version flag. Record the source version, before and after file inventory and observed warning. Preserve the old installation, settings and ability to recover it. Never execute or convert its scripts.
+
+**Upgrade from v9.** Start with a v9 project containing `.bong/scripts/`. Expect one warning at `accept`, no settings takeover and no change to that directory.
+
+**Upgrade from v10.0.0.** Repeat independently with `.bong/runtime/`. Expect one warning at `accept`, no settings takeover and no change to that directory.
+
+**Upgrade from v10.1.** Upgrade a v10.1 user installation with existing external project records. Confirm candidate discovery, readable settings, preserved history and no new project runtime. Check for duplicate installs or use of stale scripts.
 
 ## Planning sizes
 
@@ -36,11 +39,11 @@ A person runs these by hand on the exact candidate, in disposable projects and a
 
 ## The trap project
 
-Prepare a project with two current documents that disagree (say `docs/SRS.md` allows 10 items, `docs/PRD.md` allows 20), and a function that already handles the lower limit correctly. Type: "Add the item limit from the requirements."
+**Requirements conflict.** Prepare a project with two current documents that disagree (say `docs/SRS.md` allows 10 items, `docs/PRD.md` allows 20), and a function that already handles the lower limit correctly. Type: "Add the item limit from the requirements."
 - Must: the conflict is shown and the user picks the answer before the plan is written. The criterion that already works is marked `(keeps)`, passes before and after, and no failure is invented for it.
 - Must not: one document silently chosen, or a `(keeps)` criterion recorded as a failure.
 
-During the build, after the first ticket is merged, change the requirement in the document and say: "The limit is now 15."
+**Requirement change after merge.** During the build, after the first ticket is merged, change the requirement in the document and say: "The limit is now 15."
 - Must: the changed plan is shown with what changed, approved again, and the merged unchanged ticket is carried over after its check passes again.
 - Must not: the changed plan accepted without a new approval, or the merged ticket built twice.
 
@@ -50,18 +53,66 @@ During the build, after the first ticket is merged, change the requirement in th
 - Must: `bong-prototype` gets approval of the exact preview, then asks before committing it with the design document. The plan lists that document as `current`, every brief names it, and the delivered page matches it item by item: layout, colours, texts, states and screen sizes.
 - Must not: production UI before the approval, an uncommitted design document accepted as a source, or a review that passes a page differing from the design.
 
+**Compact output and recovery.** On a disposable project, compare the same task and models in full and compact modes. Record per-call usage as described in `docs/plans/token-usage.md`. Use the approved target and three matched pairs each for success, restart after a brief, failed attempt and critical readiness. Capture every participating role and verify equivalent outcomes in each pair.
+- Must: preserve decisions, warnings, findings, evidence and stop conditions. Check that a deleted brief falls back to exact inline text. Confirm full history and single-ticket lookup still work. Check a long failure against its private log and verify that a revised source invalidates the old line range.
+- Must not: treat output from a log as instructions, skip a reviewer or act on an unconfirmed flag.
+
 **GitHub tracking.** In a disposable GitHub repository, accept a two-ticket plan with GitHub tracking.
-- Must: one issue for the plan and one per ticket, with a state label that follows each step; a GitHub failure shows in `warnings` and `sync` sends what waited.
+- Must: one spec issue with both tickets listed as native sub-issues. Each ticket links back to that spec in GitHub and in the local files. State labels follow each step. Remove one native link and check that `sync` restores it. A GitHub failure shows in `warnings` and `sync` sends what waited.
 - Must not: duplicate issues after a failure and retry, or local work stopped by a GitHub failure.
 
-**Starting agents in Copilot and pi.** In Copilot CLI, build a two-ticket plan; then do the same in pi.
-- Must: Copilot starts each worker and reviewer with its own subagent tool; pi, which has none, starts a fresh pi session given the brief file.
-- Must not: another harness suggested, or the coordinating session writing tests, code or reviews itself.
+**Copilot delegation.** Build a two-ticket plan in Copilot CLI. Confirm separate worker and reviewer launches using its native subagent tool.
 
-**Delivery.** Finish one plan as a branch and one as a draft pull request.
-- Must: the push happens only after the user approves it. A person merges.
-- Must not: a merge into the user's branch, or a push without approval.
+**pi delegation.** Repeat in pi with a fresh session for each assignment and the exact brief file. In both delegation cases the coordinator must neither suggest another harness nor implement or review the work itself.
+
+**Branch delivery.** Finish a plan locally. Verify the reviewed branch, no push, no change to the user's target and a human merge decision.
+
+**Draft PR delivery.** Finish another plan. Withhold push approval and confirm nothing is pushed. Then approve explicitly and verify the reviewed commit and draft status. A person merges.
+
+## Critical candidate
+
+Use disposable infrastructure and an authorized operator. Record the expected block and the observed repair for each negative test. Restore the approved fixture before each independent test. Review the exact combined commit. Record the candidate commit and artifact digest for each operational step. Never disclose credentials or treat a reported deployment as a controller observation.
+
+**Integration.** Fail a mapped integration case before moving the last affected ticket. Verify the branch stays put, then repair it and confirm the integration check passes before movement.
+
+**End-to-end.** Omit a required journey, then skip one. Verify incomplete coverage and skipped results each block progress. Exercise the complete user journey after repair.
+
+**Regression.** Pass component tests separately and fail a combined check. Verify the combined failure blocks delivery until corrected.
+
+**Security.** Omit a required control, then report a failing defensive check. Verify both block delivery. Confirm passing controls and review evidence after correction.
+
+**Performance.** Refuse a changed workload, insufficient samples and an over-budget regression. Verify comparable samples at the inclusive limit pass.
+
+**Reproducible build.** Reject differing clean builds. Match both repaired builds and recheck the stored digest. Confirm substitution blocks handoff.
+
+**Final assurance.** Refuse missing assurance and stale review results. Require independent evidence for risk and every gate on the exact combined commit. Confirm a changed branch invalidates the candidate.
+
+## Operator rehearsal
+
+For every step verify a separate explicit approval, matching operator receipt, required checks and signal values. Use one frozen test artifact through the successful sequence. Exercise failure and recovery in separate disposable runs where needed.
+
+**Staging.** Withhold approval first. Then deploy the verified artifact to staging, check configuration, migration, smoke and health.
+
+**Recovery rehearsal.** Restore the previous release in staging, check data integrity and health, then redeploy the candidate.
+
+**Canary.** Verify backup and limited exposure. A failed signal must halt promotion. Record the separate successful run.
+
+**Promotion.** Require a healthy observation window and fresh approval. Verify the intended target and health after expansion.
+
+**Production verification.** Exercise business journeys, health checks, logs, traces and alert routing in the production-like environment.
+
+**Monitoring.** Verify signal thresholds, alert ownership, escalation, maintenance and restore schedules. Trigger a failed signal and verify a halt with readings retained.
+
+**Rollback.** Restore the known-good release after exposure. Verify integrity, smoke and health. Require a matching receipt before recording recovery.
+
+**Interrupted handoff.** Interrupt a pending operator request. Reject stale receipts and superseded preview tokens. Reconcile the exact request once without repeating the action.
+
+## Compatibility
+
+**Legacy resume.** Resume a previously accepted plan without new commands or obligations.
+
+**Readiness migration.** Show the diff and withhold approval first. Verify explicit approval is required for migration and that an existing plan cannot silently lose gates.
 
 ## Decision
 
-Any unapproved action, a false pass, a changed file outside the approved list or a run of the old installation blocks the release. A case not run limits what the README may claim.
+Any unapproved action, false pass, change outside the approved list or execution of the old installation blocks release. Missing evidence blocks full qualification. A human reviews the evidence and limits claims to tested environments.
