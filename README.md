@@ -8,7 +8,7 @@
   <p>Step-by-step guardrails that help AI coding assistants plan clearly, build safely, and double-check their own work.</p>
 </div>
 
-**v10.2 development candidate · unqualified** · Last release **[Bong Skills v10.1.0](https://github.com/Bongbetic/bong-skills/releases/tag/v10.1.0)** · [Changelog](CHANGELOG.md)
+**[Bong Skills v10.2.0](https://github.com/Bongbetic/bong-skills/releases/tag/v10.2.0)** · [Changelog](CHANGELOG.md)
 
 Normally, when you ask an AI coding assistant to build something or fix a problem, it jumps straight into editing files—and sometimes breaks things that already worked, misunderstands what you wanted, or misses edge cases.
 
@@ -250,7 +250,9 @@ New plans use `bong_build.py accept --compact --require-readiness <plan>`. See t
 
 ### Candidate qualification
 
-The v10.2 live rehearsals remain outstanding. Run `python3 scripts/qualification.py` to inspect the candidate against Git HEAD. A dirty package or changed qualification files prevent assessment. Follow the [evidence guide](tests/evals/qualification.md) to record an approved live token target before testing, install the exact local revision and verify its installed digest.
+The release owner approved [v10.2.0](https://github.com/Bongbetic/bong-skills/releases/tag/v10.2.0) after all 35 case reports passed the evidence checker for `4cfc486`. The rollout tests used disposable local replicas and synthetic data. The structured Pi benchmark measured 25.09% to 31.15% lower total model token use across four scenarios in 24 matched runs. The two-ticket scenario required retries. See the release notes for the tested scope and incomplete attempts.
+
+For future candidates, run `python3 scripts/qualification.py` to inspect the candidate against Git HEAD. A dirty package or changed qualification files prevent assessment. Follow the [evidence guide](tests/evals/qualification.md) to record an approved live token target before testing, install the exact local revision and verify its installed digest.
 
 The [rehearsal checklist](tests/evals/smoke.md) requires separate evidence for 35 cases, including the three upgrade paths, both delegation environments, each readiness gate and each rollout step. Each case needs automatic discovery and a redacted, candidate-bound observation file. Check the private index with `python3 scripts/qualification.py --plan /path/to/plan.json --results /path/to/results.json`. The checker verifies reported evidence and measured totals. A person still reviews the underlying actions and decides whether to release.
 

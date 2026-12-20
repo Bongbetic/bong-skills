@@ -4,14 +4,16 @@ All notable changes to bong-skills are listed here. The format follows [Keep a C
 
 ## Unreleased
 
-### v10.2 candidate
+## [10.2.0](https://github.com/Bongbetic/bong-skills/releases/tag/v10.2.0) - 2026-12-20
+
+### Added
 
 - Planning now stops for missing project identity and checks simple edits with a diff. Unexpected worker files require a user decision. Start fresh harness sessions outside the checkout.
 - Expanded live qualification to 35 independent cases. The checker now requires a committed candidate, an approved savings target, automatic discovery, installed package checks and digest-verified observations. The previous results-only format cannot qualify a release.
 - Added 24 matched live runs to the qualification requirements with per-scenario token and quality checks.
 - Added risk decisions, executable suite coverage, integration checks at merge, combined candidate verification, security review evidence and matched performance budgets.
 - Added reproducible artifact retention, an operational runbook, staged approval requests, monitoring receipts, halt and rollback handling. Deployment and monitoring use existing external tools.
-- Added package and rehearsal fingerprints. Live qualification remains outstanding. Legacy accepted plans retain their original obligations.
+- Added package and rehearsal fingerprints. The evidence checker accepted all 35 reported cases for the approved release. Legacy accepted plans retain their original obligations.
 - Bound readiness to the accepted branch tip and delivery choice. Repeated final review requests preserve findings and handoffs. Release approvals expire on a new preview.
 - Rejected ambiguous reports and mixed rehearsal revisions, corrected inclusive performance limits and extended compact response measurements to all six gates.
 
