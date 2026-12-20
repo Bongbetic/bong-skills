@@ -1529,7 +1529,8 @@ def candidate_tree(p: Project, ticket: dict, attempt: dict, allowed: list) -> tu
     outside = [name for name in names if name not in allowed]
     if outside:
         raise Refusal("Files outside the approved list changed: " + ", ".join(outside),
-                      f"Undo those changes in {attempt['worktree']}; only {', '.join(allowed)} may change.")
+                      f"Stop. Preserve all files in {attempt['worktree']}. Show the paths and ask the user how to "
+                      "proceed. Never delete, move or revert files yourself, including harness metadata.")
     return tree, names
 
 

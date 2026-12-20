@@ -102,6 +102,8 @@ MUST_KEEP = {
         "compact status": "bong_build.py status --compact",
         "inline recovery": "exact inline brief",
         "follow next": "do exactly what its next says",
+        "preserve metadata": "never clean up harness metadata",
+        "session location": "temporary folder outside all checkouts",
         "no own work": "never write tests, code or reviews yourself",
         "send back": "do not fix a worker's folder by hand: send it back",
         "redo": "--redo",

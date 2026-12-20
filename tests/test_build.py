@@ -522,6 +522,19 @@ class BuildTests(unittest.TestCase):
         (user / "README.md").write_text("edited in the feature checkout\n")
         self.refused("red", "1-T1", contains="README.md", cwd=self.wt())
 
+    def test_unexpected_harness_metadata_is_preserved_and_requires_a_decision(self):
+        self.accept()
+        self.ok("begin", "1-T1")
+        self.write("tests/test_calc.py", TEST)
+        (self.wt() / ".pi").mkdir()
+        self.write(".pi/local.json", "private fixture")
+        for flags in ((), ("--compact",)):
+            result = self.refused("red", "1-T1", *flags, contains=".pi/local.json")
+            self.assertIn("ask the user", result["next"])
+            self.assertIn("Never delete, move or revert", result["next"])
+            self.assertEqual((Path(self.attempt()["worktree"]) / ".pi/local.json").read_text(), "private fixture")
+            self.assertEqual(self.attempt()["stage"], "test")
+
     def test_out_of_scope_files_are_refused_at_red_and_green(self) -> None:
         self.accept()
         self.ok("begin", "1-T1")

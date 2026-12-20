@@ -6,6 +6,7 @@ All notable changes to bong-skills are listed here. The format follows [Keep a C
 
 ### v10.2 candidate
 
+- Planning now stops for missing project identity and checks simple edits with a diff. Unexpected worker files require a user decision. Start fresh harness sessions outside the checkout.
 - Expanded live qualification to 35 independent cases. The checker now requires a committed candidate, an approved savings target, automatic discovery, installed package checks and digest-verified observations. The previous results-only format cannot qualify a release.
 - Added 24 matched live runs to the qualification requirements with per-scenario token and quality checks.
 - Added risk decisions, executable suite coverage, integration checks at merge, combined candidate verification, security review evidence and matched performance budgets.
