@@ -59,6 +59,8 @@ MUST_KEEP = {
         "design deferral": "decide later",
     },
     "bong-plan": {
+        "empty project stop": "no commits? stop before planning or reading scripts",
+        "explicit diff": "check it with a diff, then stop",
         "obvious edit": "an obvious edit (wording, a typo): do it and check it",
         "bug cause": "a bug: find the cause, then search the project's documents",
         "intended behaviour": "if it is the present one, change nothing and ask the user",
