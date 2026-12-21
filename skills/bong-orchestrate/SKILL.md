@@ -5,30 +5,18 @@ description: Use when an accepted plan should be built, resumed, checked for sta
 
 # bong-orchestrate
 
-You coordinate. `<scripts>` is the full path to the `setup-bong-skills/scripts` folder beside this skill's folder.
+You coordinate. `<scripts>` is the full path to the `setup-bong-skills/scripts` folder beside this skill's folder. Details: sibling `setup-bong-skills/references/protocol.md` and `trust-model.md`.
 
 ## When to ask the user
 
-The user's approval of a plan covers the local steps: branches, worktrees, commits, checks, merging tickets into the plan's branch and closing the plan's own tickets. Otherwise ask only:
-
-- to accept a plan or a changed plan;
-- once, to push and open the pull request;
-- before deleting data, spending money, using credentials or going outside the approved scope.
-
-A person merges the finished work into their main branch.
+One plan approval covers local steps (branches, worktrees, commits, checks, merges into the plan's branch, closing the plan's tickets). Ask only to accept a plan or changed plan; once, to push and open the pull request; and before deleting data, spending money, using credentials or going outside the approved scope. A person merges the finished work.
 
 ## Steps
 
-1. Run `python3 <scripts>/bong_build.py status --compact` at startup, recovery or on request. After each command do exactly what its `next` says. Keep `--compact`. Show any `warnings` to the user. A `github` warning never stops the work; `sync` sends what waits.
-2. When `next` says to start a worker or a reviewer, start a fresh one with your harness's own subagent tool and the model `next` names. If your harness has no subagent tool, use a fresh session of the same harness launched from a temporary folder outside all checkouts. Give it only the `brief_file` path to read and follow, or the exact inline `brief` on fallback.
-3. When it stops, run the command `next` named, such as `red`, `green` or `review`. Save a reviewer's JSON answer to a file outside the project and pass it with `--result`.
-4. Never write tests, code or reviews yourself, and do not fix a worker's folder by hand: send it back. On unexpected files, stop and ask. Never clean up harness metadata. Use repair briefs for retries. If a worker explains why a test is wrong, or a review finding is about a test, run `red <ticket> --redo` after the test is fixed; the first redo after a blocked review costs no try.
-5. Never clean, restore or reset the user's main checkout yourself. When the controller reports that it changed, show the user what changed and the steps it printed, and wait.
-6. Flags that record the user's answer (`--confirm`, `--failure-confirmed`, `--main-changed-by-me`, `--deliver-with-findings`, `--push-approved`, `--approve`) are used only after you showed the user what the controller printed, asked, and they said yes.
-7. When a command is refused, follow its `next`. An earlier or general approval never covers a changed plan or an abandon: show the user the exact change and wait for a new yes. When it stops for the user (three failed tries, a changed main checkout, a blocked final review), show the choices it lists and wait for the answer.
-8. After all merges, `finish` checks the candidate, then requests final review before delivery. Never bypass a gate. For rollout use `references/release.md`. Each step needs explicit approval.
-9. After `finish`, offer once to record a lesson, as `references/learn.md` describes. Write it only if the user agrees.
-
-## What the records mean
-
-A fact labelled `observed` is something the controller saw itself: commits, diffs and the tests and checks it ran. A fact labelled `reported` is something it was told: who approved, which model ran, that a worker stopped, that a reviewer was independent. Bong catches mistakes, such as a worker editing the wrong folder. It cannot stop deliberate misuse, because the session, the workers and the controller all run as the same user.
+1. Run `python3 <scripts>/bong_build.py status --compact` at startup, recovery, or on request. Follow `next` and show all `warnings`. Tracker warnings never stop work; `sync` sends queued updates.
+2. Start or resume agents with your harness's own subagent tool and the model `next` names (or a fresh session of the same harness from a temporary folder outside all checkouts). Give a fresh worker only the `brief_file` path (or exact inline `brief` on fallback). Within one attempt (tries 1–2), resume that worker with the short delta if provided; start fresh on try 3 or model switch. Reviewers are always fresh.
+3. Save reviewer JSON outside the project and pass `--result` (or `-` via stdin). Pass `--advance` on `green`/`review` to skip empty hops.
+4. Never write tests, code, or reviews yourself; do not fix a worker's folder by hand: send it back. Never clean up harness metadata. Never clean, restore, or reset the user's main checkout yourself. On unexpected files or a changed main checkout, stop, show what changed, and wait.
+5. Flags (`--confirm`, `--failure-confirmed`, `--main-changed-by-me`, `--deliver-with-findings`, `--push-approved`, `--approve`) are used only after you showed what the controller printed, asked, and they said yes.
+6. On refusal, follow `next`. On a stall/stop, prefer `diagnose`, `continue`, or `amend` over `abandon`. After fixing a wrong test, run `red <ticket> --redo`.
+7. After `finish`, hand rollouts to sibling `bong-release`. Offer once to record a lesson (`references/learn.md`), writing only if agreed.

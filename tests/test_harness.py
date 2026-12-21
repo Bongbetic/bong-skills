@@ -120,8 +120,26 @@ class SourceRunTests(unittest.TestCase):
 
     def test_capabilities_needs_no_project_and_prints_the_harness_report(self) -> None:
         result = self.call("bong_build.py", "capabilities", "--harness", "pi")
-        self.assertEqual(json.loads(result.stdout)["harness"], "pi")
+        payload = json.loads(result.stdout)
+        self.assertEqual(payload["harness"], "pi")
+        if payload.get("status") == "ok":
+            self.assertFalse(payload["resumable"])
         self.assertEqual(result.stdout.count("\n"), 1)  # One compact JSON line, as before.
+
+    def test_resumable_flags_and_custom_harnesses(self) -> None:
+        self.assertTrue(bong_harness.is_resumable("claude-code"))
+        self.assertTrue(bong_harness.is_resumable("codex"))
+        self.assertTrue(bong_harness.is_resumable("antigravity"))
+        self.assertFalse(bong_harness.is_resumable("pi"))
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "harnesses.json").write_text(json.dumps({
+                "my-agent": {"markers": ["MY_AGENT_ID"], "aliases": ["fast", "deep"], "resumable": True},
+                "pi": {"markers": ["OVERRIDE_ME"], "resumable": True},  # Built-in must not be overridden.
+            }), encoding="utf-8")
+            custom = bong_harness.load_custom_harnesses(Path(tmp))
+            self.assertIn("my-agent", custom)
+            self.assertTrue(custom["my-agent"]["resumable"])
+            self.assertNotIn("pi", custom)
 
 
 if __name__ == "__main__":

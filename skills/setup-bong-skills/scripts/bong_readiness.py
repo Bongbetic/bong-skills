@@ -11,6 +11,7 @@ import secrets
 import shlex
 import statistics
 import subprocess
+import sys
 import tempfile
 
 import bong_tracker
@@ -93,6 +94,10 @@ def parse(text, tickets, root, head):
     fields(config, {"risk", "reason", "checks", "omit"}, "Readiness")
     risk, checks, omit = config["risk"], config["checks"], config["omit"]
     require(risk in ("small", "standard", "critical") and words(config["reason"]), "give a risk and rationale")
+    if omit == "auto":
+        require(risk == "small", "omit: 'auto' is only allowed for risk: small")
+        omit = {g: "Auto-omitted for isolated low-risk change" for g in sorted(GATES - set(checks))}
+        config["omit"] = omit
     require(isinstance(checks, dict) and isinstance(omit, dict) and not set(checks).intersection(omit)
             and set(checks) | set(omit) == GATES and all(words(v) for v in omit.values()),
             "cover each gate once with a check or explicit omission rationale")
@@ -216,12 +221,15 @@ def suite(root, revision, setup, gate):
     return {"passed": len(report["cases"]), "digest": sha(report), "commit": revision, "label": "observed"}
 
 
-def verify(root, plan, head, home):
+def verify(root, plan, head, home, reused=None):
     checks = plan["readiness"]["checks"]
     results = {}
     for name in sorted(checks, key=lambda k: (k == "release", k)):
         gate = checks[name]
         try:
+            if name == "integration" and reused and reused.get("integration", {}).get("commit") == head:
+                results[name] = reused["integration"]
+                continue
             if name == "release":
                 digest = execute(root, head, plan["setup"], gate, True)
                 with tempfile.TemporaryDirectory(dir=home) as tmp:
@@ -341,7 +349,8 @@ def release(plan, step, approval, result, timestamp):
     rollout = plan.setdefault("rollout", {"state": "RELEASE_READY"})
     if result is not None:
         require(step is None and approval is None and rollout.get("pending"), "submit a result only for a pending request")
-        entry = receipt(plan, decode(Path(result).read_bytes()), timestamp)
+        raw_receipt = sys.stdin.buffer.read() if result == "-" else Path(result).read_bytes()
+        entry = receipt(plan, decode(raw_receipt), timestamp)
         return {"status": "blocked" if "failure" in entry else "ok", "state": rollout["state"],
                 "label": "reported", "step": entry["step"], "failure": entry.get("failure")}
     if rollout.get("pending"):

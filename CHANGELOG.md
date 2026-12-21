@@ -4,6 +4,33 @@ All notable changes to bong-skills are listed here. The format follows [Keep a C
 
 ## Unreleased
 
+## [10.3.0] - 2026-12-21
+
+### Added
+
+- Split staged release handoffs into a seventh opt-in skill, `bong-release` (`skills/bong-release/SKILL.md` and `references/schema.md`), keeping everyday build context smaller.
+- Added unified tracker CLI adapters in `bong_tracker_cli.py` supporting **GitHub (`gh`)**, **Gitea (`gt` / `gitea-cli` v2.1+, Gitea 28+)** with `--no-input` and explicit `-R OWNER/REPO`, and **GitLab (`glab`)** with `GLAB_NO_PROMPT=1` for issue mirroring, `sync`, and draft PR/MR delivery. Added `trackers` to `bong_build.py capabilities`.
+- Added opt-in turn collapse (`--advance` / `--no-advance`, `--result -` stdin support, `settings.json` defaults), `delta_file` + `worker_resumable` brief hints, cache-friendly preambles, scoped `context_pack` (matching rules/learnings, file inventory), and deep-review lens checklists with required `lenses` evidence.
+- Added zero-stall recovery commands (`diagnose`, `continue`, `amend`), progress-aware extensions when `--advance` / `auto_diagnose` is enabled, `minor` review severity (one free fix pass) and `note` severity, `Review depth: light`, `Method: characterize`, and bounded `glob:` `Touches`.
+- Added `plan new` / `plan lint` (`bong_plan_cmd.py`), safe worktree-disjoint parallel attempts (`begin --parallel N` with 3-way merge and explicit `allow_worktree_parallel` keeping `isolation=0` honestly in `authority.db`), opt-in `finish --pr-summary`, `ci-snippet`, `gc [--confirm]`, and `status --usage`.
+- Added structured `Refusal.code` error codes, compiled-language missing-symbol `red` diagnostics, zero-test output detection for pytest/node:test/go/cargo, word-boundary `unchanged_cases` for non-Python tests, and diff hygiene checks.
+
+### Changed
+
+- Trimmed all six core `SKILL.md` files, `templates/principles.md`, `templates/AGENTS.md`, and `protocol.md` (moved detail into reference docs while preserving budgets and must-keep rules). Expanded the L1 small-fix cap to ≤ 20 lines of product code across ≤ 2 files (low risk, certain cause, no document conflict).
+- Compact `accept` preview omits the full `harness.models` catalog when remembered models exist (returning `model_count` + `models_note`). Single-ticket L2 plans skip duplicate final review on `--advance` or `risk == "small"`.
+- Extended `scripts/measure_tokens.py` with `static`, `turns`, `quadratic_coord_estimate`, and `l2_single` while keeping existing schema keys.
+
+### Fixed
+
+- Preserved full v10.2 backward compatibility: legacy `github_pending`/`github_repository` state keys, `GH_TIMEOUT`, `choices()["tracking"]["not_in_this_version"]`, `github_flush` alias, and `lint_plan(..., strict=True)`.
+- Fixed `ci-snippet` hyphenated subcommand dispatch in `bong_build.py` and surfaced friendly `Refusal` messages when `authority.db` rejects parallel capacity or unproved independence.
+- Fixed `missing_in_sources()` matching glob sources, closed file handles in `touches_inventory()`, skipped redundant merge `Verification` when only the ticket status file changed, and reused `attempt["integration"]` in `finish`.
+
+### Limits
+
+- Gitea (`gt`) and GitLab (`glab`) tracking and draft PR/MR delivery are verified with simulated CLIs only; live host qualification and Antigravity end-to-end builds remain untested. `begin --parallel N` uses separate Git worktrees and is not an OS sandbox.
+
 ## [10.2.0](https://github.com/Bongbetic/bong-skills/releases/tag/v10.2.0) - 2026-12-20
 
 ### Added

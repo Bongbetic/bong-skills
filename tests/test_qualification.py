@@ -36,7 +36,7 @@ class QualificationTests(unittest.TestCase):
             target = cls.root / name
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(q.ROOT / name, target)
-        for i in range(6):
+        for i in range(7):
             folder = cls.root / "skills" / f"fixture{i}"
             folder.mkdir(parents=True)
             (folder / "SKILL.md").write_text(f"fixture {i}")

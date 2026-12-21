@@ -166,7 +166,7 @@ def parse_review_depth_value(value: str) -> tuple[list[str], str]:
     'standard' names no lens. 'deep (security, data)' names those lenses; deep needs at least one known lens.
     """
     text = value.strip().strip("`").strip()
-    if text.lower() == "standard":
+    if text.lower() in ("standard", "light"):
         return [], ""
     if text.lower() == "deep":
         return [], f"Review depth deep names no lens; write {_DEPTH_FORMAT}"

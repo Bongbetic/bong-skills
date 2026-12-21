@@ -8,11 +8,11 @@
   <p>Step-by-step guardrails that help AI coding assistants plan clearly, build safely, and double-check their own work.</p>
 </div>
 
-**[Bong Skills v10.2.0](https://github.com/Bongbetic/bong-skills/releases/tag/v10.2.0)** · [Changelog](CHANGELOG.md)
+**[Bong Skills v10.3.0](https://github.com/Bongbetic/bong-skills/releases/tag/v10.3.0)** · [Changelog](CHANGELOG.md)
 
 Normally, when you ask an AI coding assistant to build something or fix a problem, it jumps straight into editing files—and sometimes breaks things that already worked, misunderstands what you wanted, or misses edge cases.
 
-**Bong Skills** fixes that by giving your AI assistant six structured playbooks (called **skills**). Together, they turn a single AI assistant into an organized workflow:
+**Bong Skills** fixes that by giving your AI assistant seven structured playbooks (called **skills**). Together, they turn a single AI assistant into an organized workflow:
 
 1. Check your existing notes and ask only the questions that actually matter.
 2. Agree on a clear, step-by-step plan with you *before* changing your project.
@@ -32,7 +32,7 @@ You always stay in the driver's seat. Nothing goes into your main project unless
 - **Git** (the standard tool for saving project history and tracking file changes)
 - **An AI coding assistant** (such as Claude Code, Codex, Copilot CLI, Antigravity, or `pi`)
 
-### Install all six skills
+### Install all seven skills
 
 Run this command in your terminal:
 
@@ -43,7 +43,7 @@ npx -y skills@latest add Bongbetic/bong-skills -g -s '*' -y
 What this command does:
 - `npx -y skills@latest add Bongbetic/bong-skills`: downloads the skill pack from GitHub using the [skills](https://skills.sh) installer.
 - `-g`: installs the skills into your personal user folder so every project on your computer can use them. **Nothing is added inside your project folders.**
-- `-s '*'`: installs all six skills together.
+- `-s '*'`: installs all seven skills together.
 - `-y`: automatically answers "yes" to installer prompts.
 
 ### Update to the latest version
@@ -62,14 +62,14 @@ npx -y skills@latest update -g -y
 
 If a new release ever adds brand-new skills, re-running the install command (`npx -y skills@latest add Bongbetic/bong-skills -g -s '*' -y`) will fetch everything cleanly.
 
-> **Upgrading from an older version (v9 or v10.0)?**  
-> Older versions stored a `.bong/runtime/`, `.bong/scripts/`, or `.bong/config.json` folder inside your project. Version 10.1.0 never reads, runs, or changes those old folders. Finish or cancel any old in-progress work using your old copy first, then start fresh with the new skills (you can delete the old `.bong` folder once no old session needs it).
+> **Upgrading from an older version (v9, v10.0, v10.1, or v10.2)?**  
+> Older v9/v10.0 versions stored a `.bong/runtime/`, `.bong/scripts/`, or `.bong/config.json` folder inside your project; v10.3 never reads, runs, or changes those old folders. Upgrading from v10.1 or v10.2 preserves your existing external project records and adds the seventh skill (`bong-release`) when you re-run `npx -y skills@latest add Bongbetic/bong-skills -g -s '*' -y`.
 
 ---
 
 ## What Each Skill Does
 
-Bong Skills includes six specialized skills. Each one handles a specific part of software work, and they hand off cleanly to one another.
+Bong Skills includes seven specialized skills. Each one handles a specific part of software work, and they hand off cleanly to one another.
 
 ### 1. `setup-bong-skills` — Project Check and Starter Notes
 
@@ -99,8 +99,8 @@ Sizes up what you asked for before touching anything, reads your project's exist
 **Key features:**
 - **Matches effort to task size:**
   - *Tiny wording or typo fix:* makes the fix and checks it right away—no formal plan needed.
-  - *Simple one-line bug:* finds the root cause, checks your project notes to confirm it isn't actually intended behavior, writes a check that proves the bug exists, fixes that one line, and runs all project checks (only saving a Git commit if you ask).
-  - *Bigger changes, multi-file fixes, or brand-new projects:* builds a structured plan saved in `docs/plans/`.
+  - *Small bug or fix (up to 20 lines of product code across up to 2 files, low risk, certain cause, no document conflict):* finds the cause, checks your project notes to confirm it isn't intended behavior, writes a failing test, applies the fix, and runs all project checks (only saving a Git commit if you ask).
+  - *Bigger changes, multi-file fixes, or brand-new projects:* scaffolds and lints a structured plan saved in `docs/plans/` (`bong_build.py plan new` / `bong_build.py plan lint`).
 - **Reads before asking:** reads your existing project notes, requirements, and past decisions first, only asking questions your notes don't already answer—and flags conflicting notes for *you* to resolve.
 - **Breaks work into small tasks ("tickets"):** each task lists the exact files it is allowed to change and a clear checklist ("acceptance criteria") of what "done" looks like, plus which checks must keep passing (`(keeps)`).
 - **Pre-build design check:** for plans with multiple tasks, a separate AI model reviews the plan for gaps or problems before you approve it.
@@ -147,7 +147,8 @@ Takes an approved plan and runs it task by task using the built-in helper script
 - **Automatic retry loop:** if a check or review fails, a fresh helper continues in that task's folder with the feedback (up to 3 tries before pausing to ask you).
 - **Main-folder safety snapshot:** before every step, Bong saves a snapshot of any unsaved work in your main folder and compares it afterward—stopping immediately if anything changed unexpectedly.
 - **Human-first pauses:** your one plan approval covers local building steps (branches, temporary folders, checks, and merging finished tasks into the plan's branch). Bong pauses to ask you only if the plan changes, once before uploading to GitHub, or before deleting data, spending money, using passwords/keys, or going outside the plan.
-- **Clean delivery & optional lessons:** runs a final whole-plan review, then delivers your work as a local branch or (with your permission) a draft pull request on GitHub. Afterward, it can offer to save a short lesson note if something helpful was learned.
+- **Zero-stall recovery & turn collapse:** when a ticket stalls, `bong_build.py diagnose`, `bong_build.py continue`, and `bong_build.py amend` let you inspect root cause, extend tries or switch worker model, or widen scope in the existing worktree without discarding work. Opt-in `--advance` collapses `green → review → merge` (and skips duplicate final review on 1-ticket L2 plans when `--advance` or `risk == "small"`), and `begin --parallel N` lets disjoint literal-`Touches` tickets run concurrently in separate worktrees (merged safely via 3-way merge without claiming an OS sandbox).
+- **Clean delivery & optional lessons:** runs a final whole-plan review, then delivers your work as a local branch or (with your permission) a draft pull/merge request on GitHub (`gh`), Gitea (`gt`), or GitLab (`glab`). Pass `--pr-summary` on `finish` to append an opt-in verification evidence table. `ci-snippet` prints a CI snippet and `gc` cleans stale refs/worktrees. Afterward, it can offer to save a short lesson note if something helpful was learned.
 
 **How it helps your workflow:**  
 You don't have to babysit every single file edit or check. Bong keeps the AI organized, prevents shortcuts, and hands you verified, ready-to-merge work.
@@ -198,6 +199,18 @@ Turns messy bug reports and scattered feature requests into clean, ready-to-buil
 
 ---
 
+### 7. `bong-release` — Staged Release Handoff
+
+**What it does:**  
+Handles opt-in release preparation and staged rollout handoffs after a readiness-checked plan reaches `RELEASE_READY`.
+
+**Key features:**
+- Keeps release instructions separate from everyday builds so plans that only need a branch or draft PR never load rollout guidance.
+- Uses `bong_build.py release <plan> --compact` to preview and record each separately approved operator step (staging, rehearsal, canary, promotion, monitoring, rollback).
+- Records receipts as `reported`; Bong never deploys automatically or infers production state from a merge or PR.
+
+---
+
 ## How a Typical Workflow Works
 
 Here is what using Bong Skills looks like from start to finish:
@@ -245,7 +258,7 @@ New plans use `bong_build.py accept --compact --require-readiness <plan>`. See t
 
 - **Before delivery**, the controller checks mapped integration cases before moving the last affected ticket. Required suites then run against the assembled commit. Failed, skipped, empty and incomplete reports block delivery. Performance compares matched workloads and repeated samples. Required builds must produce the same digest twice. Local check commands run with your permissions. Review their contents and the accuracy of their reports.
 - **Final review** requires reported evidence for risk and each applicable gate. The findings override is unavailable for readiness plans. A local branch or draft PR still requires a person to merge it.
-- **Release handoff** uses the [operator protocol](skills/bong-orchestrate/references/release.md). The controller retains the frozen artifact and a runbook in the project's private records. Use `bong_build.py release <plan> --compact` to inspect state. Each step requires separate explicit approval. Existing delivery tools perform the operation. A receipt records what the operator reported. Bong cannot prove that an external action ran or that monitoring is continuously active.
+- **Release handoff** uses the [operator protocol](skills/bong-release/SKILL.md) (schema in [schema.md](skills/bong-release/references/schema.md)). The controller retains the frozen artifact and a runbook in the project's private records. Use `bong_build.py release <plan> --compact` to inspect state. Each step requires separate explicit approval. Existing delivery tools perform the operation. A receipt records what the operator reported. Bong cannot prove that an external action ran or that monitoring is continuously active.
 - **Progress** moves through PLANNED, IMPLEMENTED, VERIFIED and REVIEWED. A reviewed, reproducible release can reach RELEASE_READY. Reported staging, rehearsal and canary precede DEPLOYED and PRODUCTION_VERIFIED. Failed receipts halt progress. A verified rollback receipt records ROLLED_BACK. A new revision requires fresh evidence. A missing or changed active branch reports STALE and blocks further work on that candidate.
 
 ### Candidate qualification
@@ -254,7 +267,7 @@ The release owner approved [v10.2.0](https://github.com/Bongbetic/bong-skills/re
 
 For future candidates, run `python3 scripts/qualification.py` to inspect the candidate against Git HEAD. A dirty package or changed qualification files prevent assessment. Follow the [evidence guide](tests/evals/qualification.md) to record an approved live token target before testing, install the exact local revision and verify its installed digest.
 
-The [rehearsal checklist](tests/evals/smoke.md) requires separate evidence for 35 cases, including the three upgrade paths, both delegation environments, each readiness gate and each rollout step. Each case needs automatic discovery and a redacted, candidate-bound observation file. Check the private index with `python3 scripts/qualification.py --plan /path/to/plan.json --results /path/to/results.json`. The checker verifies reported evidence and measured totals. A person still reviews the underlying actions and decides whether to release.
+The [rehearsal checklist](tests/evals/smoke.md) requires separate evidence for 41 cases, including the four upgrade paths, both delegation environments, each readiness gate and each rollout step. Each case needs automatic discovery and a redacted, candidate-bound observation file. Check the private index with `python3 scripts/qualification.py --plan /path/to/plan.json --results /path/to/results.json`. The checker verifies reported evidence and measured totals. A person still reviews the underlying actions and decides whether to release.
 
 ## What Bong cannot protect against
 
@@ -283,7 +296,7 @@ Bong Skills works with AI coding tools that support skills and running terminal 
 - **Skill discovery:** Claude Code found the skills automatically. Codex and Copilot CLI were told which folder held the skills. `pi` was started with only Bong Skills loaded. On 2026-12-17, three bug scenarios (a one-line bug, an intentional "bug" required by docs, and a two-file fix) passed in Claude Code, Codex, and Copilot CLI. When using `pi` with a small model, it opened the skill automatically in 4 out of 9 runs—so mention the skill name in your prompt when using a smaller model. *(Note: the four-tool mid-build requirement-change test ran just before the final wording edit to `bong-plan`.)*
 - **Fresh helper sessions:** Claude Code (`2.1.348`), Codex (`0.174.0`), Copilot CLI (`1.0.126`), and Antigravity (Desktop and `agy` CLI) use their built-in helper-agent (`subagent`) feature to start fresh workers and reviewers. `pi` (`1.7.0`) has no subagent tool, so it opens a fresh `pi` session instead. In Codex's restricted `workspace-write` mode, Codex blocks creating Git branches, temporary work folders, or files outside the project; Bong cleanly reports any blocked command so you can decide what to allow.
 - **GitHub issues & pull requests:** GitHub issue tracking was tested on 2026-12-16 (with scripted outage/edit tests and one live `pi` run). Opening a GitHub draft pull request was tested on 2026-12-16 in Copilot CLI on a private repository (and re-running reused the same pull request). Screen prototypes, empty projects, and GitHub tracking were verified on earlier builds of v10.1.0.
-- **What is still** **not tested**: Antigravity (Desktop and `agy` CLI are auto-detected, end-to-end builds **not tested**), other desktop apps (such as Codex IDE extension, ChatGPT desktop in Codex mode, Claude desktop Code tab, VS Code with Copilot, Copilot desktop app—note Claude desktop Cowork is not detected), macOS, `pytest` and `Jest` test runners, and Gitea or GitLab issue tracking. Any other AI tool can still follow the exact same `bong_build.py` steps manually.
+- **What is still** **not tested**: Antigravity (Desktop and `agy` CLI are auto-detected, end-to-end builds **not tested**), live Gitea (`gt` / `gitea-cli` v2.1+) and GitLab (`glab`) tracking/draft PR/MR calls (verified with simulated CLIs only; live host qualification pending), other desktop apps (such as Codex IDE extension, ChatGPT desktop in Codex mode, Claude desktop Code tab, VS Code with Copilot, Copilot desktop app—note Claude desktop Cowork is not detected), macOS, `pytest` and `Jest` test runners. Any other AI tool can still follow the exact same `bong_build.py` steps manually.
 
 ---
 
@@ -292,14 +305,14 @@ Bong Skills works with AI coding tools that support skills and running terminal 
 - **Compact output.** Planning and coordination use `--compact` to avoid repeating brief text. The controller checks the file against its recorded text and falls back to the inline brief when needed. Use `bong_build.py status --compact` for a summary, `bong_build.py status --ticket 1-T1` for one ticket or `bong_build.py status` for full history. Other commands also keep full output by default.
 - **Source references and diagnostics.** Optional ticket section references point to relevant lines in unchanged Markdown documents. All applicable requirements still bind. Failed attempts save local logs under the project's records directory in `failures/`. Logs can contain sensitive command output. Keep them private. See the [protocol](skills/setup-bong-skills/references/protocol.md) and [measurement guide](docs/plans/token-usage.md).
 - **Plans and tasks live in Git:** Your plan and task files are saved directly on the plan's own Git branch (`bong/spec-<n>`). The plan is the parent spec. Each generated ticket links back to it. These files are always the main record.
-- **Optional GitHub issue mirror:** If you accept a plan with `--tracking github`, Bong creates a parent spec issue and attaches each task as a GitHub sub-issue. It updates them with short comments and status labels. `sync` also repairs missing links for active mirrored plans, leaving tickets with a different parent in place and reporting a warning. Native links have been tested with a simulated GitHub CLI only. Bong never takes instructions from GitHub issues. If GitHub is temporarily unreachable, local building continues normally and you can catch up later with:
+- **Optional issue mirror (GitHub `gh`, Gitea `gt`, GitLab `glab`):** If you accept a plan with `--tracking github`, `--tracking gitea`, or `--tracking gitlab`, Bong creates a parent spec issue and mirrors each ticket with short comments and status labels. Gitea uses the official `gitea-cli` (`gt` v2.1+, Gitea 28+) with `--no-input` and explicit `-R OWNER/REPO`; GitLab uses `glab` with `GLAB_NO_PROMPT=1`. GitHub native sub-issues and Gitea/GitLab tracking and draft PR/MR delivery have been tested with simulated CLIs only. Bong never takes instructions from tracker issues. If the tracker is temporarily unreachable, local building continues normally and you can catch up later with:
 
 ```bash
 python3 <skills folder>/setup-bong-skills/scripts/bong_build.py sync
 ```
 
-- **Tracker limits:** Gitea and GitLab tracking are not in this version (though `bong-triage` can help sort and clean up issues in GitHub, Gitea, and GitLab).
-- **Delivery:** Finished work arrives either as a local Git branch for you to merge, or—after you approve pushing—as a draft pull request on GitHub.
+- **Tracker limits:** Other trackers (such as Jira or Linear) are not in this version. Live qualification against real Gitea and GitLab servers has not yet been run.
+- **Delivery:** Finished work arrives either as a local Git branch for you to merge, or—after you approve pushing—as a draft pull request on GitHub (`gh`), draft pull request on Gitea (`gt`), or draft merge request on GitLab (`glab`). Add `--pr-summary` on `finish` to include an opt-in verification summary table.
 
 Standard labels used for tasks and GitHub issue mirrors: `spec`, `ticket`, `prototype`, `needs-triage`, `needs-grilling`, `needs-human`, `ready-for-agent`, `in-progress`, `in-review`, `blocked`, `advisor-consulted`, `awaiting-merge`, `review-security`, `review-data`, `review-api`, `review-money`.
 

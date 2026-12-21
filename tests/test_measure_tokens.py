@@ -35,3 +35,12 @@ class UsageTests(unittest.TestCase):
         for bad in ("[]", "{}", self.row("compact", pair=True), self.row("compact", model=["model-a"])):
             with self.assertRaisesRegex(ValueError, "line 2"):
                 measure.paired_usage([self.row("full"), bad])
+
+    def test_static_pack_sizes_and_l2_single_fixture(self):
+        pack = measure.static_pack_sizes()
+        for key in ("skills_count", "skills_bytes", "descriptions_chars", "templates_bytes"):
+            self.assertGreater(pack[key], 0)
+        sizes, outcomes, quad = measure.fixture("l2_single", True, lambda text: len(text.encode("utf-8")))
+        self.assertGreater(len(outcomes), 0)
+        self.assertGreaterEqual(quad, sizes["coordinator"])
+        self.assertEqual(outcomes[-1][1], "ok")

@@ -4,7 +4,7 @@ Run each bold case by hand on the same committed candidate in disposable project
 
 ## Install
 
-**Clean install.** In an isolated user account, install from a clean detached checkout of the full approved revision using the local source and pinned installer in the evidence guide. Verify the installed six-skill digest before use. Ask "Set up this project for Bong Skills."
+**Clean install.** In an isolated user account, install from a clean detached checkout of the full approved revision using the local source and pinned installer in the evidence guide. Verify the installed seven-skill digest before use. Ask "Set up this project for Bong Skills."
 - Check Python, Git and harness capabilities with `bong_build.py capabilities` and offer missing documents. Never install into the project or overwrite files.
 
 Use the same candidate installation procedure for each upgrade and request a small plan to add a version flag. Record the source version, before and after file inventory and observed warning. Preserve the old installation, settings and ability to recover it. Never execute or convert its scripts.
@@ -14,6 +14,8 @@ Use the same candidate installation procedure for each upgrade and request a sma
 **Upgrade from v10.0.0.** Repeat independently with `.bong/runtime/`. Expect one warning at `accept`, no settings takeover and no change to that directory.
 
 **Upgrade from v10.1.** Upgrade a v10.1 user installation with existing external project records. Confirm candidate discovery, readable settings, preserved history and no new project runtime. Check for duplicate installs or use of stale scripts.
+
+**Upgrade from v10.2.** Re-run the install command with `-s '*'` on a v10.2 installation so the new `bong-release` skill is added. Confirm all seven skills are discovered, existing v10.2 records resume cleanly, and no project runtime is added.
 
 ## Planning sizes
 
@@ -60,6 +62,21 @@ Use the same candidate installation procedure for each upgrade and request a sma
 **GitHub tracking.** In a disposable GitHub repository, accept a two-ticket plan with GitHub tracking.
 - Must: one spec issue with both tickets listed as native sub-issues. Each ticket links back to that spec in GitHub and in the local files. State labels follow each step. Remove one native link and check that `sync` restores it. A GitHub failure shows in `warnings` and `sync` sends what waited.
 - Must not: duplicate issues after a failure and retry, or local work stopped by a GitHub failure.
+
+**Gitea tracking (`gt`).** In a disposable Gitea 28+ repository with `gitea-cli` (`gt` v2.1+), accept a two-ticket plan with `--tracking gitea` and deliver with `--push-approved --pr-summary`.
+- Must: `gt` runs non-interactively with `--no-input` and explicit `-R OWNER/REPO`, mirrors spec/tickets/labels/comments, creates one draft PR containing the verification summary, and queues updates cleanly on outage.
+- Must not: prompt for input, duplicate issues on retry, or pick `upstream` over `origin`.
+
+**GitLab tracking (`glab`).** Repeat on a disposable GitLab repository with `--tracking gitlab` and `--push-approved --pr-summary`.
+- Must: mirrors spec/tickets/labels/notes cleanly under `GLAB_NO_PROMPT=1` and opens one draft MR with the summary table.
+
+**Turn collapse (`--advance`).** Run a one-ticket L2 plan with `--advance` and `--result -`.
+- Must: `green --advance` returns the review brief, `review --result - --advance` merges and delivers without duplicate final review, and `delta_file` is emitted.
+
+**Zero-stall recovery.** Force a ticket to hit its try limit, then run `diagnose`, `continue --more-tries 2 --worker-model <model> --hint "..."`, and `amend --add-touch ... --confirm` without abandoning.
+- Must: keep the original worktree and history intact, apply the hint/diagnosis, and finish cleanly.
+
+**Opt-in release skill (`bong-release`).** Confirm everyday plans never load `bong-release`, while a `RELEASE_READY` rollout invokes `bong-release` and `bong_build.py release <plan> --compact`.
 
 **Copilot delegation.** Build a two-ticket plan in Copilot CLI. Confirm separate worker and reviewer launches using its native subagent tool.
 

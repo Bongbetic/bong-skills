@@ -64,38 +64,88 @@ def _copilot_models(text: str) -> list[dict[str, Any]]:
 HARNESSES: dict[str, dict[str, Any]] = {
     "claude-code": {
         "markers": ("CLAUDECODE",), "processes": ("claude",), "binary": "claude", "list": None,
-        "aliases": ("fable", "opus", "sonnet", "haiku"),
+        "aliases": ("fable", "opus", "sonnet", "haiku"), "resumable": True,
         "current": (None, "CLAUDE_EFFORT"), "surface": "CLAUDE_CODE_ENTRYPOINT",
         "delegate": "Agent tool with its model parameter",
     },
     "codex": {
         "markers": ("CODEX_THREAD_ID", "CODEX_SESSION_ID"), "processes": ("codex",), "binary": "codex",
-        "hides_parents": True, "list": (("debug", "models"), _codex_models),
+        "hides_parents": True, "list": (("debug", "models"), _codex_models), "resumable": True,
         "current": (None, None),
         "delegate": "spawn_agent tool with its model parameter",
     },
     "copilot": {
         "markers": ("COPILOT_CLI", "COPILOT_AGENT_SESSION_ID"), "processes": ("copilot",), "binary": "copilot",
-        "weak": (("AI_AGENT", "github_copilot_"), ("COPILOT_AGENT", "1")),
+        "weak": (("AI_AGENT", "github_copilot_"), ("COPILOT_AGENT", "1")), "resumable": True,
         "list": (("help", "config"), _copilot_models),
         "current": (None, None),
         "delegate": "task tool, or runSubagent in VS Code, with its model parameter",
     },
     "pi": {
         "markers": ("PI_CODING_AGENT",), "processes": ("pi",), "binary": "pi",
-        "list": (("--list-models",), _pi_models),
+        "list": (("--list-models",), _pi_models), "resumable": False,
         "current": ("PI_MODEL", "PI_REASONING_LEVEL"), "provider": "PI_PROVIDER",
         "delegate": None,  # no built-in subagent tool; start a fresh pi session instead
     },
     "antigravity": {
         "markers": ("ANTIGRAVITY_CONVERSATION_ID",),
         "processes": ("agy", "antigravity", "Antigravity", "language_server"), "binary": "agy",
-        "weak": (("ANTIGRAVITY_AGENT", "1"),), "list": None,
+        "weak": (("ANTIGRAVITY_AGENT", "1"),), "list": None, "resumable": True,
         "aliases": ("inherit", "pro", "flash", "flash_lite"),
         "current": (None, None),
         "delegate": "invoke_subagent tool with its Model parameter",
     },
 }
+
+
+def _records_base() -> Path:
+    base = os.environ.get("BONG_BUILD_HOME")
+    if base:
+        return Path(base)
+    if os.name == "posix" and os.uname().sysname == "Darwin":
+        return Path.home() / "Library" / "Application Support" / "bong"
+    return Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share") / "bong"
+
+
+def load_custom_harnesses(base: Path | None = None) -> dict[str, dict[str, Any]]:
+    """Load optional user-defined harnesses from <records_base>/harnesses.json (never overrides built-ins)."""
+    path = (base if base is not None else _records_base()) / "harnesses.json"
+    if not path.is_file():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    custom: dict[str, dict[str, Any]] = {}
+    for name, spec in raw.items():
+        if not isinstance(name, str) or name in HARNESSES or not isinstance(spec, dict):
+            continue
+        markers = spec.get("markers")
+        if not isinstance(markers, list) or not markers or not all(isinstance(m, str) and m for m in markers):
+            continue
+        processes = spec.get("processes") if isinstance(spec.get("processes"), list) else []
+        aliases = spec.get("aliases") if isinstance(spec.get("aliases"), list) else []
+        custom[name] = {
+            "markers": tuple(markers),
+            "processes": tuple(p for p in processes if isinstance(p, str) and p),
+            "binary": spec.get("binary") if isinstance(spec.get("binary"), str) else name,
+            "list": None,
+            "aliases": tuple(a for a in aliases if isinstance(a, str) and a),
+            "resumable": bool(spec.get("resumable", False)),
+            "current": (None, None),
+            "delegate": spec.get("delegate") if isinstance(spec.get("delegate"), str) else None,
+        }
+    return custom
+
+
+def all_harnesses() -> dict[str, dict[str, Any]]:
+    return {**HARNESSES, **load_custom_harnesses()}
+
+
+def is_resumable(name: str | None) -> bool:
+    return bool(all_harnesses().get(name or "", {}).get("resumable", False))
 
 
 def ancestors() -> list[str]:
@@ -129,17 +179,18 @@ def ancestors() -> list[str]:
 
 def detect(env: Mapping[str, str], parents: list[str], chosen: str | None = None) -> dict[str, Any]:
     """Name the innermost harness, or report that the session must say which it is."""
+    registry = all_harnesses()
     if chosen is not None:
-        if chosen not in HARNESSES:
-            raise ValueError(f"unknown harness {chosen!r}; known: {', '.join(HARNESSES)}")
+        if chosen not in registry:
+            raise ValueError(f"unknown harness {chosen!r}; known: {', '.join(registry)}")
         seen = detect(env, parents)["harness"]
         conflict = {"conflict": seen} if seen not in (None, chosen) else {}
         return {"harness": chosen, "basis": "chosen", **conflict}
-    marked = [name for name, item in HARNESSES.items() if any(env.get(key) for key in item["markers"])]
+    marked = [name for name, item in registry.items() if any(env.get(key) for key in item["markers"])]
     if len(marked) == 1:
         return {"harness": marked[0], "basis": "marker"}
     if not marked:
-        weak = [name for name, item in HARNESSES.items()
+        weak = [name for name, item in registry.items()
                 if any(env.get(key, "").startswith(prefix) for key, prefix in item.get("weak", ()))]
         if len(weak) == 1:
             return {"harness": weak[0], "basis": "weak-marker"}
@@ -147,9 +198,9 @@ def detect(env: Mapping[str, str], parents: list[str], chosen: str | None = None
     # A harness started inside another inherits its markers. The nearest process decides.
     for parent in parents:
         for name in marked:
-            if parent in HARNESSES[name]["processes"]:
+            if parent in registry[name]["processes"]:
                 return {"harness": name, "basis": "process", "candidates": marked}
-    hidden = [name for name in marked if HARNESSES[name].get("hides_parents")]
+    hidden = [name for name in marked if registry[name].get("hides_parents")]
     if len(hidden) == 1:
         return {"harness": hidden[0], "basis": "hidden-parents", "candidates": marked}
     return {"harness": None, "basis": "ambiguous", "candidates": marked}
@@ -163,7 +214,7 @@ def _run(argv: list[str]) -> str:
 
 def models(name: str, env: Mapping[str, str], run: Callable[[list[str]], str] = _run) -> dict[str, Any]:
     """Models the harness itself reports. Listed does not mean the account can use it."""
-    item = HARNESSES[name]
+    item = all_harnesses()[name]
     model_key, effort_key = item["current"]
     current = env.get(model_key) if model_key else None
     if current and item.get("provider") and env.get(item["provider"]):
@@ -184,18 +235,20 @@ def models(name: str, env: Mapping[str, str], run: Callable[[list[str]], str] = 
 
 def surface(name: str, env: Mapping[str, str]) -> str:
     """The app or CLI the harness names for itself. Most harnesses do not say, so this is often unknown."""
-    key = HARNESSES[name].get("surface")
+    key = all_harnesses()[name].get("surface")
     return (env.get(key) if key else None) or "unknown"
 
 
 def capabilities(chosen: str | None = None) -> dict[str, Any]:
+    registry = all_harnesses()
     found = detect(os.environ, ancestors(), chosen)
     name = found["harness"]
     if name is None:
-        return {"status": "unknown", **found, "known": list(HARNESSES),
+        return {"status": "unknown", **found, "known": list(registry),
                 "next_action": "Pass --harness with the harness running this session, or continue by manual handoff."}
     if "conflict" in found:
         return {"status": "conflict", **found,
                 "next_action": "The chosen harness differs from the detected one. Confirm with the user. Never mix harnesses."}
     return {"status": "ok", **found, "surface": surface(name, os.environ),
-            "delegate": HARNESSES[name]["delegate"], **models(name, os.environ)}
+            "resumable": bool(registry[name].get("resumable", False)),
+            "delegate": registry[name]["delegate"], **models(name, os.environ)}

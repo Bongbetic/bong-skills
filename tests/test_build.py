@@ -726,8 +726,8 @@ class BuildTests(unittest.TestCase):
                 self.assertIn(problem, self.accept(verification)["error"])
         outside = PLAN.format(verification=CHECK).replace("Blocked by: none", "Blocked by: #9")
         self.assertIn("blocked only by tickets of this plan", self.accept(text=outside)["error"])
-        glob = PLAN.format(verification=CHECK).replace("literal:tests/test_calc.py", "glob:tests/**")
-        self.assertIn("literal:", self.accept(text=glob)["error"])
+        glob = PLAN.format(verification=CHECK).replace("literal:tests/test_calc.py", "glob:**")
+        self.assertIn("too broad", self.accept(text=glob)["error"])
         plan = self.repo / "docs" / "plans" / "sub.md"
         self.assertIn("revision", self.run_cmd("accept", str(plan), "--revision", "0" * 64, "--worker-model", "a",
                                                "--reviewer-model", "b")["error"])
@@ -748,7 +748,7 @@ class BuildTests(unittest.TestCase):
                 (("## Tickets", "## Sources\n- docs/SRS.md | current (v1.2)\n\n## Tickets"), "A Sources line"),
                 (("## Tickets", "## Sources\n- docs/missing.md | current\n\n## Tickets"), "does not exist"),
                 (("- Blocked by: none", "- Blocked by: none\n- Parent: #4"), "Parent line"),
-                (("literal:tests/test_calc.py", "glob:tests/**"), "literal:"),
+                (("literal:tests/test_calc.py", "glob:**"), "too broad"),
                 (("Verification: " + CHECK, "Verification: no-such-tool-xyz run"), "not installed"),
                 (("Verification: " + CHECK, "Verification: " + CHECK + " && echo done"), "shell operators"),
                 (("## Tickets", "Setup: pip install -e . && echo ok\n\n## Tickets"), "Setup line"),
@@ -1040,7 +1040,8 @@ class BuildTests(unittest.TestCase):
         self.to_green()
         self.pass_review("1-T1")
         tip = git(self.repo, "rev-parse", "bong/spec-1")
-        with mock.patch.object(bong_build, "run_check", return_value={"exit": 1, "passed": False, "tail": "boom"}):
+        with mock.patch.object(bong_build, "changed", return_value=["src/calc.py"]), \
+                mock.patch.object(bong_build, "run_check", return_value={"exit": 1, "passed": False, "tail": "boom"}):
             self.assertEqual(self.run_cmd("merge", "1-T1")["status"], "failed")
         self.assertEqual(git(self.repo, "rev-parse", "bong/spec-1"), tip)
         self.assertEqual(self.attempt()["stage"], "passed")
@@ -1142,7 +1143,7 @@ class BuildTests(unittest.TestCase):
         self.refused("accept", str(plan), "--revision", revision, "--worker-model", "a", "--reviewer-model", "b",
                      "--tracking", "github", "--delivery", "branch", contains="GitHub issues cannot be used")
         self.refused("accept", str(plan), "--revision", revision, "--worker-model", "a", "--reviewer-model", "b",
-                     "--tracking", "gitlab", "--delivery", "branch", contains="not in this version")
+                     "--tracking", "gitlab", "--delivery", "branch", contains="GitLab issues cannot be used")
         self.assertEqual(self.accept()["status"], "ok")
         preview = self.ok("accept", str(plan))
         self.assertEqual(preview["remembered"], {"worker": "small", "reviewer": "large", "tracking": "local",
@@ -1608,7 +1609,8 @@ class BuildTests(unittest.TestCase):
                           "not instructions"):
                 self.assertIn(words, brief)
             self.assertEqual("Block a result that contradicts one" in brief, reviewer)
-            self.assertEqual("one example of your own" in brief and "ahead of UTC and one behind" in brief, reviewer)
+            self.assertEqual("one example of your own" in brief, reviewer)
+            self.assertNotIn("ahead of UTC and one behind", brief)  # Non-date ticket omits timezone check.
         check(self.ok("begin", "1-T1")["brief"], self.wt(), False)
         self.write("tests/test_calc.py", TEST)
         check(self.ok("red", "1-T1")["brief"], self.wt(), False)
@@ -1627,7 +1629,7 @@ class BuildTests(unittest.TestCase):
         check(final["brief"], final["brief"].split("Work only in ", 1)[1].split(",", 1)[0], True)
 
     def test_the_plan_example_in_bong_plan_is_accepted_as_is(self) -> None:
-        skill = (Path(bong_build.__file__).parents[2] / "bong-plan" / "SKILL.md").read_text()
+        skill = (Path(bong_build.__file__).parents[2] / "bong-plan" / "references" / "plan-format.md").read_text()
         example = skill.split("```markdown\n", 1)[1].split("```", 1)[0]
         (self.repo / "docs").mkdir()
         (self.repo / "docs" / "prd.md").write_text("# PRD\n")

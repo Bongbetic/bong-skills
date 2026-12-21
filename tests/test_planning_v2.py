@@ -99,10 +99,10 @@ class MoreCoverage(unittest.TestCase):
     def test_workflow_safeguards_remain_present(self):
         skill = (helpers.REPO_ROOT / 'skills/bong-plan/SKILL.md').read_text().lower()
         reference = (helpers.REPO_ROOT / 'skills/bong-plan/references/interview.md').read_text().lower()
-        for text in ('do it and check it', 'a one-ticket plan', 'one line of product code in total', 'references/interview.md'):
+        for text in ('edit, check it with a diff', '1-ticket plan', '≤ 20 lines of product code', 'references/interview.md'):
             self.assertIn(text, skill)
         for text in ('use this only for complex or risky work', 'never treat silence as approval',
                      'asking the user to confirm the decisions and the plan'):
             self.assertIn(text, reference)
         for domain in bong_tracker.PLAN_DOMAINS:
-            self.assertIn(f'**{domain}:**', reference)
+            self.assertRegex(reference, rf"\*\*{domain}(?::\*\*|\*\* `\[[^`]+\]`:)")

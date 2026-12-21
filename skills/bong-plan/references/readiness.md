@@ -43,4 +43,4 @@ Return `{"environment":"runner-2","workload":"search-v1","metrics":{"p95":[110,1
 
 ## Release
 
-For deployable artifacts also read `skills/bong-orchestrate/references/release.md`. Resolve operations against existing documents, including migration, recovery, alerts, ownership and maintenance. Use tickets to create or update missing documentation with approval. The controller writes a separate runbook in its records.
+For deployable artifacts also read the sibling `bong-release` skill (`bong-release/references/schema.md`). Resolve operations against existing documents, including migration, recovery, alerts, ownership and maintenance. Use tickets to create or update missing documentation with approval. The controller writes a separate runbook in its records.

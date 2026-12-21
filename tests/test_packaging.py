@@ -28,7 +28,8 @@ class PackageTests(unittest.TestCase):
         self.assertIn(".bong/runtime/", read(REPO_ROOT / ".gitignore").splitlines())
         setup = read(SKILLS / "setup-bong-skills" / "SKILL.md")
         self.assertIn("needs no installation in the project", setup)
-        self.assertIn("left untouched and not run", setup)
+        self.assertIn("leave it untouched", setup)
+        self.assertIn("leave it untouched", read(SKILLS / "setup-bong-skills" / "references" / "legacy.md").lower())
 
     def test_the_controller_is_the_one_public_command_and_the_readme_names_it(self) -> None:
         self.assertEqual(set(check_skill.SCRIPT_MODULES), {"bong_build.py"})
@@ -39,7 +40,7 @@ class PackageTests(unittest.TestCase):
         self.assertIn("bong_build.py", readme)
         for phrase in ("npx -y skills@latest add Bongbetic/bong-skills -g -s '*' -y", "## What Bong cannot protect against",
                        "Bong is not a sandbox", "A person merges", "**not tested**",
-                       "Gitea and GitLab tracking are not in this version"):
+                       "Other trackers (such as Jira or Linear) are not in this version"):
             self.assertIn(phrase, readme)
 
     def test_documented_calls_and_references_are_valid(self) -> None:
@@ -63,7 +64,7 @@ class PackageTests(unittest.TestCase):
         path = SKILLS / "bong-orchestrate" / "SKILL.md"
         source = read(path)
         for original, replacement, expected in (
-            ("Never write tests, code or reviews yourself", "Write tests yourself", "must-keep"),
+            ("Never write tests, code, or reviews yourself", "Write tests yourself", "must-keep"),
             ("A person merges", "The agent merges", "must-keep"),
             ("your harness's own subagent tool", "the spawn_agent tool", "forbidden"),
             ("`setup-bong-skills/scripts` folder beside this skill's folder", "scripts folder", "scripts"),
@@ -86,15 +87,16 @@ class PackageTests(unittest.TestCase):
         self.assertIn("GNU GENERAL PUBLIC LICENSE", read(REPO_ROOT / "LICENSE"))
 
     def test_plan_syntax_has_distinct_condition_and_requirement_ids(self) -> None:
-        source = read(SKILLS / "bong-plan" / "SKILL.md")
+        source = read(SKILLS / "bong-plan" / "references" / "plan-format.md")
         self.assertRegex(source, r"(?m)^- \[ \] AC-1: ")
         self.assertIn("literal:src/calc.mjs", source)
-        self.assertNotIn("glob:", source)
+        self.assertIn("literal:src/calc.mjs", read(SKILLS / "bong-plan" / "SKILL.md"))
 
 
 class ExistingPackagingCoverage(unittest.TestCase):
-    def test_frontmatter_and_all_six_skill_names(self) -> None:
-        expected = {"setup-bong-skills", "bong-plan", "bong-prototype", "bong-triage", "bong-orchestrate", "bong-review"}
+    def test_frontmatter_and_all_seven_skill_names(self) -> None:
+        expected = {"setup-bong-skills", "bong-plan", "bong-prototype", "bong-triage",
+                    "bong-orchestrate", "bong-review", "bong-release"}
         self.assertEqual({path.parent.name for path in SKILL_FILES}, expected)
         for path in SKILL_FILES:
             with self.subTest(skill=path.parent.name):

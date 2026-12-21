@@ -17,7 +17,7 @@ else:
 ROOT = Path(__file__).resolve().parents[1]
 PROTOCOL = ("tests/evals/smoke.md", "tests/evals/qualification.md", "docs/plans/token-usage.md",
             "scripts/qualification.py", "scripts/measure_tokens.py")
-INSTALL = {"Clean install", "Upgrade from v9", "Upgrade from v10.0.0", "Upgrade from v10.1"}
+INSTALL = {"Clean install", "Upgrade from v9", "Upgrade from v10.0.0", "Upgrade from v10.1", "Upgrade from v10.2"}
 HARNESSES = {"Copilot delegation": {"copilot", "copilot cli", "github copilot", "github copilot cli"},
              "pi delegation": {"pi"}}
 COMPACT = "Compact output and recovery"
@@ -90,7 +90,7 @@ def inventory(root=ROOT):
     revision = git(root, "rev-parse", "--verify", "HEAD^{commit}").decode().strip()
     files = package_files(root / "skills")
     names = sorted(Path(k).parent.name for k in files if k.count("/") == 1 and k.endswith("/SKILL.md"))
-    require(len(names) == 6, "expected all six skills")
+    require(len(names) == 7, "expected all seven skills")
     docs = {name: (root / name).read_bytes() for name in PROTOCOL}
     cases = re.findall(r"^\*\*(.+?)\.\*\*", docs[PROTOCOL[0]].decode(), re.M)
     require(len(cases) == len(set(cases)) and INSTALL | set(HARNESSES) | {COMPACT} <= set(cases),

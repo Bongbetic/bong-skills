@@ -48,7 +48,7 @@ Use the exact case titles from the inventory. Save each redacted observation as 
 }
 ```
 
-Include installed_package for clean install and all three upgrades. For the delegation cases record Copilot CLI and pi separately. Only automatic discovery under normal conditions qualifies. Explicit invocation and loading only selected skills are diagnostic runs. Retain those notes separately. Preserve failures and stop for human review. Never omit a failure to obtain a pass.
+Include installed_package for clean install and all four upgrades. For the delegation cases record Copilot CLI and pi separately. Only automatic discovery under normal conditions qualifies. Explicit invocation and loading only selected skills are diagnostic runs. Retain those notes separately. Preserve failures and stop for human review. Never omit a failure to obtain a pass.
 
 ## Live token comparison
 

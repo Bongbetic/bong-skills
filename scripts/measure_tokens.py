@@ -46,6 +46,28 @@ def paired_usage(lines):
     return result
 
 
+def static_pack_sizes():
+    """Measure UTF-8 byte sizes of SKILL.md bodies, descriptions, and templates."""
+    skills = sorted((ROOT / "skills").glob("*/SKILL.md"))
+    templates = sorted((ROOT / "skills" / "setup-bong-skills" / "templates").glob("*.md"))
+    descs = 0
+    for path in skills:
+        text = path.read_text(encoding="utf-8")
+        if text.startswith("---\n"):
+            end = text.find("\n---", 4)
+            if end != -1:
+                for line in text[4:end].splitlines():
+                    if line.startswith("description:"):
+                        descs += len(line.split(":", 1)[1].strip().strip("\"'"))
+                        break
+    return {
+        "skills_count": len(skills),
+        "skills_bytes": sum(p.stat().st_size for p in skills),
+        "descriptions_chars": descs,
+        "templates_bytes": sum(p.stat().st_size for p in templates),
+    }
+
+
 def fixture(scenario, compact, count):
     sys.path.insert(0, str(ROOT / "tests"))
     try:
@@ -58,15 +80,21 @@ def fixture(scenario, compact, count):
     outcomes = []
     original = case.run_cmd
     seen = set()
+    cumulative_coord = 0
+    quadratic_coord = 0
 
     def measure(command, *args, **kwargs):
+        nonlocal cumulative_coord, quadratic_coord
         out = original(command, *(("--compact",) if compact else ()), *args, **kwargs)
         tries = out.get("tries") if command != "status" else None
         outcomes.append((command, out["status"], tries, bool(out.get("warnings")), out.get("ready"),
                          out.get("readiness"), out.get("delivered"), out.get("findings"),
                          out.get("review", {}).get("findings"), out.get("labels")))
         options = {"separators": (",", ":")} if compact else {"indent": 1}
-        sizes["coordinator"] += count(json.dumps(out, ensure_ascii=False, **options))
+        turn_size = count(json.dumps(out, ensure_ascii=False, **options))
+        sizes["coordinator"] += turn_size
+        cumulative_coord += turn_size
+        quadratic_coord += cumulative_coord
         path = out.get("brief_file")
         if path and path not in seen:
             seen.add(path)
@@ -79,6 +107,12 @@ def fixture(scenario, compact, count):
         case.run_cmd = measure
         if scenario == "success":
             case.test_github_issues_copy_the_plan_and_follow_each_ticket()
+        elif scenario == "l2_single":
+            case.accept()
+            case.build("1-T1", {"tests/test_calc.py": TEST}, {"src/calc.py": GOOD})
+            review = case.ok("finish", "1")
+            answer = Path(case.answer_file("pass", review["commit"]))
+            case.ok("finish", "1", "--result", str(answer))
         elif scenario == "readiness":
             case.commit_doc("driver.py", DRIVER)
             profile = config()
@@ -105,21 +139,23 @@ def fixture(scenario, compact, count):
             for i in range(3):
                 case.write("src/calc.py", BAD + f"\n# try {i}\n")
                 case.assertEqual(case.run_cmd("green", "1-T1")["status"], "stopped" if i == 2 else "failed")
-        return sizes, outcomes
+        return sizes, outcomes, quadratic_coord
     finally:
         case.doCleanups()
 
 
 def benchmark(count):
     rows = []
-    for scenario in ("success", "interrupted", "failed", "readiness"):
-        full, before = fixture(scenario, False, count)
-        compact, after = fixture(scenario, True, count)
+    for scenario in ("success", "l2_single", "interrupted", "failed", "readiness"):
+        full, before, quad_full = fixture(scenario, False, count)
+        compact, after, quad_compact = fixture(scenario, True, count)
         if scenario in ("success", "readiness") and compact["coordinator"] > 0.55 * full["coordinator"]:
             raise ValueError(f"Compact response budget exceeded for {scenario}")
         if before != after:
             raise ValueError(f"Different controller outcomes for {scenario}")
-        rows.append({"scenario": scenario, "commands": len(before), "full": full, "compact": compact,
+        rows.append({"scenario": scenario, "commands": len(before), "turns": len(before),
+                     "full": full, "compact": compact,
+                     "quadratic_coord_estimate": {"full": quad_full, "compact": quad_compact},
                      "coordinator_reduction_percent": round(100 * (1 - compact["coordinator"] / full["coordinator"]), 1)})
     return rows
 
@@ -138,7 +174,8 @@ def main():
         encode = tiktoken.get_encoding("o200k_base").encode_ordinary
     else:
         encode = str.encode
-    return {"unit": "o200k_base" if args.tokens else "bytes", "samples": benchmark(lambda text: len(encode(text)))}
+    return {"unit": "o200k_base" if args.tokens else "bytes", "static": static_pack_sizes(),
+            "samples": benchmark(lambda text: len(encode(text)))}
 
 
 if __name__ == "__main__":

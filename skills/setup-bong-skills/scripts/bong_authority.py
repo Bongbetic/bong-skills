@@ -1172,7 +1172,7 @@ class Authority:
     def reserve(self, project_id, parent, assignment, attempt_key, owner_generation, fingerprint,
                 checkout, base, phase, permitted_actions, *, selectors, resource_groups,
                 user_capacity, host_capacity, isolation_verified, resources_complete, decision_snapshot, work_grant_id,
-                host_request_digest=None):
+                host_request_digest=None, allow_worktree_parallel: bool = False):
         """Reserve after a current decision; unknown overlap is conservatively serial."""
         self._project(project_id)
         _require_texts(parent, assignment, attempt_key, fingerprint, checkout, base, phase)
@@ -1248,8 +1248,9 @@ class Authority:
                 raise AuthorityError("capacity is exhausted")
             for row in active:
                 other_paths, other_uncertain = _reservation_paths(json.loads(row["selectors"]))
-                if (row["assignment"] == assignment or os.path.normcase(str(Path(row["checkout"]).resolve())).casefold() == os.path.normcase(str(Path(checkout).resolve())).casefold() or not isolation_verified
-                        or not row["isolation"] or not resources_complete or not row["resources_complete"]
+                if (row["assignment"] == assignment or os.path.normcase(str(Path(row["checkout"]).resolve())).casefold() == os.path.normcase(str(Path(checkout).resolve())).casefold()
+                        or (not allow_worktree_parallel and (not isolation_verified or not row["isolation"]))
+                        or not resources_complete or not row["resources_complete"]
                         or uncertain or other_uncertain or {p.casefold() for p in literals} & {p.casefold() for p in other_paths} or groups & set(json.loads(row["groups_json"]))):
                     raise AuthorityError("reservation conflicts or independence is unproved")
             db.execute("INSERT INTO attempts VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (

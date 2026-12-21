@@ -201,21 +201,51 @@ def run_unittest(folder: Path, checkout: Path, tests: list, capture=None) -> dic
     return {"crash": None, "results": results, "exit": proc.returncode}
 
 
+def _source_matches(sources: list, rel: str) -> bool:
+    import bong_contract
+    for s in sources:
+        clean = s.removeprefix("literal:").removeprefix("glob:")
+        if any(ch in clean for ch in ("*", "?", "[")):
+            try:
+                if bong_contract.selector_matches("glob:" + clean, rel):
+                    return True
+            except ValueError:
+                continue
+        elif clean == rel:
+            return True
+    return False
+
+
 def missing_in_sources(item: dict, sources: list, checkout: Path) -> bool:
     found = item.get("missing")
-    if not found:  # Another runner: a clear missing-name text that names a new approved source file.
+    if not found:  # Another runner: clear missing-name/symbol text naming an approved source file (new OR existing).
         text = f"{item.get('type') or ''}: {item.get('message') or ''}\n{item.get('text') or ''}"
-        return bool(MISSING.search(text)) and any(
-            re.search(re.escape(name) + r"(?![\w/])", text) for s in sources if not (checkout / s).exists()
-            for stem in [s.rsplit(".", 1)[0] if "." in s.rsplit("/", 1)[-1] else s] for name in (s, stem, stem.replace("/", ".")))
+        is_compiled = bool(COMPILED_MISSING.search(text))
+        is_missing = bool(MISSING.search(text))
+        if not (is_missing or is_compiled):
+            return False
+        if item.get("compiled_missing"):
+            return True
+        return any(
+            re.search(re.escape(name) + r"(?![\w/])", text) for s in sources
+            if is_compiled or not (checkout / s).exists()
+            for stem in [s.rsplit(".", 1)[0] if "." in s.rsplit("/", 1)[-1] else s]
+            for name in (s, stem, stem.replace("/", "."))
+        )
     if found["kind"] == "module":
         name = found.get("name") or ""
+        if not name:
+            return False
         dotted = [s[:-3].replace("/", ".") for s in sources if s.endswith(".py") and not (checkout / s).exists()]
-        return bool(name) and any(d == name or d.endswith("." + name) or d.startswith(name + ".") for d in dotted)
+        if any(d == name or d.endswith("." + name) or d.startswith(name + ".") for d in dotted):
+            return True
+        mod_rel = name.replace(".", "/") + ".py"
+        return _source_matches(sources, mod_rel) and not (checkout / mod_rel).exists()
     path = found.get("file")
     if not path:
         return False
-    return os.path.relpath(os.path.realpath(path), os.path.realpath(checkout)).replace(os.sep, "/") in sources
+    rel = os.path.relpath(os.path.realpath(path), os.path.realpath(checkout)).replace(os.sep, "/")
+    return _source_matches(sources, rel)
 
 
 def judge_red(run: dict, sources: list, checkout: Path, confirmed: bool = False) -> dict:
@@ -223,7 +253,8 @@ def judge_red(run: dict, sources: list, checkout: Path, confirmed: bool = False)
 
     Skips, zero tests, all tests passing and a run without a result can never be confirmed."""
     if run["crash"]:
-        return {"valid": False, "problem": "crash", "detail": run["crash"]}
+        return {"valid": False, "problem": "crash", "detail": run["crash"],
+                **({"confirmable": True} if run.get("confirmable") else {})}
     results = run["results"]
     if not results:
         return {"valid": False, "problem": "zero tests", "detail": "the test files contain no tests"}
@@ -240,7 +271,9 @@ def judge_red(run: dict, sources: list, checkout: Path, confirmed: bool = False)
     if not failing:
         return {"valid": False, "problem": "already passing", "detail": "every test passed before any source change"}
     kind = ("failure confirmed by the user" if any(item.get("confirmed") for item in failing) else "assertion"
-            if any(item["outcome"] == "fail" for item in failing) else "missing name in approved source")
+            if any(item["outcome"] == "fail" for item in failing)
+            else "missing symbol in approved source" if any(item.get("compiled_missing") for item in failing)
+            else "missing name in approved source")
     return {"valid": True, "kind": kind, "failing": [item["test"] for item in failing],
             "reason": f"{failing[0]['type']}: {failing[0]['message']}"[:1000], "detail": failing[0].get("text")}
 
@@ -279,10 +312,48 @@ def run_check(checkout: Path, line: str, capture=None) -> dict:
         return {"exit": None, "passed": False, "tail": str(exc)}
     output = proc.stdout + proc.stderr
     tail = "\n".join(output.splitlines()[-30:])
-    empty = proc.returncode == 0 and unittest_ran_nothing(output)
-    if empty:  # Before Python 3.12, unittest exits 0 after running no test.
+    empty = proc.returncode == 0 and (unittest_ran_nothing(output) or runner_ran_nothing(output))
+    if empty:  # Some runners exit 0 after running no tests or skipping every test.
         tail = f"{tail}\n{empty}"
     return {"exit": proc.returncode, "passed": proc.returncode == 0 and not empty, "tail": tail}
+
+
+def runner_ran_nothing(output: str) -> str | None:
+    """Detect zero-test or all-skipped summaries from pytest, node:test, vitest/jest, go test, and cargo test."""
+    if re.search(r"(?im)^collected 0 items\b|^no tests ran\b", output):
+        return "Test runner ran 0 tests. A run without tests never counts as a pass."
+    pytest_m = re.search(r"(?im)^=+\s*(\d+)\s+skipped\b(?![^=]*\bpassed\b)", output)
+    if pytest_m and int(pytest_m.group(1)) > 0:
+        return "pytest skipped every test. A run where every test was skipped never counts as a pass."
+    node_m = re.search(r"(?m)^(?:#|ℹ)\s*tests\s+(\d+)\b", output)
+    if node_m and int(node_m.group(1)) == 0:
+        return "node:test ran 0 tests. A run without tests never counts as a pass."
+    go_matches = re.findall(r"(?m)^\[no test files\]|^\?   \S+\s+\[no test files\]", output)
+    if go_matches and not re.search(r"(?m)^ok\s+", output):
+        return "go test found no test files. A run without tests never counts as a pass."
+    cargo_m = re.findall(r"(?m)^test result: ok\.\s+(\d+) passed;\s+0 failed;\s+(\d+) ignored;", output)
+    if cargo_m and all(int(p) == 0 for p, _ in cargo_m):
+        return "cargo test ran 0 tests. A run without tests never counts as a pass."
+    return None
+
+
+_CONFLICT_RE = re.compile(r"^[+](<{7}|>{7})(\s|$)", re.M)
+_SECRET_RES = (
+    ("private key", re.compile(r"^\+.*-----BEGIN (?:[A-Z]+ )?PRIVATE KEY-----", re.M)),
+    ("GitHub token", re.compile(r"^\+.*\bgh[pousr]_[A-Za-z0-9]{20,}\b", re.M)),
+    ("AWS access key", re.compile(r"^\+.*\bAKIA[0-9A-Z]{16}\b", re.M)),
+)
+
+
+def diff_hygiene_problems(diff_text: str) -> list[str]:
+    """Check added diff lines for merge-conflict markers and high-confidence leaked credentials."""
+    problems: list[str] = []
+    if _CONFLICT_RE.search(diff_text):
+        problems.append("diff contains unresolved merge-conflict marker (<<<<<<< / >>>>>>>)")
+    for label, pattern in _SECRET_RES:
+        if pattern.search(diff_text):
+            problems.append(f"diff appears to contain a leaked {label}")
+    return problems
 
 
 def unittest_ran_nothing(output: str) -> str | None:
@@ -342,7 +413,7 @@ def unchanged_cases(root, base: str, tree: str, files: list, names: list) -> set
             continue
         was, now = git(root, "show", f"{base}:{path}"), git(root, "show", f"{tree}:{path}")
         if not path.endswith(".py"):
-            old |= {n for n in names if "::" in n and case_name(n) in was}
+            old |= {n for n in names if "::" in n and re.search(rf"\b{re.escape(case_name(n))}\b", was)}
             continue
         try:
             a, b = ({f"{c.name}.{f.name}": ast.dump(f) for c in ast.parse(text).body if isinstance(c, ast.ClassDef)
@@ -370,6 +441,10 @@ ERROR_CLASS = re.compile(r"(?:^|cause: )\s*([A-Za-z_][\w.]*(?:Error|Exception))\
 MISSING = re.compile(r"cannot find module|module not found|no module named|ERR_MODULE_NOT_FOUND|failed to resolve|could not resolve|"
                      r"does not provide an export named|is not exported|no such file|undefined: |cannot find symbol|"
                      r"package \S+ does not exist|ClassNotFoundException|ModuleNotFoundError|cannot import name", re.I)
+COMPILED_MISSING = re.compile(
+    r"undefined:\s*\S+|\bTS230[45]\b|\bTS2339\b|\berror\[E04(?:25|32|33)\]|cannot find symbol|\berror CS01(?:03|17)\b",
+    re.I,
+)
 
 
 def run_junit(folder: Path, checkout: Path, line: str, files: list, capture=None) -> dict:
@@ -388,8 +463,25 @@ def run_junit(folder: Path, checkout: Path, line: str, files: list, capture=None
     try:
         root = ElementTree.parse(report).getroot()
     except (OSError, ElementTree.ParseError) as exc:
-        return {"crash": f"no JUnit report ({exc}); exit {proc.returncode}: " + (proc.stderr or proc.stdout)[-2000:],
-                "results": []}
+        output = (proc.stderr or "") + "\n" + (proc.stdout or "")
+        tail = output.strip()[-2000:]
+        if proc.returncode != 0 and COMPILED_MISSING.search(output):
+            return {
+                "crash": None,
+                "results": [{
+                    "test": "compile::missing_symbol",
+                    "outcome": "error",
+                    "type": "CompileError",
+                    "message": tail[:1000],
+                    "text": tail,
+                    "missing": None,
+                    "compiled_missing": True,
+                }],
+                "runner_exit": proc.returncode,
+                "tail": tail,
+            }
+        return {"crash": f"no JUnit report ({exc}); exit {proc.returncode}: " + tail,
+                "results": [], "confirmable": proc.returncode != 0 and bool(tail)}
     if capture is not None:
         capture.append(ElementTree.tostring(root, encoding="unicode"))
     results = []

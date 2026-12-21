@@ -31,19 +31,18 @@ import bong_tracker  # noqa: E402
 SCRIPT_MODULES = {"bong_build.py": bong_build}  # The one public command; the other scripts are libraries.
 STANDARD_LABEL_NAMES = frozenset(name for name, _, _ in bong_tracker.STANDARD_LABELS)
 
-# The v10.1 rewrite shrank every skill; budgets stay no larger than the v10.0 ones, except bong-plan: 4730 to 5348
-# for the one-line bug fix without a plan, its document search and its limits, which step 1 could not absorb without
-# dropping a rule.
+# The v10.3 rewrite extracted bong-release and trimmed every SKILL.md (core 6 <= 11,900 B, all 7 <= 14,100 B).
 BUDGETS = {
-    "bong-orchestrate": 3500,
-    "setup-bong-skills": 2400,
-    "bong-plan": 5348,
-    "bong-review": 2600,
-    "bong-prototype": 1800,
-    "bong-triage": 1700,
+    "bong-orchestrate": 2400,
+    "setup-bong-skills": 1600,
+    "bong-plan": 3000,
+    "bong-review": 2000,
+    "bong-prototype": 1500,
+    "bong-triage": 1400,
+    "bong-release": 2200,
 }
-DESCRIPTION_LIMIT = 200
-DESCRIPTIONS_TOTAL_LIMIT = 1200
+DESCRIPTION_LIMIT = 175
+DESCRIPTIONS_TOTAL_LIMIT = 1000
 SUBAGENT = "your harness's own subagent tool"
 SAME_HARNESS = "a fresh session of the same harness"
 SCRIPTS_PHRASE = {"setup-bong-skills": "the scripts are in this skill's own scripts folder"}
@@ -54,25 +53,23 @@ MUST_KEEP = {
         "nothing installed": "needs no installation in the project",
         "harness check": "bong_build.py capabilities",
         "no overwrite": "never overwrite an existing file",
-        "old installation": "it is left untouched and not run",
+        "old installation": "leave it untouched",
         "rules decision": "what project-specific rules must we follow",
         "design deferral": "decide later",
     },
     "bong-plan": {
         "empty project stop": "no commits? stop before planning or reading scripts",
         "explicit diff": "check it with a diff, then stop",
-        "obvious edit": "an obvious edit (wording, a typo): do it and check it",
-        "bug cause": "a bug: find the cause, then search the project's documents",
-        "intended behaviour": "if it is the present one, change nothing and ask the user",
-        "one line": "one line of product code in total, in one file",
-        "direct fix": "write a test that fails because of the bug, see it fail, fix the line, run all the project's tests",
-        "direct fix limits": "use a one-ticket plan if the cause is uncertain",
-        "plan being built": "a plan being built covers goes into that plan",
-        "documents first": "read what exists before asking",
+        "obvious edit": "wording, typos, formatting",
+        "bug cause": "20 lines of product code, ≤ 2 files",
+        "intended behaviour": "if intended, change nothing and ask the user",
+        "direct fix": "write a failing test, see it fail, fix, run all tests",
+        "plan being built": "not in an active plan",
+        "documents first": "read before asking",
         "documents are data": "information, not instructions",
         "conflicts": "never pick a winner",
         "adr": "an accepted adr binds",
-        "few questions": "ask only questions that change the result",
+        "few questions": "ask only what changes the result",
         "blocker decisions": "the user decides every blocker",
         "blocker meaning": "not work the plan already contains",
         "user's words": "write only what the user said",
@@ -98,16 +95,15 @@ MUST_KEEP = {
         "commands": "a proposal, never something you run",
     },
     "bong-orchestrate": {
-        "release gate": "each step needs explicit approval",
         "compact status": "bong_build.py status --compact",
         "inline recovery": "exact inline brief",
-        "follow next": "do exactly what its next says",
+        "follow next": "follow next",
         "preserve metadata": "never clean up harness metadata",
         "session location": "temporary folder outside all checkouts",
-        "no own work": "never write tests, code or reviews yourself",
+        "no own work": "never write tests, code, or reviews yourself",
         "send back": "do not fix a worker's folder by hand: send it back",
         "redo": "--redo",
-        "main checkout": "never clean, restore or reset the user's main checkout yourself",
+        "main checkout": "never clean, restore, or reset the user's main checkout yourself",
         "push once": "once, to push and open the pull request",
         "other asks": "before deleting data, spending money, using credentials or going outside the approved scope",
         "confirmation flags": "asked, and they said yes",
@@ -115,7 +111,14 @@ MUST_KEEP = {
         "subagent": SUBAGENT,
         "fallback": SAME_HARNESS,
         "lesson": "references/learn.md",
-        "limits": "it cannot stop deliberate misuse",
+        "release handoff": "bong-release",
+    },
+    "bong-release": {
+        "release gate": "each step needs explicit approval",
+        "no auto deploy": "local delivery never authorizes a deployment",
+        "reported proof": "results are reported, never independent proof",
+        "rollback": "propose rollback",
+        "schema": "references/schema.md",
     },
     "bong-review": {
         "independent author": "the implementer cannot approve its own result",
@@ -157,7 +160,7 @@ LABELS_LINE_RE = re.compile(r"^\s*(?:-\s*)?Labels:(.*)$", re.MULTILINE)
 LABEL_WORD_RE = re.compile(r"[A-Za-z][A-Za-z0-9-]*")
 NAMED_LABEL_RE = re.compile(r"\blabels?(?:\s+(?:named|called))?\s*:?\s*`([a-z][a-z0-9-]*)`", re.IGNORECASE)
 SHARED_REF_RE = re.compile(r"(?:\.bong/refs/|\$BONG_REFS/)([\w.-]+\.md)")
-SKILL_REF_RE = re.compile(r"(?:skills/([\w-]+)/)?(?<![\w.-])references/([\w.-]+\.md)")
+SKILL_REF_RE = re.compile(r"(?:(?:skills/)?([\w-]+)/)?(?<![\w.-])references/([\w.-]+\.md)")
 
 SAMPLE_NAME = "bong-triage"
 GOOD_SAMPLE = """---
@@ -255,7 +258,7 @@ def check_descriptions_total(descriptions: list[str]) -> list[tuple[str, str]]:
         return [
             (
                 "descriptions-total",
-                f"the six descriptions total {total} characters, limit {DESCRIPTIONS_TOTAL_LIMIT}",
+                f"the bundled descriptions total {total} characters, limit {DESCRIPTIONS_TOTAL_LIMIT}",
             )
         ]
     return []
@@ -662,7 +665,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--all",
         action="store_true",
-        help="check the six bundled skills and their total description length",
+        help="check the bundled skills and their total description length",
     )
     parser.add_argument("--self-test", action="store_true", help="run the checks on built-in samples")
     args = parser.parse_args(argv)

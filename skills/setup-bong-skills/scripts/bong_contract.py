@@ -192,8 +192,8 @@ def canonical_intent(title: str, body: str, dependencies: list[str]) -> dict[str
         raise ValueError("invalid or duplicate dependency")
     verification = fields.get("verification", "").strip().strip("`")
     method = {"method": fields["method"].strip().lower()} if "method" in fields else {}  # Absent keeps old fingerprints.
-    if method and method["method"] not in ("tdd", "check", "inspection"):
-        raise ValueError("method must be tdd, check or inspection")
+    if method and method["method"] not in ("tdd", "check", "inspection", "characterize"):
+        raise ValueError("method must be tdd, check, inspection or characterize")
     return {**method, "version": VERSION, "title": title.strip(), "sections": parsed["sections"],
             "criteria": sorted(parsed["criteria"], key=lambda item: item["id"]), "touches": sorted(touches),
             "dependencies": sorted(deps), "verification": verification,

@@ -35,3 +35,24 @@ Keep exports outside the project. Supply one JSON object per model call, for exa
 Use `coordinator`, `worker` and `reviewer` for the roles that participated. Input includes cached tokens and file reads. These subsets may overlap. Output includes any counted reasoning tokens. Record each retry once on its first call. Use per-call deltas for cumulative counters and exclude prompts, file contents and credentials. If the harness lacks a counter, leave the comparison unqualified until you can measure it.
 
 Run `python3 scripts/measure_tokens.py --usage /path/to/usage.jsonl`. The report groups paired runs by role and model, reports cached and uncached input separately and counts total input plus output once. Compare file reads and retry counts before attributing a reduction to compact responses. No live usage export was used for the fixture results above.
+
+## v10.3 byte measurements (baseline vs final)
+
+Measured with `python3 scripts/measure_tokens.py` (UTF-8 bytes, standard library only):
+
+| Static metric | v10.2 baseline | v10.3 final | Change |
+| --- | ---: | ---: | ---: |
+| Skill count | 6 | 7 | +1 (`bong-release` opt-in) |
+| All `SKILL.md` bytes | 16,727 | 13,417 | −19.8% |
+| Total description chars | 749 | 801 | +52 (budget: 1,000) |
+| Templates bytes | 9,927 | 7,456 | −24.9% |
+
+| Scenario | Turns | v10.2 compact coord | v10.3 full coord | v10.3 compact coord | Reduction | v10.3 quad (full → compact) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `success` | 15 | 8,276 | 22,706 | 8,634 | 62.0% | 192,882 → 70,636 |
+| `l2_single` | 9 | 4,934 | 12,877 | 5,113 | 60.3% | 69,635 → 25,858 |
+| `interrupted` | 9 | 4,594 | 16,153 | 4,773 | 70.5% | 89,981 → 25,938 |
+| `failed` | 6 | 7,088 | 17,136 | 7,946 | 53.6% | 51,933 → 21,276 |
+| `readiness` | 9 | 5,257 | 14,298 | 5,436 | 62.0% | 72,206 → 25,884 |
+
+The default fixture exercises the v10.2-compatible path without `--advance`, so turn counts match baseline and compact coordinator payloads include the new structured metadata (`code`, `delta_file`, `worker_resumable`, zero-stall `next` options). Worker briefs in the default fixture reflect the new cache-friendly preamble and scoped `context_pack` inventory (`failed` worker: 6,842 B → 8,297 B). Turn-collapse savings from `--advance`, worker resume via `delta_file`, and single-ticket final-review skipping apply when `--advance` is enabled and have not yet been measured in live paired runs.
