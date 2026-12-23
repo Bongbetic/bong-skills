@@ -6,7 +6,6 @@ import unittest
 from pathlib import Path
 
 import helpers  # noqa: F401
-import bong_tracker
 from tests import test_build as tb
 
 TOKENS_CSS = """\
