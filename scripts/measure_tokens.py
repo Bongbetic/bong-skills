@@ -86,7 +86,7 @@ def fixture(scenario, compact, count):
     sys.path.insert(0, str(ROOT))
     sys.path.insert(0, str(ROOT / "tests"))
     try:
-        from test_build import BuildTests, BAD, TEST, GOOD
+        from test_build import BuildTests, TEST, GOOD
         from test_readiness import DRIVER, config, plan
         from test_design import make_design_md, TOKENS_CSS, PROTO_V1, UI_PLAN, UI_TEST
     finally:

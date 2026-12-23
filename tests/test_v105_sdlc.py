@@ -128,7 +128,7 @@ class Phase3SDLCTests(unittest.TestCase):
             "            self.assertEqual(add(x, y), want)\n"
         )
         (wt / "tests/test_calc.py").write_text(param_test, encoding="utf-8")
-        g = c.ok("green", "1-T1")
+        c.ok("green", "1-T1")
         rev = c.ok("review", "1-T1")
         self.assertIn("test_integrity", rev["brief"])
         no_ti = c.answer_file("pass", rev["commit"])

@@ -428,7 +428,7 @@ class DesignEnforcementTests(unittest.TestCase):
         raw["tickets"][t2_key]["verification"] = "python3 -m unittest tests/test_dep.py"
         raw["plans"][spec2]["carried"]["T2"]["reverify_state"] = "reverify_pending"
         state_path.write_text(json.dumps(raw, indent=1, sort_keys=True), encoding="utf-8")
-        rv2 = c.ok("reverify", spec2)
+        c.ok("reverify", spec2)
         st_carried2 = c.state()["plans"][spec2]["carried"]
         self.assertEqual(st_carried2["T2"]["reverify_state"], "reverified")
         self.assertEqual(st_carried2["T3"]["reverify_state"], "reverified")

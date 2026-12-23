@@ -12,7 +12,7 @@ import bong_contract
 import bong_design
 import bong_readiness as readiness
 import bong_tracker
-from bong_build_checks import check_problem, clean_checkout, run_check
+from bong_build_checks import check_problem
 
 _PROTECTED_RULE_RE = re.compile(
     r"^\s*-\s*R\d+\s+\[must\]\s+.*?(?:protected|auth|secret|migration|money|billing|ledger|permission)"

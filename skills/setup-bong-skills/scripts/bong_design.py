@@ -80,9 +80,9 @@ def _rgb_to_hex(r: int, g: int, b: int) -> str:
     return f"#{max(0, min(255, r)):02x}{max(0, min(255, g)):02x}{max(0, min(255, b)):02x}"
 
 
-def _hsl_to_hex(h: float, s: float, l: float) -> str:
+def _hsl_to_hex(h: float, s: float, lightness: float) -> str:
     import colorsys
-    r, g, b = colorsys.hls_to_rgb((h % 360.0) / 360.0, max(0.0, min(1.0, l / 100.0)), max(0.0, min(1.0, s / 100.0)))
+    r, g, b = colorsys.hls_to_rgb((h % 360.0) / 360.0, max(0.0, min(1.0, lightness / 100.0)), max(0.0, min(1.0, s / 100.0)))
     return _rgb_to_hex(round(r * 255), round(g * 255), round(b * 255))
 
 

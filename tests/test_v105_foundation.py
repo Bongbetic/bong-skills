@@ -369,7 +369,7 @@ class Phase1JournalAndRetryTests(unittest.TestCase):
         self.assertTrue(jp.exists())
         # Next mutating command reconciles journal forward and updates worker_model!
         c.write("src/calc.py", tb.GOOD)
-        g = c.ok("green", "1-T1")
+        c.ok("green", "1-T1")
         self.assertFalse(jp.exists())
         self.assertEqual(c.state()["attempts"]["1-T1-a1"]["worker_model"], "strong")
         rev = c.ok("review", "1-T1")
