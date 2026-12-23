@@ -104,6 +104,14 @@ class DesignEnforcementTests(unittest.TestCase):
         self.case.setUp()
         self.addCleanup(self.case.doCleanups)
 
+    def _accept_ui(self, text: str, name: str = "ui.md", **kwargs) -> dict:
+        c = self.case
+        plan_file = c.write_plan(text, name)
+        preview = c.ok("accept", str(plan_file))
+        return c.run_cmd("accept", str(plan_file), "--revision", preview["revision"],
+                         "--worker-model", "small", "--reviewer-model", "large", "--tracking", "local",
+                         "--delivery", "branch")
+
     def _commit_design(self, design_text: str, proto_path: str = "docs/prototypes/loans-v1.html",
                        proto_text: str | None = PROTO_V1, include_tokens: bool = True) -> None:
         c = self.case
@@ -151,7 +159,7 @@ class DesignEnforcementTests(unittest.TestCase):
         c = self.case
         c.commit_doc("tests/test_loans.py", UI_TEST)
         self._commit_design(make_design_md())
-        self.assertEqual(c.accept(text=UI_PLAN, name="ui.md")["status"], "ok")
+        self.assertEqual(self._accept_ui(UI_PLAN, name="ui.md")["status"], "ok")
 
         begun = c.ok("begin", "1-T1")
         self.assertIn("Approved UI Design Contract", begun["brief"])
@@ -192,6 +200,7 @@ class DesignEnforcementTests(unittest.TestCase):
         good_rev.write_text(json.dumps({
             "commit": rev["commit"], "verdict": "pass", "findings": [],
             "design": {"loans": "Verified layout, #1c1b18/var(--bg) tokens, copy, focus-visible, and alt text."},
+            "visual_verification": "not_performed",
         }), encoding="utf-8")
         self.assertEqual(c.ok("review", "1-T1", "--result", str(good_rev))["status"], "passed")
         self.assertEqual(c.ok("merge", "1-T1")["status"], "ok")
@@ -200,7 +209,7 @@ class DesignEnforcementTests(unittest.TestCase):
         c = self.case
         c.commit_doc("tests/test_loans.py", UI_TEST)
         self._commit_design(make_design_md(strict="false"))
-        self.assertEqual(c.accept(text=UI_PLAN, name="ui.md")["status"], "ok")
+        self.assertEqual(self._accept_ui(UI_PLAN, name="ui.md")["status"], "ok")
         c.ok("begin", "1-T1")
         c.write("src/loans.html", "<h1 style='color:#123456'>Member Loans</h1>")
         green = c.ok("green", "1-T1")
@@ -230,7 +239,7 @@ class DesignEnforcementTests(unittest.TestCase):
             "- Review depth: standard\n\n"
             "**Scope**\n- Add sub\n\n**Acceptance Criteria**\n- [ ] AC-2: sub returns difference\n"
         )
-        self.assertEqual(c.accept(text=two_ticket_plan, name="two_ui.md")["status"], "ok")
+        self.assertEqual(self._accept_ui(two_ticket_plan, name="two_ui.md")["status"], "ok")
 
         # Build and merge T1 (UI) on v1, and T2 (backend) without design.
         c.ok("begin", "1-T1")
@@ -239,7 +248,8 @@ class DesignEnforcementTests(unittest.TestCase):
         r1 = c.ok("review", "1-T1")
         pass1 = Path(c.top) / "p1.json"
         pass1.write_text(json.dumps({"commit": r1["commit"], "verdict": "pass", "findings": [],
-                                     "design": {"loans": "matches v1"}}), encoding="utf-8")
+                                     "design": {"loans": "matches v1"},
+                                     "visual_verification": "not_performed"}), encoding="utf-8")
         c.ok("review", "1-T1", "--result", str(pass1))
         c.ok("merge", "1-T1")
 
@@ -272,13 +282,156 @@ class DesignEnforcementTests(unittest.TestCase):
         self.assertFalse(any(entry.startswith("T1:") for entry in preview["changes"]["carry"]))
 
         # Re-accepting carries T2 and creates a fresh T1 bound to v2, bringing loans-v2.html onto the branch!
-        accepted = c.accept(text=revised_plan, name="two_ui.md")
+        accepted = self._accept_ui(revised_plan, name="two_ui.md")
         self.assertEqual(accepted["status"], "ok")
         self.assertEqual([x["ticket"] for x in accepted["carried"]], ["T2"])
         self.assertEqual(len(accepted["tickets"]), 1)
         self.assertTrue(accepted["tickets"][0].endswith("-T1"))
         v2_blob = tb.git(c.repo, "show", f"{accepted['branch']}:docs/prototypes/loans-v2.html")
         self.assertIn("Member Loans v2", v2_blob)
+
+    def test_g1_h1_composite_approval_blocks_stale_design_and_reaccepts_unchanged_md(self) -> None:
+        c = self.case
+        c.commit_doc("tests/test_loans.py", UI_TEST)
+        self._commit_design(make_design_md(version="v1", proto="docs/prototypes/loans-v1.html"))
+        plan_file = c.write_plan(UI_PLAN, "ui.md")
+        prev_v1 = c.ok("accept", str(plan_file))
+        # G1: update design v1 -> v2 between preview and confirm -> stale composite rev REFUSED!
+        self._commit_design(make_design_md(version="v2", proto="docs/prototypes/loans-v2.html"),
+                            proto_path="docs/prototypes/loans-v2.html", proto_text=PROTO_V2)
+        stale = c.run_cmd("accept", str(plan_file), "--revision", prev_v1["revision"],
+                          "--worker-model", "small", "--reviewer-model", "large", "--tracking", "local", "--delivery", "branch")
+        self.assertEqual(stale["status"], "refused")
+        self.assertIn("design changed", stale["error"])
+
+        # Accept v2 properly
+        prev_v2 = c.ok("accept", str(plan_file))
+        self.assertNotEqual(prev_v1["revision"], prev_v2["revision"])
+        acc = c.ok("accept", str(plan_file), "--revision", prev_v2["revision"],
+                   "--worker-model", "small", "--reviewer-model", "large", "--tracking", "local", "--delivery", "branch")
+        self.assertEqual(acc["status"], "ok")
+
+        # H1: iterate design v2 -> v3 with UNCHANGED plan Markdown -> new composite revision re-accepts (not "already accepted")!
+        self._commit_design(make_design_md(version="v3", proto="docs/prototypes/loans-v3.html"),
+                            proto_path="docs/prototypes/loans-v3.html", proto_text=PROTO_V2.replace("v2", "v3"))
+        prev_v3 = c.ok("accept", str(plan_file))
+        self.assertNotEqual(prev_v2["revision"], prev_v3["revision"])
+        reacc = c.ok("accept", str(plan_file), "--revision", prev_v3["revision"],
+                     "--worker-model", "small", "--reviewer-model", "large", "--tracking", "local", "--delivery", "branch")
+        self.assertNotEqual(reacc.get("note"), "already accepted")
+        self.assertEqual(reacc["status"], "ok")
+
+    def test_h2_h3_parser_guards_design_lint_visual_verification_and_traversal(self) -> None:
+        import bong_design
+        # H2: test UI paths excluded from is_ui_path
+        self.assertFalse(bong_design.is_ui_path("tests/App.test.tsx"))
+        self.assertFalse(bong_design.is_ui_path("src/__tests__/Button.spec.jsx"))
+        self.assertTrue(bong_design.is_ui_path("src/components/Button.tsx"))
+        # Narrow is_design_doc
+        self.assertFalse(bong_design.is_design_doc("docs/architecture-design.md"))
+        self.assertTrue(bong_design.is_design_doc("docs/design.md"))
+        self.assertTrue(bong_design.is_design_doc("docs/design/loans.md"))
+        # Disallow-* hexes excluded from approved palette & ### does not terminate section
+        parsed = bong_design.parse_design_doc(
+            "# UI Design Contract\n\nStatus: active\n\n"
+            "## Design Tokens\n- Palette: #112233\n### Notes\n- Disallow-Patterns: lorem ipsum, #6366f1\n"
+            "- Strict-Tokens: false\n\n## Screen: home\n- Version: v1\n"
+        )
+        self.assertIn("#112233", parsed["palette"])
+        self.assertNotIn("#6366f1", parsed["palette"])
+        self.assertFalse(parsed["strict_tokens"])
+        # Path traversal blocks
+        for bad in (".bong/x.html", "./.bong/x.html", "../evil.html", "/etc/passwd", ".git/config", "node_modules/a.css"):
+            self.assertTrue(bong_design._is_forbidden_prototype_path(bad), bad)
+        self.assertFalse(bong_design._is_forbidden_prototype_path("docs/prototypes/loans-v1.html"))
+        # CSS ID selector skipped; rgb()/hsl()/fontFamily checked; nearest token hint included
+        c = self.case
+        c.commit_doc("tests/test_loans.py", UI_TEST)
+        self._commit_design(make_design_md())
+        self.assertEqual(self._accept_ui(UI_PLAN, name="ui.md")["status"], "ok")
+        c.ok("begin", "1-T1")
+        c.write("src/loans.html", "<style>#loans { color: rgb(18, 52, 86); fontFamily: Inter; }</style><h1>Member Loans</h1>")
+        dl = c.run_cmd("design-lint", "1-T1")
+        self.assertEqual(dl["status"], "failed")
+        self.assertTrue(any("rgb(18, 52, 86)" in v["message"] and "Nearest approved:" in v["message"] for v in dl["violations"]))
+        self.assertTrue(any(v["rule"] == "disallowed-font" for v in dl["violations"]))
+        self.assertFalse(any("#loans" in v["message"] for v in dl["violations"]))
+        # visual_verification required on contract_version >= 2 UI review (G12)
+        c.write("src/loans.html", "<h1>Member Loans</h1>")
+        c.ok("green", "1-T1")
+        rev = c.ok("review", "1-T1")
+        no_vv = Path(c.top) / "no-vv.json"
+        no_vv.write_text(json.dumps({"commit": rev["commit"], "verdict": "pass", "findings": [],
+                                     "design": {"loans": "ok"}}), encoding="utf-8")
+        ref = c.refused("review", "1-T1", "--result", str(no_vv), contains="visual_verification")
+        self.assertEqual(ref.get("code"), "MISSING_VISUAL_VERIFICATION")
+        # H3: #tokens hash ignores unrelated screen prose changes
+        b1, err1 = bong_design.compute_binding(c.repo, "HEAD", "docs/design.md", "tokens")
+        self.assertIsNone(err1)
+        self._commit_design(make_design_md().replace("Single-column ledger", "Two-column grid"))
+        b2, err2 = bong_design.compute_binding(c.repo, "HEAD", "docs/design.md", "tokens")
+        self.assertIsNone(err2)
+        self.assertEqual(b1["sha256"], b2["sha256"])
+
+    def test_r6_topological_dependency_reverification_blocks_transitive_dependents(self) -> None:
+        c = self.case
+        c.commit_doc("tests/test_dep.py", "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self):\n        self.assertTrue(True)\n")
+        dag = (
+            "# DAG\n\n## Goal\nDAG v1.\n\n## Architecture Review\n- Reviewer: large\n\n## Tickets\n"
+            "### Ticket T1: Schema\n- Labels: ticket, ready-for-agent\n- Blocked by: none\n"
+            "- Touches: literal:src/t1.py, literal:tests/test_dep.py\n- Method: check\n"
+            "- Verification: python3 -m unittest tests/test_dep.py\n\n**Scope**\n- s1\n\n**Acceptance Criteria**\n- [ ] AC-1: a\n\n"
+            "### Ticket T2: API\n- Labels: ticket, ready-for-agent\n- Blocked by: T1\n"
+            "- Touches: literal:src/t2.py, literal:tests/test_dep.py\n- Method: check\n"
+            "- Verification: python3 -m unittest tests/test_dep.py\n\n**Scope**\n- s2\n\n**Acceptance Criteria**\n- [ ] AC-2: b\n\n"
+            "### Ticket T3: UI\n- Labels: ticket, ready-for-agent\n- Blocked by: T2\n"
+            "- Touches: literal:src/t3.py, literal:tests/test_dep.py\n- Method: check\n"
+            "- Verification: python3 -m unittest tests/test_dep.py\n\n**Scope**\n- s3\n\n**Acceptance Criteria**\n- [ ] AC-3: c\n"
+        )
+        c.accept(text=dag, name="dag.md")
+        for key, fn in (("1-T1", "src/t1.py"), ("1-T2", "src/t2.py"), ("1-T3", "src/t3.py")):
+            b = c.ok("begin", key)
+            (Path(b["worktree"]) / fn).write_text("X = 1\n", encoding="utf-8")
+            c.ok("green", key)
+            c.pass_review(key)
+            c.ok("merge", key)
+        # Revise T1 -> T2 and T3 are carried with reverify_state == "reverify_pending"!
+        dag2 = dag.replace("DAG v1.", "DAG v2.").replace("- s1", "- s1 updated")
+        acc2 = c.accept(text=dag2, name="dag.md")
+        spec2 = acc2["spec"]
+        carried = c.state()["plans"][spec2]["carried"]
+        self.assertEqual(carried["T2"]["reverify_state"], "reverify_pending")
+        self.assertEqual(carried["T3"]["reverify_state"], "reverify_pending")
+        # Rebuild and merge new T1
+        t1_new = acc2["tickets"][0]
+        b = c.ok("begin", t1_new)
+        (Path(b["worktree"]) / "src/t1.py").write_text("X = 2\n", encoding="utf-8")
+        c.ok("green", t1_new)
+        c.pass_review(t1_new)
+        c.ok("merge", t1_new)
+        # finish must refuse with REVERIFY_REQUIRED until T2 & T3 are reverified!
+        ref = c.refused("finish", spec2, contains="reverification")
+        self.assertEqual(ref.get("code"), "REVERIFY_REQUIRED")
+        # Simulate failing T2 test -> T2 becomes reverify_failed and T3 stays blocked (reverify_pending)
+        state_path = next((c.top / "home" / "projects").glob("*/state.json"))
+        raw = json.loads(state_path.read_text(encoding="utf-8"))
+        t2_key = carried["T2"]["key"]
+        raw["tickets"][t2_key]["verification"] = "python3 -c 'import sys; sys.exit(1)'"
+        state_path.write_text(json.dumps(raw, indent=1, sort_keys=True), encoding="utf-8")
+        rv = c.run_cmd("reverify", spec2)
+        self.assertEqual(rv["status"], "failed")
+        st_carried = c.state()["plans"][spec2]["carried"]
+        self.assertEqual(st_carried["T2"]["reverify_state"], "reverify_failed")
+        self.assertEqual(st_carried["T3"]["reverify_state"], "reverify_pending")
+        # Restore T2 verification & reverify -> both T2 and T3 become reverified!
+        raw = json.loads(state_path.read_text(encoding="utf-8"))
+        raw["tickets"][t2_key]["verification"] = "python3 -m unittest tests/test_dep.py"
+        raw["plans"][spec2]["carried"]["T2"]["reverify_state"] = "reverify_pending"
+        state_path.write_text(json.dumps(raw, indent=1, sort_keys=True), encoding="utf-8")
+        rv2 = c.ok("reverify", spec2)
+        st_carried2 = c.state()["plans"][spec2]["carried"]
+        self.assertEqual(st_carried2["T2"]["reverify_state"], "reverified")
+        self.assertEqual(st_carried2["T3"]["reverify_state"], "reverified")
 
 
 if __name__ == "__main__":

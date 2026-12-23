@@ -2,6 +2,28 @@
 
 All notable changes to bong-skills are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [10.5.0] - 2026-12-23
+
+### Added
+
+- **State/Contract v2 migration & non-mutating reads (`G4`, `G21`, `R7`):** Pure in-memory normalization on read-only commands (`status`, `resume`, `design-lint`, `ci-snippet`, `plan lint`, `gc` preview, `accept` preview), immutable `state.v1.bak.json` backup before migrating mutating runs, `FUTURE_STATE_VERSION` refusal for unknown future versions, and partial legacy provenance preservation (`approved_extra_tries: null`, `accounting_quality: "partial"`, `legacy_allowance`).
+- **Crash-safe persistent operation journal (`G17`, `R1`):** Added `<project_home>/journal.json` wrapping multi-store updates (`accept`, `amend`, `continue` model rebind, `merge`) with replay-idempotent `amend_attempt_scope` / `rebind_attempt_actor` and `JOURNAL_REF_DIVERGED` preservation if a Git ref matches neither `old_oid` nor `new_oid`.
+- **Cumulative ticket retry ledger & unified `--confirm` (`G3`, `G13`, `G18`, `R2`, `R3`, `R12`):** Removed unconfirmed `progress_extensions` and decoupled `--advance` from `auto_diagnose`. Added `begin --more-tries N --confirm` with immediate `remaining` recalculation (preserving approved grants `> MAX_TRIES`), cross-revision ledger carryover, idempotent event charging, and `REPEATED_FAILURE_SIGNATURE` circuit breaker (`>= 2`).
+- **Composite design approvals & topological reverification (`G1`, `G6`, `G12`, `G20`, `H1`–`H3`, `R6`):** Composite approval fingerprint (`plan_revision + bound designs`) computed *before* `already accepted`, immutable `plan["design_commit"]`, explicit `- Design:` requirement on `contract_version >= 2` UI tickets (`Status: none` warning + `- Design: none (<reason>)`), `DESIGN_CONTRACT_MODIFIED` / `UNBOUND_UI_CHANGE` guards, read-only `design-lint`, mandatory `visual_verification` (`browser_verified: ... | not_performed`), and 6-state topological dependency reverification (`bong_build.py reverify`).
+- **Investigation lifecycle, `Method: refactor`, strict `characterize`, and monorepo `init-context` (`G7`, `G8`, `G11`, `G23`, `G24`, `R9`, `R10`):** Added `investigate` (`--label`/`--record`/`--clean`/`--force`/`--confirm`) + `plan new --from-investigation`, strict test-only `characterize`, first-class `refactor` with 3-tier test-integrity heuristic (`REFACTOR_NO_PROD_CHANGE`, Tier-1 skip/delete block pending `--confirm`, Tier-2 parameterized consolidation → mandatory `"test_integrity"` review), and monorepo drift-aware `init-context` (`--write`/`--check`/`--diff`, `<= 1,500 B`, strict no-overwrite).
+- **Greenfield bootstrap, multi-line `Checks:`, and structured `Contracts:` (`G2`, `G5`, `G9`, `G10`, `G19`, `G25`, `R4`, `R5`):** Added `Bootstrap: true` on `Method: check` with honest `not_run`/`deferred` baseline (`execution_count: 0`) and strict single-root eligibility, `plan new --greenfield` (L3 default, optional release), sequential multi-line `Checks:`, local-only `detect_stack` with Playwright `smoke_hint` + stdlib JSON wrapper recipe in `readiness.md`, structured 7-key `contracts.db-migration` review gate independent of `bong-release`, and `undocumented_env_vars()` diff warnings.
+- **Overflow-safe 7-tier brief packer & parallel recovery capsule (`G15`, `G16`, `G22`, `G27`, `R8`, `R11`):** Added `pack_brief_sections()` (never truncating tiers 1–3, spilling intact to `briefs/ctx-<sha12>.md` under `Required reading:`, refusing `BRIEF_BUDGET_EXCEEDED` above `24,576 B`), `bong_build.py resume` + `status --compact` multi-ticket recovery capsule, and expanded `scripts/measure_tokens.py` (`skill_activation_bytes`, `worker_required_read_bytes` including spilled files, `ui_design`/`stall_recovery` scenarios, `tokens_per_completed_ticket`).
+
+### Changed
+
+- Made `plan lint --check-env` 100% read-only (`H7`: removed `Setup:` execution, separated `deferred_prerequisites` from invalid commands, emitted stateless `reference_section` per `G26`), refused `--release-pipeline` on L2, and added session-level progressive lint fallback in `bong-plan/SKILL.md`.
+- Hardened `bong_design.py`: excluded `is_test_path()` from `is_ui_path()`, narrowed `is_design_doc()`, fixed `_is_forbidden_prototype_path()` traversal checks (`.bong/`, `.git/`, `node_modules/`, `..`), stopped `###` from terminating sections, excluded `Disallow-*` hexes from palette, added `rgb()`/`hsl()`/`fontFamily:` checks, skipped CSS ID selectors, and added nearest `--token` hints.
+- Trimmed `bong-plan`, `bong-orchestrate`, and `bong-review` `SKILL.md` files while keeping all `MUST_KEEP` rules and budgets green (`12,941 B` total, down from `13,863 B`).
+
+### Fixed
+
+- Hardened `_EVIDENCE_SECRET_RE` and `_SECRET_RES` (`S2`: `github_pat_`, `sk-`, URL credentials), added fenced untrusted-data helper (`S4`: `600 B` / `2,400 B` cap) and PR-body secret check, fixed hostname-only `detect_remote_kind` and SSH-port `parse_repo_slug` (`S7`), quoted `ci-snippet` commands and cleaned `plan-{num}-*` files in `gc` (`S8`), kept full review findings in compact `fail_try()`, and fixed `cmd_merge`'s journal `state_patch` prematurely setting `stage: "merged"`.
+
 ## [10.4.0] - 2026-12-23
 
 ### Added

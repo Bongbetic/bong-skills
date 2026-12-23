@@ -15,6 +15,8 @@ import tempfile
 from pathlib import Path
 from xml.etree import ElementTree
 
+from bong_common import is_test_path
+
 TEST_TIMEOUT_S = 600
 CHECK_TIMEOUT_S = 1800
 
@@ -340,8 +342,10 @@ def runner_ran_nothing(output: str) -> str | None:
 _CONFLICT_RE = re.compile(r"^[+](<{7}|>{7})(\s|$)", re.M)
 _SECRET_RES = (
     ("private key", re.compile(r"^\+.*-----BEGIN (?:[A-Z]+ )?PRIVATE KEY-----", re.M)),
-    ("GitHub token", re.compile(r"^\+.*\bgh[pousr]_[A-Za-z0-9]{20,}\b", re.M)),
+    ("GitHub token", re.compile(r"^\+.*\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{22,})\b", re.M)),
     ("AWS access key", re.compile(r"^\+.*\bAKIA[0-9A-Z]{16}\b", re.M)),
+    ("API key", re.compile(r"^\+.*\bsk-[A-Za-z0-9_-]{20,}\b", re.M)),
+    ("URL credential", re.compile(r"^\+.*(?:postgres(?:ql)?|mysql|redis|mongodb)://[^/\s:@]+:[^/\s@]+@", re.M)),
 )
 
 
@@ -507,7 +511,142 @@ DOCUMENTS = (".md", ".rst", ".txt", ".adoc")
 
 
 def is_test(path: str) -> bool:
-    parts = path.split("/")
-    name = parts[-1]
-    return (name.startswith("test_") or name.endswith(("_test.py", "_test.go", "_spec.rb", "Test.java"))
-            or ".test." in name or ".spec." in name or bool({"tests", "test", "spec", "__tests__"} & set(parts[:-1])))
+    return is_test_path(path)
+
+
+_SKIP_TEST_RE = re.compile(
+    r"(?:@unittest\.skip|@pytest\.mark\.skip|unittest\.skipIf|\b(?:it|test|describe)\.skip\s*\(|\bxit\s*\(|\bxdescribe\s*\(|\bt\.Skip\s*\()"
+)
+_TEST_FUNC_RE = re.compile(r"(?:^\s*(?:async\s+)?def\s+(test_\w+)\s*\(|^\s*(?:it|test)\s*\(\s*['\"]([^'\"]+)['\"])", re.M)
+_ASSERT_RE = re.compile(r"(?:\bself\.assert\w*\s*\(|\bassert\s+|\bexpect\s*\(|\bassert\.|\bt\.(?:Error|Fatal)\w*\s*\()")
+_PUBLIC_DEF_RE = re.compile(r"^(?:def\s+([A-Za-z][A-Za-z0-9_]*)\s*\(|class\s+([A-Za-z][A-Za-z0-9_]*)\b|export\s+(?:default\s+)?(?:async\s+)?(?:function|const|class)\s+([A-Za-z][A-Za-z0-9_]*)\b)")
+
+
+def characterize_diff_problems(diff_text: str) -> list[str]:
+    """Check that a characterize diff adds meaningful test content (never deletion-only or no-op)."""
+    added_code = [
+        ln[1:] for ln in diff_text.splitlines()
+        if ln.startswith("+") and not ln.startswith("+++") and ln[1:].strip() and not ln[1:].strip().startswith("#")
+    ]
+    if not added_code:
+        return ["Characterization ticket must add test assertions (deletion-only or comment-only diff rejected)."]
+    return []
+
+
+def test_integrity_report(test_diff: str, prod_diff: str = "") -> dict:
+    """3-tier heuristic scan for Method: refactor (G23/R10). Never claims full semantic equivalence.
+
+    Tier 1 (blocked): newly added skip/disable markers or deleted test functions without replacement.
+    Tier 2 (review_required): reduced assertion count (e.g. parameterized consolidation) or public export changes.
+    Tier 3 (informational): formatting, imports, or renames.
+    """
+    added_skips: list[str] = []
+    removed_tests: list[str] = []
+    added_tests: list[str] = []
+    added_asserts = 0
+    removed_asserts = 0
+    export_changes: list[str] = []
+
+    for line in test_diff.splitlines():
+        if line.startswith("+") and not line.startswith("+++"):
+            body = line[1:]
+            if _SKIP_TEST_RE.search(body):
+                added_skips.append(body.strip()[:120])
+            m = _TEST_FUNC_RE.match(body)
+            if m:
+                added_tests.append(m.group(1) or m.group(2))
+            added_asserts += len(_ASSERT_RE.findall(body))
+        elif line.startswith("-") and not line.startswith("---"):
+            body = line[1:]
+            m = _TEST_FUNC_RE.match(body)
+            if m:
+                removed_tests.append(m.group(1) or m.group(2))
+            removed_asserts += len(_ASSERT_RE.findall(body))
+
+    for line in prod_diff.splitlines():
+        if (line.startswith("+") and not line.startswith("+++")) or (line.startswith("-") and not line.startswith("---")):
+            m = _PUBLIC_DEF_RE.match(line[1:])
+            if m:
+                name = m.group(1) or m.group(2) or m.group(3)
+                if name and not name.startswith("_") and name not in export_changes:
+                    export_changes.append(name)
+
+    unreplaced_deleted = [t for t in removed_tests if t not in added_tests]
+    all_deleted = bool(unreplaced_deleted and not added_tests and len(removed_tests) > 0)
+    consolidated = bool(unreplaced_deleted and added_tests and len(removed_tests) > len(added_tests))
+    tier1_blockers: list[str] = []
+    if added_skips:
+        tier1_blockers.append(f"added skip/disable marker(s): {added_skips[0]}")
+    if all_deleted:
+        tier1_blockers.append(f"deleted test function(s) without replacement: {', '.join(unreplaced_deleted[:5])}")
+
+    tier2_warnings: list[str] = []
+    if consolidated:
+        tier2_warnings.append(
+            f"test function count decreased ({len(removed_tests)} -> {len(added_tests)}); verify parameterized/consolidated coverage"
+        )
+    if added_asserts < removed_asserts:
+        tier2_warnings.append(
+            f"assertion count decreased ({removed_asserts} -> {added_asserts}); verify parameterized/consolidated coverage"
+        )
+    if export_changes:
+        tier2_warnings.append(f"public interface/export changed: {', '.join(export_changes[:8])}")
+
+    tier = 1 if tier1_blockers else (2 if (tier2_warnings or bool(test_diff.strip())) else 3)
+    return {
+        "tier": tier,
+        "heuristic": True,
+        "tier1_blockers": tier1_blockers,
+        "tier2_warnings": tier2_warnings,
+        "added_asserts": added_asserts,
+        "removed_asserts": removed_asserts,
+        "added_tests": added_tests,
+        "removed_tests": removed_tests,
+        "export_changes": export_changes,
+    }
+
+
+_ENV_EXAMPLE_NAMES = (".env.example", ".env.sample", ".env.template")
+_AMBIENT_ENV_VARS = frozenset({
+    "NODE_ENV", "CI", "PATH", "HOME", "USER", "PORT", "HOST", "TZ", "DEBUG",
+    "PWD", "TMPDIR", "PYTHONDONTWRITEBYTECODE", "VIRTUAL_ENV",
+})
+_ENV_REF_RE = re.compile(
+    r"(?:process\.env\.([A-Z][A-Z0-9_]*)|import\.meta\.env\.([A-Z][A-Z0-9_]*)|"
+    r"os\.environ\[\s*['\"]([A-Z][A-Z0-9_]*)['\"]\s*\]|"
+    r"os\.environ\.get\(\s*['\"]([A-Z][A-Z0-9_]*)['\"]|"
+    r"os\.getenv\(\s*['\"]([A-Z][A-Z0-9_]*)['\"])"
+)
+
+
+def undocumented_env_vars(diff_text: str, repo_root: Path) -> list[str]:
+    """Return sorted env var names referenced in added non-test diff lines but absent from .env.example (G9)."""
+    example_path = next((repo_root / name for name in _ENV_EXAMPLE_NAMES if (repo_root / name).is_file()), None)
+    if example_path is None:
+        return []
+    documented: set[str] = set()
+    for line in example_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        m = re.match(r"^\s*(?:export\s+)?([A-Z][A-Z0-9_]*)\s*=", line)
+        if m:
+            documented.add(m.group(1))
+    missing: set[str] = set()
+    cur_file = ""
+    for raw in diff_text.splitlines():
+        if raw.startswith("+++ b/"):
+            cur_file = raw[6:].strip()
+            continue
+        if raw.startswith("+") and not raw.startswith("+++"):
+            if cur_file and is_test_path(cur_file):
+                continue
+            for m in _ENV_REF_RE.finditer(raw[1:]):
+                name = next(g for g in m.groups() if g)
+                if name not in _AMBIENT_ENV_VARS and name not in documented:
+                    missing.add(name)
+    return sorted(missing)
+
+
+_MIGRATION_PATH_RE = re.compile(r"(?:^|/)(?:migrations|alembic|patches)(?:/|$)", re.I)
+
+
+def has_migration_paths(paths: list[str]) -> bool:
+    return any(_MIGRATION_PATH_RE.search(p.removeprefix("literal:").removeprefix("glob:")) for p in paths)

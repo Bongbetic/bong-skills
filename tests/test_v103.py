@@ -132,13 +132,15 @@ class Phase3Tests(unittest.TestCase):
     def test_zero_stall_continue_diagnose_and_amend_without_abandon(self) -> None:
         c = self.case
         c.to_red()
-        for i in range(3):
-            c.write("src/calc.py", tb.BAD + f"\n# try {i}\n")
+        for expr in ("a + b", "a * b", "a // b"):
+            c.write("src/calc.py", f"def sub(a, b): return {expr}\n")
             res = c.run_cmd("green", "1-T1")
         self.assertEqual(res["status"], "stopped")
-        self.assertIn("(4) continue in-place", res["next"])
-        # Non-destructive continue in the SAME worktree
-        cont = c.ok("continue", "1-T1", "--more-tries", "2", "--worker-model", "stronger", "--hint", "subtract not add")
+        self.assertIn("(2) continue in-place", res["next"])
+        # Non-destructive continue preview then confirm in the SAME worktree
+        cprev = c.ok("continue", "1-T1", "--more-tries", "2", "--worker-model", "stronger")
+        self.assertTrue(cprev["preview"])
+        cont = c.ok("continue", "1-T1", "--more-tries", "2", "--worker-model", "stronger", "--hint", "subtract not add", "--confirm")
         self.assertEqual(cont["worker_model"], "stronger")
         self.assertIn("subtract not add", cont["brief"])
         # Diagnose pass
@@ -204,8 +206,8 @@ class Phase3Tests(unittest.TestCase):
         stopped = c.run_cmd("diagnose", "1-T1", "--result", str(fenced_spec))
         self.assertEqual(stopped["status"], "stopped")
         self.assertTrue(stopped.get("spec_issue"))
-        # Continue in place and finish through merge.
-        c.ok("continue", "1-T1", "--more-tries", "2")
+        # Continue in place with --confirm and finish through merge.
+        c.ok("continue", "1-T1", "--more-tries", "2", "--confirm")
         c.write("src/calc.py", tb.GOOD)
         c.ok("green", "1-T1")
         rev = c.ok("review", "1-T1")
@@ -617,11 +619,11 @@ class Phase4Tests(unittest.TestCase):
         self.assertTrue(red["worker_resumable"])
         self.assertIn("Resume the worker", red["next"])
         self.assertIn("delta_file", red["next"])
-        c.write("src/calc.py", tb.BAD + "\n# 1\n")
+        c.write("src/calc.py", "def sub(a, b): return a + b\n")
         f1 = c.run_cmd("green", "1-T1", "--compact")
         self.assertTrue(f1["worker_resumable"])
         self.assertIn("Resume the worker", f1["next"])
-        c.write("src/calc.py", tb.BAD + "\n# 2\n")
+        c.write("src/calc.py", "def sub(a, b): return a * b\n")
         f2 = c.run_cmd("green", "1-T1", "--compact")
         self.assertFalse(f2["worker_resumable"])
         self.assertNotIn("delta_file", f2)

@@ -208,3 +208,14 @@ def validate_id(value: Any) -> str:
     if not _ID_PATTERN.fullmatch(text):
         raise ValueError(f"invalid id {value!r}: expected digits with an optional leading '#'")
     return text.removeprefix("#")
+
+
+def is_test_path(path: str) -> bool:
+    """Shared test-path classifier across build, design, and planning checks."""
+    clean = path.strip().removeprefix("literal:").removeprefix("glob:")
+    while clean.startswith("./"):
+        clean = clean[2:]
+    parts = clean.split("/")
+    name = parts[-1]
+    return (name.startswith("test_") or name.endswith(("_test.py", "_test.go", "_spec.rb", "Test.java"))
+            or ".test." in name or ".spec." in name or bool({"tests", "test", "spec", "__tests__"} & set(parts[:-1])))

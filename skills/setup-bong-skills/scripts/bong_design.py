@@ -9,20 +9,25 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from bong_build_checks import blob, git
-from bong_common import masked_lines
+from bong_common import is_test_path, masked_lines
 
 UI_EXTENSIONS = (".html", ".htm", ".css", ".scss", ".sass", ".less", ".jsx", ".tsx", ".vue", ".svelte")
-_HEX_RE = re.compile(r"(?<![&\w/-])#([0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{3})\b")
+_HEX_RE = re.compile(r"(?<![&\w/-])#([0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{4}|[0-9a-fA-F]{3})\b")
+_RGB_RE = re.compile(r"\brgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})(?:\s*[,/]\s*[\d.]+%?)?\s*\)", re.I)
+_HSL_RE = re.compile(r"\bhsla?\(\s*([\d.]+)(?:deg)?\s*,\s*([\d.]+)%\s*,\s*([\d.]+)%(?:\s*[,/]\s*[\d.]+%?)?\s*\)", re.I)
+_CSS_ID_SEL_RE = re.compile(r"(?:^|[,}\s])#[A-Za-z][A-Za-z0-9_-]*(?=\s*(?:[,{.:#\[\>+~]|::))")
 _NON_COLOR_CTX_RE = re.compile(r"(?:id|href|for|src|data-[\w-]+)\s*=\s*['\"]?$", re.I)
 _CSS_VAR_RE = re.compile(r"(--[A-Za-z0-9_-]+)\s*:\s*([^;]+);")
-_FONT_CTX_RE = re.compile(r"(?:font-family\s*:|fonts\.googleapis\.com|@import\b|font-\[)", re.I)
+_FONT_CTX_RE = re.compile(r"(?:font-family\s*:|\bfont\s*:|\bfontFamily\s*:|fonts\.googleapis\.com|@import\b|font-\[)", re.I)
 _OUTLINE_NONE_RE = re.compile(r"\boutline\s*:\s*(?:0|none)\b", re.I)
 _IMG_TAG_RE = re.compile(r"<img\b([^>]*)>", re.I)
 _COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+_APPROVED_VAL_RE = re.compile(r"^(?:draft|approved|none|superseded|pending|\d{4}-\d{2}-\d{2})$", re.I)
+_FORBIDDEN_PROTO_PARTS = frozenset({".bong", ".git", "node_modules"})
 
 
 def _sha(data: Any) -> str:
@@ -30,16 +35,24 @@ def _sha(data: Any) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
+def composite_revision(markdown_rev: str, designs: dict[str, Any] | None) -> str:
+    """Return composite approval revision covering plan Markdown + sorted bound design hashes (G1/H1)."""
+    if not designs:
+        return markdown_rev
+    pairs = sorted((k, str(v.get("sha256", ""))) for k, v in designs.items())
+    return _sha({"plan": markdown_rev, "designs": pairs})
+
+
 def is_ui_path(path: str) -> bool:
     clean = path.strip().removeprefix("literal:").removeprefix("glob:").lower()
-    if clean.startswith("docs/prototypes/"):
+    if clean.startswith("docs/prototypes/") or is_test_path(path):
         return False
     return clean.endswith(UI_EXTENSIONS)
 
 
 def is_design_doc(path: str, text: str | None = None) -> bool:
-    lower = path.strip().lower()
-    if lower == "design.md" or lower.endswith("/design.md"):
+    lower = path.strip().removeprefix("./").lower()
+    if lower in ("design.md", "docs/design.md") or (lower.startswith("docs/design/") and lower.endswith(".md")):
         return True
     if text:
         if re.search(r"(?mi)^#\s+UI Design Contract\b|^##\s+Screen:\s+\S+|^Strict-Tokens:\s*", text):
@@ -56,7 +69,46 @@ def _normalize_hex(raw: str) -> str:
     h = raw.lstrip("#").lower()
     if len(h) == 3:
         h = "".join(c * 2 for c in h)
+    elif len(h) == 4:
+        h = "".join(c * 2 for c in h[:3])
+    elif len(h) == 8:
+        h = h[:6]
     return "#" + h
+
+
+def _rgb_to_hex(r: int, g: int, b: int) -> str:
+    return f"#{max(0, min(255, r)):02x}{max(0, min(255, g)):02x}{max(0, min(255, b)):02x}"
+
+
+def _hsl_to_hex(h: float, s: float, l: float) -> str:
+    import colorsys
+    r, g, b = colorsys.hls_to_rgb((h % 360.0) / 360.0, max(0.0, min(1.0, l / 100.0)), max(0.0, min(1.0, s / 100.0)))
+    return _rgb_to_hex(round(r * 255), round(g * 255), round(b * 255))
+
+
+def _nearest_token_hint(norm_hex: str, allowed_hexes: set[str], var_by_hex: dict[str, str]) -> str:
+    if not allowed_hexes or len(norm_hex) != 7:
+        return ""
+    try:
+        r1, g1, b1 = int(norm_hex[1:3], 16), int(norm_hex[3:5], 16), int(norm_hex[5:7], 16)
+    except ValueError:
+        return ""
+    best_dist = None
+    best_hex = ""
+    for cand in allowed_hexes:
+        if len(cand) != 7:
+            continue
+        try:
+            r2, g2, b2 = int(cand[1:3], 16), int(cand[3:5], 16), int(cand[5:7], 16)
+        except ValueError:
+            continue
+        dist = (r1 - r2) ** 2 + (g1 - g2) ** 2 + (b1 - b2) ** 2
+        if best_dist is None or dist < best_dist:
+            best_dist, best_hex = dist, cand
+    if not best_hex:
+        return ""
+    var_name = var_by_hex.get(best_hex)
+    return f" Nearest approved: {var_name} ({best_hex})." if var_name else f" Nearest approved: {best_hex}."
 
 
 def _extract_hexes(text: str) -> set[str]:
@@ -87,10 +139,10 @@ def parse_design_doc(text: str) -> dict[str, Any]:
     strict_raw = header.get("strict-tokens", "true").lower()
     strict_tokens = strict_raw not in ("false", "0", "no", "off")
 
-    # Locate level-2/3 sections.
+    # Locate level-2 sections only so ### subsections never prematurely cut off Design Tokens or Screen blocks.
     headings: list[tuple[int, int, str]] = []
     for i, ln in enumerate(visible):
-        m = re.match(r"^\s*(#{2,3})\s+(.+?)\s*$", ln)
+        m = re.match(r"^\s*(##)\s+(.+?)\s*$", ln)
         if m:
             headings.append((i, len(m.group(1)), m.group(2).strip()))
 
@@ -117,24 +169,32 @@ def parse_design_doc(text: str) -> dict[str, Any]:
             raw_tokens_section = raw_sec
             for ln in vis_lines:
                 fm = re.match(r"^\s*(?:-\s*)?([A-Za-z][A-Za-z0-9 -]*):\s*(.+?)\s*$", ln)
-                if not fm:
-                    continue
-                key = fm.group(1).strip().lower()
-                val = fm.group(2).strip()
-                if key == "tokens-file":
-                    cleaned = val.strip("`")
-                    if cleaned.lower() not in ("none", "n/a", "-", "pending"):
-                        tokens_file = cleaned
-                elif key == "palette":
-                    palette.update(_extract_hexes(val))
-                elif key == "fonts":
-                    fonts.extend(_split_csv(val))
-                elif key == "disallow-fonts":
-                    disallow_fonts.extend(_split_csv(val))
-                elif key == "disallow-patterns":
-                    disallow_patterns.extend(_split_csv(val))
-            # Also collect any explicit hex colors listed anywhere in Design Tokens.
-            palette.update(_extract_hexes("\n".join(vis_lines)))
+                if fm:
+                    key = fm.group(1).strip().lower()
+                    val = fm.group(2).strip()
+                    if key == "strict-tokens":
+                        strict_tokens = val.strip("`").lower() not in ("false", "0", "no", "off")
+                        continue
+                    if key == "tokens-file":
+                        cleaned = val.strip("`")
+                        if cleaned.lower() not in ("none", "n/a", "-", "pending"):
+                            tokens_file = cleaned
+                        continue
+                    elif key == "palette":
+                        palette.update(_extract_hexes(val))
+                        continue
+                    elif key == "fonts":
+                        fonts.extend(_split_csv(val))
+                        continue
+                    elif key == "disallow-fonts":
+                        disallow_fonts.extend(_split_csv(val))
+                        continue
+                    elif key == "disallow-patterns":
+                        disallow_patterns.extend(_split_csv(val))
+                        continue
+                # Exclude Disallow-* lines from approved palette extraction.
+                if not re.match(r"^\s*(?:-\s*)?disallow[-a-z]*\s*:", ln, re.I):
+                    palette.update(_extract_hexes(ln))
         elif t_low == "approved prototype":
             for ln in vis_lines:
                 for p in re.findall(r"`([^`\s]+\.(?:html?|tsx?|jsx?|svg))`", ln, re.I):
@@ -190,6 +250,16 @@ def extract_css_tokens(css_text: str) -> tuple[set[str], set[str]]:
     return vars_found, hexes
 
 
+def extract_css_var_hex_map(css_text: str) -> dict[str, str]:
+    """Map normalized hex -> first CSS custom property name for nearest-token lint hints."""
+    out: dict[str, str] = {}
+    for m in _CSS_VAR_RE.finditer(css_text):
+        var_name, val = m.group(1), m.group(2)
+        for hm in _HEX_RE.finditer(val):
+            out.setdefault(_normalize_hex(hm.group(1)), var_name)
+    return out
+
+
 def parse_design_refs(raw: str | list[str] | None) -> list[tuple[str, str | None]]:
     """Parse Design: values such as 'docs/design.md#loans' into (doc_path, screen_id_or_None)."""
     if not raw:
@@ -198,7 +268,7 @@ def parse_design_refs(raw: str | list[str] | None) -> list[tuple[str, str | None
     out: list[tuple[str, str | None]] = []
     for item in items:
         clean = item.strip().strip("`")
-        if not clean or clean.lower() in ("none", "n/a", "-"):
+        if not clean or clean.lower() in ("none", "n/a", "-") or clean.lower().startswith("none ("):
             continue
         if "#" in clean:
             doc, _, screen = clean.partition("#")
@@ -206,6 +276,15 @@ def parse_design_refs(raw: str | list[str] | None) -> list[tuple[str, str | None
         else:
             out.append((clean, None))
     return out
+
+
+def design_omission_reason(raw: str | list[str] | None) -> str | None:
+    """Return explicit reason when a ticket declares `- Design: none (<reason>)`."""
+    if not raw:
+        return None
+    text = raw if isinstance(raw, str) else ", ".join(str(x) for x in raw)
+    m = re.match(r"^\s*none\s*\((.+?)\)\s*$", text.strip().strip("`"), re.I)
+    return m.group(1).strip() if m and m.group(1).strip() else None
 
 
 def _read_text(root: Path, ref: str | None, rel: str) -> str | None:
@@ -233,8 +312,20 @@ def _blob_sha(root: Path, ref: str | None, rel: str) -> str | None:
 
 
 def _is_forbidden_prototype_path(rel: str) -> bool:
-    norm = rel.strip().lstrip("./")
-    return norm.startswith(".bong/") or norm == ".bong" or norm.startswith("/") or ".." in Path(norm).parts
+    raw = (rel or "").strip()
+    if not raw or raw.startswith("/") or "\\" in raw or "\x00" in raw or re.match(r"^[A-Za-z]:", raw):
+        return True
+    norm = raw
+    while norm.startswith("./"):
+        norm = norm[2:]
+    if not norm:
+        return True
+    posix = PurePosixPath(norm)
+    if posix.is_absolute() or ".." in posix.parts:
+        return True
+    if posix.parts and posix.parts[0] in _FORBIDDEN_PROTO_PARTS:
+        return True
+    return False
 
 
 def compute_binding(root: Path, ref: str | None, doc_path: str, screen_id: str | None) -> tuple[dict[str, Any] | None, str | None]:
@@ -252,7 +343,7 @@ def compute_binding(root: Path, ref: str | None, doc_path: str, screen_id: str |
     tokens_sha = None
     if tokens_file:
         if _is_forbidden_prototype_path(tokens_file):
-            return None, f"Tokens-File '{tokens_file}' cannot live under '.bong/' or outside the project; use docs/prototypes/."
+            return None, f"Tokens-File '{tokens_file}' cannot live under '.bong/', '.git/', 'node_modules/', or outside the project; use docs/prototypes/."
         tokens_sha = _blob_sha(root, ref, tokens_file)
         if not tokens_sha:
             return None, f"Tokens-File '{tokens_file}' referenced by {doc_path} is missing or uncommitted."
@@ -260,12 +351,15 @@ def compute_binding(root: Path, ref: str | None, doc_path: str, screen_id: str |
     prototype_sha = None
     version = ""
     screen_raw = ""
-    if screen_id:
+    if screen_id and screen_id != "tokens":
         screen = parsed["screens"].get(screen_id)
         if not screen:
             return None, f"Screen '{screen_id}' was not found under '## Screen: {screen_id}' in {doc_path}."
         if screen["status"] != "approved":
             return None, f"Screen '{screen_id}' in {doc_path} has Status: {screen['status'] or 'missing'} (must be 'approved')."
+        approved_val = (screen.get("approved") or "").strip()
+        if approved_val and not _APPROVED_VAL_RE.match(approved_val):
+            return None, f"Screen '{screen_id}' in {doc_path} has invalid Approved value '{approved_val}' (use YYYY-MM-DD, draft, approved, none, or superseded)."
         version = screen["version"]
         if not version or version.lower() in ("pending", "tbd", "none"):
             return None, f"Screen '{screen_id}' in {doc_path} must declare a concrete Version (e.g. v1)."
@@ -273,25 +367,25 @@ def compute_binding(root: Path, ref: str | None, doc_path: str, screen_id: str |
         if not prototype_path or prototype_path.lower() in ("pending", "tbd", "none"):
             return None, f"Screen '{screen_id}' in {doc_path} must declare a committed Prototype path."
         if _is_forbidden_prototype_path(prototype_path):
-            return None, f"Prototype '{prototype_path}' cannot live under '.bong/' (excluded from Git); store it in docs/prototypes/."
+            return None, f"Prototype '{prototype_path}' cannot live under '.bong/', '.git/', 'node_modules/', or outside the project; store it in docs/prototypes/."
         prototype_sha = _blob_sha(root, ref, prototype_path)
         if not prototype_sha:
             return None, f"Prototype '{prototype_path}' for screen '{screen_id}' is missing or uncommitted."
         screen_raw = screen["raw"]
     else:
-        # Doc-level binding: verify any approved screen prototypes or legacy prototypes exist and aren't under .bong/.
+        # H3: #tokens / doc-level binding hashes header + Design Tokens + tokens_sha, excluding screen prose.
         for sc in parsed["screens"].values():
             if sc["status"] == "approved" and sc["prototype"]:
                 if _is_forbidden_prototype_path(sc["prototype"]):
-                    return None, f"Prototype '{sc['prototype']}' cannot live under '.bong/'; move it to docs/prototypes/."
+                    return None, f"Prototype '{sc['prototype']}' cannot live under '.bong/', '.git/', 'node_modules/', or outside the project; move it to docs/prototypes/."
                 if not _blob_sha(root, ref, sc["prototype"]):
                     return None, f"Prototype '{sc['prototype']}' for approved screen '{sc['id']}' is missing or uncommitted."
         for lp in parsed["legacy_prototypes"]:
             if _is_forbidden_prototype_path(lp):
-                return None, f"Prototype '{lp}' cannot live under '.bong/'; move it to docs/prototypes/."
+                return None, f"Prototype '{lp}' cannot live under '.bong/', '.git/', 'node_modules/', or outside the project; move it to docs/prototypes/."
             if not _blob_sha(root, ref, lp):
                 return None, f"Prototype '{lp}' referenced by {doc_path} is missing or uncommitted."
-        screen_raw = text
+        screen_raw = ""
 
     fp_payload = {
         "doc": doc_path,
@@ -321,20 +415,30 @@ def compute_binding(root: Path, ref: str | None, doc_path: str, screen_id: str |
     }, None
 
 
-def validate_plan_designs(
+def analyze_plan_designs(
     root: Path,
     checkout_head: str | None,
     current_sources: dict[str, Path],
     ticket_intents: dict[str, dict[str, Any]],
-) -> tuple[dict[str, dict[str, Any]], dict[str, list[str]], list[tuple[str, str, str]]]:
+    *,
+    contract_version: int = 1,
+) -> tuple[dict[str, dict[str, Any]], dict[str, list[str]], list[tuple[str, str, str]], list[str], dict[str, str]]:
     """Validate design docs and ticket Design: bindings for accept / plan lint.
 
-    Returns (bindings_by_key, ticket_binding_keys, problems[(problem, fix, kind)]).
+    Returns (bindings_by_key, ticket_binding_keys, problems, warnings, design_omitted_by_ticket).
     """
     problems: list[tuple[str, str, str]] = []
+    warnings: list[str] = []
     bindings: dict[str, dict[str, Any]] = {}
     ticket_keys: dict[str, list[str]] = {}
+    design_omitted: dict[str, str] = {}
     checked_keys: set[str] = set()
+
+    # Check whether default docs/design.md explicitly declares Status: none.
+    default_design_path = root / "docs" / "design.md"
+    default_status = ""
+    if default_design_path.is_file():
+        default_status = parse_design_doc(default_design_path.read_text(encoding="utf-8", errors="replace"))["status"]
 
     # 1. Validate any design document listed as `current` in ## Sources.
     for rel, full in current_sources.items():
@@ -355,6 +459,10 @@ def validate_plan_designs(
     for ref, intent in ticket_intents.items():
         content = intent.get("content", intent)
         raw_design = content.get("design") or []
+        omission = design_omission_reason(raw_design)
+        if omission:
+            design_omitted[ref] = omission
+            continue
         refs = parse_design_refs(raw_design)
         keys_for_ticket: list[str] = []
         for doc_path, screen_id in refs:
@@ -378,19 +486,37 @@ def validate_plan_designs(
         if keys_for_ticket:
             ticket_keys[ref] = keys_for_ticket
         else:
-            # 3. Guard against UI tickets proceeding while docs/design.md is still Status: pending.
             touches = content.get("touches", [])
             if any(is_ui_path(t) for t in touches):
-                default_design = root / "docs" / "design.md"
-                if default_design.is_file():
-                    dtext = default_design.read_text(encoding="utf-8", errors="replace")
-                    dparsed = parse_design_doc(dtext)
-                    if dparsed["status"] == "pending":
-                        problems.append((
-                            f"Ticket {ref} touches UI files while docs/design.md is still Status: pending.",
-                            "Run bong-prototype to iterate/approve the UI design (setting Status: active) or set Status: none if no UI contract applies.",
-                            "design",
-                        ))
+                if default_status == "pending":
+                    problems.append((
+                        f"Ticket {ref} touches UI files while docs/design.md is still Status: pending.",
+                        "Run bong-prototype to iterate/approve the UI design (setting Status: active) or set Status: none if no UI contract applies.",
+                        "design",
+                    ))
+                elif default_status == "none":
+                    warnings.append(
+                        f"Ticket {ref} touches UI files while docs/design.md declares Status: none (no UI contract enforced)."
+                    )
+                elif contract_version >= 2 and default_design_path.is_file() and default_status == "active":
+                    problems.append((
+                        f"Ticket {ref} touches UI files without an explicit `- Design:` binding while docs/design.md is active.",
+                        "Add `- Design: docs/design.md#<screen>` (or `#tokens`), or `- Design: none (<reason>)` if intentionally exempt.",
+                        "design",
+                    ))
+    return bindings, ticket_keys, problems, warnings, design_omitted
+
+
+def validate_plan_designs(
+    root: Path,
+    checkout_head: str | None,
+    current_sources: dict[str, Path],
+    ticket_intents: dict[str, dict[str, Any]],
+) -> tuple[dict[str, dict[str, Any]], dict[str, list[str]], list[tuple[str, str, str]]]:
+    """Backwards-compatible 3-tuple wrapper around analyze_plan_designs."""
+    bindings, ticket_keys, problems, _, _ = analyze_plan_designs(
+        root, checkout_head, current_sources, ticket_intents, contract_version=1,
+    )
     return bindings, ticket_keys, problems
 
 
@@ -416,7 +542,8 @@ def check_design_drift(root: Path, expected_bindings: dict[str, dict[str, Any]])
     return drifts
 
 
-def scoped_design_excerpt(folder: Path | str, binding_keys: list[str], max_bytes: int = 2400) -> str:
+def scoped_design_excerpt(folder: Path | str, binding_keys: list[str], max_bytes: int = 2400, *,
+                          design_ref: str | None = None) -> str:
     """Render ONLY the compact design header, Design Tokens, and bound Screen section(s) for a UI ticket."""
     if not binding_keys:
         return ""
@@ -431,10 +558,9 @@ def scoped_design_excerpt(folder: Path | str, binding_keys: list[str], max_bytes
 
     chunks: list[str] = []
     for doc, screen_ids in by_doc.items():
-        full = root / doc
-        if not full.is_file():
+        text = _read_text(root, design_ref, doc)
+        if text is None:
             continue
-        text = full.read_text(encoding="utf-8", errors="replace")
         parsed = parse_design_doc(text)
         meta = [f"doc={doc}", f"strict_tokens={str(parsed['strict_tokens']).lower()}"]
         for k in ("surface", "density", "motion"):
@@ -450,12 +576,19 @@ def scoped_design_excerpt(folder: Path | str, binding_keys: list[str], max_bytes
     if not chunks:
         return ""
     combined = "\n\n".join(chunks)
-    if len(combined.encode("utf-8")) > max_bytes:
-        combined = combined[:max_bytes] + "\n...[truncated; read full design doc at path above]"
+    encoded = combined.encode("utf-8")
+    if len(encoded) > max_bytes:
+        combined = encoded[:max_bytes].decode("utf-8", errors="ignore") + "\n...[truncated; read full design doc at path above]"
     return combined + "\n"
 
 
-def lint_ui_diff(diff_text: str, folder: Path | str, binding_keys: list[str]) -> tuple[list[dict[str, Any]], bool]:
+def git_ui_diff(root: Path | str, base: str, head: str) -> str:
+    """Deterministic unified diff immune to user git diff config, colors, or external diff tools."""
+    return git(Path(root), "diff", "--no-ext-diff", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", "-U0", base, head, check=False)
+
+
+def lint_ui_diff(diff_text: str, folder: Path | str, binding_keys: list[str], *,
+                 design_ref: str | None = None) -> tuple[list[dict[str, Any]], bool]:
     """Deterministic zero-LLM UI diff linter against bound docs/design.md contract(s).
 
     Returns (violations, strict_mode). Violations block `green` when strict_mode is True.
@@ -465,6 +598,7 @@ def lint_ui_diff(diff_text: str, folder: Path | str, binding_keys: list[str]) ->
     root = Path(folder)
     docs_seen: set[str] = set()
     allowed_hexes: set[str] = set()
+    var_by_hex: dict[str, str] = {}
     approved_fonts: set[str] = set()
     disallow_fonts: set[str] = set()
     disallow_patterns: list[str] = ["lorem ipsum"]
@@ -476,10 +610,10 @@ def lint_ui_diff(diff_text: str, folder: Path | str, binding_keys: list[str]) ->
         if doc in docs_seen:
             continue
         docs_seen.add(doc)
-        full = root / doc
-        if not full.is_file():
+        text = _read_text(root, design_ref, doc)
+        if text is None:
             continue
-        parsed = parse_design_doc(full.read_text(encoding="utf-8", errors="replace"))
+        parsed = parse_design_doc(text)
         if parsed["strict_tokens"]:
             strict_mode = True
         allowed_hexes.update(parsed["palette"])
@@ -490,10 +624,11 @@ def lint_ui_diff(diff_text: str, folder: Path | str, binding_keys: list[str]) ->
                 disallow_patterns.append(pat)
         if parsed["tokens_file"]:
             tokens_files.add(parsed["tokens_file"].lstrip("./"))
-            tf = root / parsed["tokens_file"]
-            if tf.is_file():
-                _, css_hexes = extract_css_tokens(tf.read_text(encoding="utf-8", errors="replace"))
+            css_text = _read_text(root, design_ref, parsed["tokens_file"])
+            if css_text is not None:
+                _, css_hexes = extract_css_tokens(css_text)
                 allowed_hexes.update(css_hexes)
+                var_by_hex.update(extract_css_var_hex_map(css_text))
 
     # Disallowed fonts never override explicitly approved fonts.
     disallow_fonts -= approved_fonts
@@ -529,20 +664,44 @@ def lint_ui_diff(diff_text: str, folder: Path | str, binding_keys: list[str]) ->
         has_focus_visible = ":focus-visible" in joined_lower or "focus-visible:" in joined_lower
         for num, line in lines:
             low = line.lower()
-            # 1. Off-palette hardcoded hex colors
+            # 1. Off-palette hardcoded colors (hex, rgb/rgba, hsl/hsla), skipping CSS ID selectors.
             if allowed_hexes:
+                id_spans = [m.span() for m in _CSS_ID_SEL_RE.finditer(line)]
                 for m in _HEX_RE.finditer(line):
                     prefix = line[: m.start()]
                     if _NON_COLOR_CTX_RE.search(prefix):
                         continue
+                    if any(s <= m.start() < e for s, e in id_spans):
+                        continue
                     norm = _normalize_hex(m.group(1))
                     if norm not in allowed_hexes:
+                        hint = _nearest_token_hint(norm, allowed_hexes, var_by_hex)
                         violations.append({
                             "file": path,
                             "line": num,
                             "rule": "off-palette-color",
                             "message": f"Hardcoded color {m.group(0)} is not in approved design palette/tokens "
-                                       f"({', '.join(sorted(allowed_hexes)[:6])}). Use approved CSS token variables or palette values.",
+                                       f"({', '.join(sorted(allowed_hexes)[:6])}). Use approved CSS token variables or palette values.{hint}",
+                        })
+                for rm in _RGB_RE.finditer(line):
+                    norm = _rgb_to_hex(int(rm.group(1)), int(rm.group(2)), int(rm.group(3)))
+                    if norm not in allowed_hexes:
+                        hint = _nearest_token_hint(norm, allowed_hexes, var_by_hex)
+                        violations.append({
+                            "file": path,
+                            "line": num,
+                            "rule": "off-palette-color",
+                            "message": f"Hardcoded color {rm.group(0)} ({norm}) is not in approved design palette/tokens.{hint}",
+                        })
+                for hm in _HSL_RE.finditer(line):
+                    norm = _hsl_to_hex(float(hm.group(1)), float(hm.group(2)), float(hm.group(3)))
+                    if norm not in allowed_hexes:
+                        hint = _nearest_token_hint(norm, allowed_hexes, var_by_hex)
+                        violations.append({
+                            "file": path,
+                            "line": num,
+                            "rule": "off-palette-color",
+                            "message": f"Hardcoded color {hm.group(0)} ({norm}) is not in approved design palette/tokens.{hint}",
                         })
             # 2. Disallowed fonts
             if disallow_fonts and _FONT_CTX_RE.search(line):

@@ -8,7 +8,7 @@
   <p>Step-by-step guardrails that help AI coding assistants plan clearly, build safely, and double-check their own work.</p>
 </div>
 
-**[Bong Skills v10.4.0](https://github.com/Bongbetic/bong-skills/releases/tag/v10.4.0)** · [Changelog](CHANGELOG.md)
+**[Bong Skills v10.5.0](https://github.com/Bongbetic/bong-skills/releases/tag/v10.5.0)** · [Changelog](CHANGELOG.md)
 
 Normally, when you ask an AI coding assistant to build something or fix a problem, it jumps straight into editing files—and sometimes breaks things that already worked, misunderstands what you wanted, or misses edge cases.
 

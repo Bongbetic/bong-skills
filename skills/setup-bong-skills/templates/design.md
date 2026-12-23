@@ -22,9 +22,8 @@ Keep change requests separate from approved screens. -->
 - Disallow-Fonts: Inter, Roboto, Arial
 - Disallow-Patterns: lorem ipsum, #6366f1, #8b5cf6
 
+<!-- Example screen block (uncomment and copy one per approved screen; store prototypes in `docs/prototypes/<screen-id>-v1.html`, never `.bong/`):
 ## Screen: example-screen
-
-<!-- Replace or add one `## Screen: <screen-id>` section per approved screen. Store prototypes in `docs/prototypes/<screen-id>-v1.html` (never `.bong/`).
 - Version: v1
 - Status: pending
 - Prototype: docs/prototypes/example-screen-v1.html

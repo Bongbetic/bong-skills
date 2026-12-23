@@ -1340,7 +1340,8 @@ class Authority:
                 raise AuthorityError("protected Red event reference is required")
             red = _load_observation(db, project_id, assignment, attempt_key, evidence["event_id"])
             method = content.get("method", "tdd")  # Only the approved intent decides the method.
-            _check_red(red, evidence, cycle, decision_snapshot["condition"]["current"], request["actor"], method)
+            _check_red(red, evidence, cycle, decision_snapshot["condition"]["current"], request["actor"], method,
+                       allow_deferred=bool(content.get("bootstrap")))
             if phase in ("refactor", "review"):
                 if not _text(cycle.get("green_event_id")) or not _text(cycle.get("implementation_event_id")):
                     raise AuthorityError("protected implementation and Green event references are required")
@@ -1430,7 +1431,7 @@ class Authority:
             fields = ("condition_fingerprint", "attempt", "baseline", "sequence", "observation", "assurance")
             kind = "keeps" if (method == "tdd" and criteria[item["condition"]].get("keeps")) else method
             _check_red(red, {key: red.get(key) for key in fields}, cycle, _fingerprint(criteria[item["condition"]]),
-                       actor, kind)
+                       actor, kind, allow_deferred=bool(content.get("bootstrap")))
             _check_implementation(implementation, red, red_id, cycle, actor)
             _check_green(green, red, red_id, cycle, actor, implementation, impl_id, kind)
             _check_host_result(db, project_id, parent, assignment, attempt, launch_payload, actor, head, green,
@@ -1452,12 +1453,39 @@ class Authority:
                 return data["new_actor"]
         return launch_payload.get("actor")
 
-    def rebind_attempt_actor(self, project_id, parent, assignment, attempt_key, new_actor, reason, owner_generation):
-        """Record an audited in-place worker model/actor switch on an active attempt."""
+    def has_approval(self, project_id, approval_id):
+        """Read-only check whether an approval row exists."""
+        self._project(project_id)
+        with self._connection() as db:
+            row = db.execute("SELECT project,parent,fingerprint,actor,active FROM approvals WHERE id=?", (approval_id,)).fetchone()
+            return None if row is None else dict(row)
+
+    def has_event(self, project_id, assignment, attempt_key, event_id):
+        """Read-only check whether an event row exists."""
+        self._project(project_id)
+        with self._connection() as db:
+            row = db.execute(
+                "SELECT payload,fingerprint FROM events WHERE project=? AND assignment=? AND attempt_key=? AND event_id=?",
+                (project_id, assignment, attempt_key, event_id),
+            ).fetchone()
+            return None if row is None else {"payload": json.loads(row["payload"]), "fingerprint": row["fingerprint"]}
+
+    def rebind_attempt_actor(self, project_id, parent, assignment, attempt_key, new_actor, reason, owner_generation, *, event_id=None):
+        """Record an audited in-place worker model/actor switch on an active attempt (replay-idempotent when event_id is supplied)."""
         self._project(project_id)
         _require_texts(parent, assignment, attempt_key, new_actor, reason)
         with self._transaction(owner_generation) as db:
             parent = self._parent(db, project_id, parent)
+            if event_id is not None:
+                existing_ev = db.execute(
+                    "SELECT payload,fingerprint FROM events WHERE project=? AND assignment=? AND attempt_key=? AND event_id=?",
+                    (project_id, assignment, attempt_key, event_id),
+                ).fetchone()
+                if existing_ev is not None:
+                    ev_data = json.loads(existing_ev["payload"])
+                    if ev_data.get("kind") == "rebind-actor" and ev_data.get("new_actor") == new_actor and ev_data.get("reason") == reason:
+                        return {"state": "already_recorded", "event_id": event_id, "actor": new_actor}
+                    raise AuthorityError("rebind event identifier conflicts with protected history")
             attempt = db.execute(
                 "SELECT * FROM attempts WHERE project=? AND parent=? AND assignment=? AND attempt_key=?",
                 (project_id, parent, assignment, attempt_key),
@@ -1471,12 +1499,13 @@ class Authority:
             if launch is None or launch["state"] != "completed" or launch["outcome"] != "completed":
                 raise AuthorityError("protected completed launch is required")
             previous = self._effective_actor(db, project_id, assignment, attempt_key, json.loads(launch["payload"]))
-            seq = db.execute(
-                "SELECT COUNT(*) FROM events WHERE project=? AND assignment=? AND attempt_key=? "
-                "AND event_id LIKE 'rebind-actor:%'",
-                (project_id, assignment, attempt_key),
-            ).fetchone()[0] + 1
-            event_id = f"rebind-actor:{attempt_key}:{seq}"
+            if event_id is None:
+                seq = db.execute(
+                    "SELECT COUNT(*) FROM events WHERE project=? AND assignment=? AND attempt_key=? "
+                    "AND event_id LIKE 'rebind-actor:%'",
+                    (project_id, assignment, attempt_key),
+                ).fetchone()[0] + 1
+                event_id = f"rebind-actor:{attempt_key}:{seq}"
             payload = {"kind": "rebind-actor", "attempt": attempt_key, "previous_actor": previous,
                        "new_actor": new_actor, "reason": reason, "label": "reported"}
             encoded, digest = _json(payload), _fingerprint(payload)
@@ -1486,7 +1515,7 @@ class Authority:
 
     def amend_attempt_scope(self, project_id, parent, assignment, attempt_key, content, new_fingerprint,
                             selectors, approval_id, actor, owner_generation):
-        """Record a user-confirmed in-place scope amendment on an active attempt."""
+        """Record a user-confirmed in-place scope amendment on an active attempt (replay-idempotent)."""
         self._project(project_id)
         _require_texts(parent, assignment, attempt_key, new_fingerprint, approval_id, actor)
         if not isinstance(content, dict) or not isinstance(selectors, list) or not selectors:
@@ -1498,10 +1527,20 @@ class Authority:
             validate_selector(sel)
         with self._transaction(owner_generation) as db:
             parent = self._parent(db, project_id, parent)
+            existing_app = db.execute(
+                "SELECT project,parent,fingerprint,actor,active FROM approvals WHERE id=?",
+                (approval_id,),
+            ).fetchone()
             attempt = db.execute(
                 "SELECT * FROM attempts WHERE project=? AND parent=? AND assignment=? AND attempt_key=?",
                 (project_id, parent, assignment, attempt_key),
             ).fetchone()
+            if existing_app is not None:
+                if (tuple(existing_app) == (project_id, parent, new_fingerprint, actor, 1)
+                        and attempt is not None and attempt["fingerprint"] == new_fingerprint
+                        and json.loads(attempt["selectors"]) == list(selectors)):
+                    return {"state": "already_recorded", "approval_id": approval_id, "fingerprint": new_fingerprint}
+                raise AuthorityError("amend approval identifier conflicts with protected history")
             if attempt is None or attempt["state"] != "reserved":
                 raise AuthorityError("active reserved attempt is required to amend scope")
             intent = db.execute(
@@ -1672,21 +1711,23 @@ def _load_observation(db, project_id, assignment, attempt_key, event_id):
 # Methods other than tdd record a "before" observation in place of Red and an "after" one in place of Green.
 _BEFORE = {"tdd": ("red", "intended_failure", ()), "check": ("before", "baseline_recorded", ("passed", "failed")),
            "characterize": ("before", "baseline_recorded", ("passed", "failed")),
+           "refactor": ("before", "baseline_recorded", ("passed",)),
            "inspection": ("before", "baseline_recorded", ("not_run",)),
            "keeps": ("before", "baseline_recorded", ("passed",))}  # A tdd criterion approved as already holding.
 _AFTER = {"tdd": ("green", "passed"), "check": ("after", "passed"), "characterize": ("after", "passed"),
-          "inspection": ("after", "inspected"), "keeps": ("after", "passed")}
+          "refactor": ("after", "passed"), "inspection": ("after", "inspected"), "keeps": ("after", "passed")}
 
 
-def _check_red(red, evidence, cycle, condition, implementer, method="tdd"):
+def _check_red(red, evidence, cycle, condition, implementer, method="tdd", *, allow_deferred=False):
     fields = ("condition_fingerprint", "attempt", "baseline", "sequence", "observation", "assurance")
     kind, observation, outcomes = _BEFORE[method]
     if method != "tdd":
+        allowed_outcomes = outcomes + (("not_run",) if allow_deferred and method == "check" else ())
         if (red.get("kind") != kind or any(red.get(key) != evidence.get(key) for key in fields)
                 or red.get("condition_fingerprint") != condition or red.get("attempt") != cycle.get("attempt")
                 or red.get("baseline") != cycle.get("baseline") or red.get("source_revision") != cycle.get("baseline")
                 or red.get("sequence") != "valid" or red.get("observation") != observation
-                or red.get("outcome") not in outcomes or red.get("assurance") not in ("enforced", "witnessed")
+                or red.get("outcome") not in allowed_outcomes or red.get("assurance") not in ("enforced", "witnessed")
                 or red.get("actor") == implementer or type(red.get("ordinal")) is not int or not all(_text(red.get(key))
                 for key in ("actor", "test_fingerprint", "fixture_fingerprint", "runner_id", "selected_case"))):
             raise AuthorityError("protected before-observation does not prove the current cycle")

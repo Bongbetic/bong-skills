@@ -659,19 +659,21 @@ class BuildTests(unittest.TestCase):
 
     def test_third_failure_stops_then_abandon_and_retry_with_another_model(self) -> None:
         self.to_red()
-        for n in range(1, 4):
-            self.write("src/calc.py", BAD + f"\n# try {n}\n")
+        bad_impls = ["def sub(a, b): return a + b\n", "def sub(a, b): return a * b\n", "def sub(a, b): return a // b\n"]
+        for n, impl in enumerate(bad_impls, 1):
+            self.write("src/calc.py", impl)
             result = self.run_cmd("green", "1-T1")
             self.assertEqual(result["status"], "failed" if n < 3 else "stopped")
             self.assertEqual(result["tries"], n)
-        self.assertIn("(1) another model", result["next"])
-        self.assertIn("(2) change the plan", result["next"])
+        self.assertIn("(1) diagnose", result["next"])
+        self.assertIn("(2) continue in-place", result["next"])
+        self.assertIn("(4) abandon", result["next"])
         self.write("src/calc.py", GOOD)
         self.refused("green", "1-T1", contains="not at this step")
         self.refused("abandon", "1-T1", contains="confirmation")
         self.ok("abandon", "1-T1", "--confirm")
         self.assertTrue(self.wt().exists())
-        begun = self.ok("begin", "1-T1", "--worker-model", "other")
+        begun = self.ok("begin", "1-T1", "--worker-model", "other", "--more-tries", "3", "--confirm")
         self.assertEqual(begun["worktree"], str(self.wt(2)))
         self.assertEqual(begun["worker_model"]["value"], "other")
         self.write("tests/test_calc.py", TEST, attempt=2)
@@ -1761,15 +1763,15 @@ class BuildTests(unittest.TestCase):
     def test_a_redo_is_refused_once_three_tries_are_used_and_the_next_failure_stops(self) -> None:
         wrong = TEST.replace("sub(5, 3), 2", "sub(5, 3), -2")
         self.to_red(wrong)
-        for n in (1, 2):
-            self.write("src/calc.py", GOOD + f"\n# try {n}\n")
+        for expr in ("a - b", "a * b"):
+            self.write("src/calc.py", f"def sub(a, b): return {expr}\n")
             self.assertEqual(self.run_cmd("green", "1-T1")["status"], "failed")
         self.write("tests/test_calc.py", TEST)
         redo = self.ok("red", "1-T1", "--redo")
         self.assertEqual((self.attempt()["tries"], self.attempt()["stage"]), (3, "implement"))
         self.assertIn("green 1-T1", redo["next"])
         self.write("tests/test_calc.py", TEST + "\n")
-        self.refused("red", "1-T1", "--redo", contains="three tries are used")
+        self.refused("red", "1-T1", "--redo", contains="All 3 tries are used")
         self.assertEqual(self.attempt()["tries"], 3)
         self.write("tests/test_calc.py", TEST)
         self.write("src/calc.py", BAD)
@@ -1777,8 +1779,8 @@ class BuildTests(unittest.TestCase):
 
     def test_a_redo_that_uses_the_third_try_can_still_be_implemented(self) -> None:
         self.to_red(TEST.replace("sub(5, 3), 2", "sub(5, 3), -2"))
-        for n in (1, 2):
-            self.write("src/calc.py", GOOD + f"\n# try {n}\n")
+        for expr in ("a * b", "a - b"):
+            self.write("src/calc.py", f"def sub(a, b): return {expr}\n")
             self.run_cmd("green", "1-T1")
         self.write("tests/test_calc.py", TEST)
         self.ok("red", "1-T1", "--redo")
@@ -2056,14 +2058,14 @@ class BuildTests(unittest.TestCase):
             if step == "R":  # Only the test was wrong: the source is not touched.
                 (folder / "tests/test_calc.py").write_text(self.FIRST_TEST + f"\n# fixed {n}\n")
                 if tries is None:
-                    self.refused("red", key, "--redo", contains="three tries are used")
+                    self.refused("red", key, "--redo", contains="All 3 tries are used")
                     self.ok("abandon", key, "--confirm")
                     return
                 self.ok("red", key, "--redo")
             else:
                 (folder / "src/calc.py").write_text(GOOD + f"\n# try {n}\n")
                 commit = self.ok("green", key)["candidate"]
-                blocked = self.answer_file("blocked", commit, [{"file": "tests/test_calc.py", "problem": "weak"}])
+                blocked = self.answer_file("blocked", commit, [{"file": "tests/test_calc.py", "problem": f"weak {n}"}])
                 self.ok("review", key)
                 status = self.run_cmd("review", key, "--result", blocked)["status"]
                 self.assertEqual(status, "stopped" if tries is None else "failed")

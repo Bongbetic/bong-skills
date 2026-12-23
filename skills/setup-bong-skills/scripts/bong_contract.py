@@ -16,7 +16,8 @@ from typing import Any
 
 SCRIPT_VERSION = 10
 VERSION = 1
-_FIELD = re.compile(r"^\s*(?:-\s*)?(Parent|Blocked\s+by|Touches|Verification|Review\s+depth|Labels|Method|Design)\s*:\s*(.*?)\s*$", re.I)
+_FIELD = re.compile(r"^\s*(?:-\s*)?(Parent|Blocked\s+by|Touches|Verification|Review\s+depth|Labels|Method|Design|Bootstrap|Contracts)\s*:\s*(.*?)\s*$", re.I)
+_ALLOWED_CONTRACTS = frozenset({"api", "db-schema", "db-migration", "openapi", "shared-types", "auth", "jobs", "config"})
 _HEADING = re.compile(r"^\s*(?:#{1,6}\s+(.+?)|\*\*([^*]+)\*\*)\s*$")
 _CRITERION = re.compile(r"^\s*-\s*\[[ xX]\]\s*([A-Za-z][A-Za-z0-9._-]*)(\s*\(keeps\))?\s*:\s*(\S.*)$")
 _CHECKBOX = re.compile(r"^\s*-\s*\[[ xX]\]")
@@ -136,6 +137,20 @@ def validate_selector(selector: str) -> tuple[str, str]:
     return kind, pattern
 
 
+def is_bounded_touch_selector(selector: str) -> bool:
+    """True when selector is literal:<path> or a glob:<dir>/... with a literal non-wildcard top directory."""
+    try:
+        kind, pattern = validate_selector(selector)
+    except ValueError:
+        return False
+    if kind == "literal":
+        return True
+    parts = pattern.split("/")
+    if len(parts) < 2:
+        return False
+    return not any(ch in parts[0] for ch in "*?[")
+
+
 def selector_matches(selector: str, filepath: str) -> bool:
     kind, pattern = validate_selector(selector)
     if (not filepath or filepath.startswith("/") or re.match(r"^[A-Za-z]:", filepath)
@@ -192,13 +207,25 @@ def canonical_intent(title: str, body: str, dependencies: list[str]) -> dict[str
         raise ValueError("invalid or duplicate dependency")
     verification = fields.get("verification", "").strip().strip("`")
     method = {"method": fields["method"].strip().lower()} if "method" in fields else {}  # Absent keeps old fingerprints.
-    if method and method["method"] not in ("tdd", "check", "inspection", "characterize"):
-        raise ValueError("method must be tdd, check, inspection or characterize")
+    if method and method["method"] not in ("tdd", "check", "inspection", "characterize", "refactor"):
+        raise ValueError("method must be tdd, check, inspection, characterize or refactor")
     design_items = [item.strip().strip("`") for item in fields.get("design", "").split(",") if item.strip()]
     if len(design_items) == 1 and design_items[0].lower() in _EMPTY:
         design_items = []
     design = {"design": sorted(design_items)} if design_items else {}  # Absent keeps old fingerprints.
-    return {**method, **design, "version": VERSION, "title": title.strip(), "sections": parsed["sections"],
+    bootstrap_raw = fields.get("bootstrap", "").strip().lower()
+    if bootstrap_raw and bootstrap_raw not in ("true", "false", "yes", "no", "1", "0"):
+        raise ValueError("bootstrap must be true or false")
+    bootstrap = {"bootstrap": True} if bootstrap_raw in ("true", "yes", "1") else {}
+    contracts_items = [item.strip().strip("`").lower() for item in fields.get("contracts", "").split(",") if item.strip()]
+    if len(contracts_items) == 1 and contracts_items[0] in _EMPTY:
+        contracts_items = []
+    bad_contracts = [c for c in contracts_items if c not in _ALLOWED_CONTRACTS]
+    if bad_contracts:
+        raise ValueError(f"unknown contract(s): {', '.join(bad_contracts)}")
+    contracts = {"contracts": sorted(set(contracts_items))} if contracts_items else {}
+    return {**method, **design, **bootstrap, **contracts, "version": VERSION, "title": title.strip(),
+            "sections": parsed["sections"],
             "criteria": sorted(parsed["criteria"], key=lambda item: item["id"]), "touches": sorted(touches),
             "dependencies": sorted(deps), "verification": verification,
             "review_depth": fields.get("review_depth", "standard").strip()}

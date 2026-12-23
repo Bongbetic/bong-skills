@@ -22,13 +22,28 @@ PROVIDER_ENV = {
 }
 
 
+def _extract_remote_host(url: str) -> str:
+    raw = (url or "").strip()
+    if not raw:
+        return ""
+    if "://" in raw:
+        from urllib.parse import urlparse
+        parsed = urlparse(raw)
+        return (parsed.hostname or "").lower()
+    # SCP-like syntax: git@host:org/repo.git
+    m = re.match(r"^(?:[^@/\s]+@)?([^:/\s]+):", raw)
+    return m.group(1).lower() if m else ""
+
+
 def detect_remote_kind(url: str) -> str:
-    lower = (url or "").lower()
-    if "github" in lower:
+    host = _extract_remote_host(url)
+    if not host:
+        return "local"
+    if host == "github.com" or host.endswith(".github.com") or host.startswith("github."):
         return "github"
-    if "gitlab" in lower:
+    if host == "gitlab.com" or host.endswith(".gitlab.com") or host.startswith("gitlab."):
         return "gitlab"
-    if any(mark in lower for mark in ("gitea", "codeberg")):
+    if host in ("codeberg.org", "gitea.com") or host.startswith("gitea.") or host.endswith(".gitea.io"):
         return "gitea"
     return "local"
 
@@ -36,12 +51,19 @@ def detect_remote_kind(url: str) -> str:
 def parse_repo_slug(kind: str, url: str) -> str | None:
     if not url:
         return None
+    raw = url.strip()
+    if "://" in raw:
+        from urllib.parse import urlparse
+        parsed = urlparse(raw)
+        path = (parsed.path or "").strip("/")
+        path = re.sub(r"\.git$", "", path)
+        return path if "/" in path else None
     if kind == "github":
-        m = re.search(r"github\.com[:/]+([\w.-]+)/([\w.-]+?)(?:\.git)?/?$", url)
+        m = re.search(r"github\.com[:/]+([\w.-]+)/([\w.-]+?)(?:\.git)?/?$", raw)
         if m:
             return "/".join(m.groups())
-    # Generic SSH/HTTPS remote slug for self-hosted GitHub Enterprise, Gitea, and GitLab (including nested groups).
-    m = re.search(r"(?:@[^/:]+[:/]|https?://[^/]+/)([\w./-]+?)(?:\.git)?/?$", url)
+    # Generic SCP-like SSH remote slug for self-hosted GitHub Enterprise, Gitea, and GitLab (including nested groups).
+    m = re.search(r"@[^/:]+:([\w./-]+?)(?:\.git)?/?$", raw)
     if not m:
         return None
     slug = m.group(1).strip("/")

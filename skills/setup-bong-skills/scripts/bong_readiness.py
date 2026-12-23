@@ -21,7 +21,8 @@ SUITES = {"integration", "e2e", "regression", "security"}
 VERIFICATION_GATES = SUITES | {"performance"}
 GATES = VERIFICATION_GATES | {"release"}
 _EVIDENCE_SECRET_RE = re.compile(
-    r"(?:-----BEGIN [A-Z ]*PRIVATE KEY-----|gh[pousr]_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|"
+    r"(?:-----BEGIN [A-Z ]*PRIVATE KEY-----|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{22,}|"
+    r"AKIA[0-9A-Z]{16}|\bsk-[A-Za-z0-9_-]{20,}|(?:postgres(?:ql)?|mysql|redis|mongodb)://[^/\s:@]+:[^/\s@]+@|"
     r"\b(?:Bearer\s+\S+|(?:token|password|secret|api[_-]?key)\s*=\s*\S+))",
     re.I,
 )

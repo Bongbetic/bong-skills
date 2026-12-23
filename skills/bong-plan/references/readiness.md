@@ -31,6 +31,18 @@ Each of the 6 gates appears once in `checks` or `omit` (unless `small` uses `"om
 
 Supply one plain local command and `cases` mapping case IDs to criterion IDs (covering every criterion across suites). Commands exit 0 and print **only** JSON to stdout: `{"complete":true,"cases":{"consumer":"pass"}}`. Failed, skipped, empty, or incomplete reports block delivery. An existing `End-to-End Verification` section must match `checks.e2e.command`. `integration` runs before moving the last affected ticket and again on the assembled commit.
 
+Playwright (or other non-JSON test runners) are detected only as smoke hints — never wired raw into `checks.e2e`. Wrap them with a small stdlib adapter:
+
+```python
+import json, subprocess, sys
+r = subprocess.run(["./node_modules/.bin/playwright", "test", "--reporter=json"], capture_output=True, text=True)
+data = json.loads(r.stdout or "{}")
+cases = {s["title"]: ("pass" if s["ok"] else "fail") for f in data.get("suites", []) for s in f.get("specs", [])}
+ok = r.returncode == 0 and bool(cases) and all(v == "pass" for v in cases.values())
+print(json.dumps({"complete": ok, "cases": cases}))
+sys.exit(0 if ok else 1)
+```
+
 ## Performance
 
 Supply a reproducible local command runnable on base and candidate:
