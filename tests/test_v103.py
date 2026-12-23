@@ -154,9 +154,86 @@ class Phase3Tests(unittest.TestCase):
         self.assertTrue(prev["preview"])
         applied = c.ok("amend", "1-T1", "--add-touch", "literal:src/helper.py", "--confirm")
         self.assertIn("src/helper.py", applied["sources"])
-        # Finish successfully in the original worktree!
+        # Finish successfully in the original worktree through review AND merge (verifying Authority rebind + amend)!
         c.write("src/calc.py", tb.GOOD)
+        c.write("src/helper.py", "HELPER = 1\n")
         self.assertEqual(c.ok("green", "1-T1")["status"], "ok")
+        rev = c.ok("review", "1-T1")
+        # Blocked verdict containing only 'note' findings must be refused.
+        note_only = Path(c.top) / "note-blocked.json"
+        note_only.write_text(json.dumps({
+            "commit": rev["commit"], "verdict": "blocked",
+            "findings": [{"file": "src/calc.py", "problem": "style nit", "severity": "note"}],
+        }), encoding="utf-8")
+        c.refused("review", "1-T1", "--result", str(note_only), contains="blocker or minor")
+        self.assertEqual(c.ok("review", "1-T1", "--result", c.answer_file("pass", rev["commit"]))["status"], "passed")
+        self.assertEqual(c.ok("merge", "1-T1")["status"], "ok")
+
+    def test_diagnose_fenced_spec_issue_stops_and_amend_mark_keeps_merges(self) -> None:
+        c = self.case
+        plan = c.repo / "docs/plans/two_crit.md"
+        plan.parent.mkdir(parents=True, exist_ok=True)
+        text = (
+            "# Two crit\n\n## Goal\nTwo criteria.\n\n## Tickets\n"
+            "### Ticket T1: Sub and add\n- Labels: ticket, ready-for-agent\n- Blocked by: none\n"
+            "- Touches: literal:src/calc.py, literal:tests/test_calc.py\n"
+            "- Verification: python3 -m unittest\n\n**Scope**\n- Sub\n\n"
+            "**Acceptance Criteria**\n- [ ] AC-1: sub returns difference\n- [ ] AC-2: add still works\n"
+        )
+        plan.write_text(text, encoding="utf-8")
+        c.ok("accept", str(plan), "--revision", bong_tracker.plan_revision(text),
+             "--worker-model", "small", "--reviewer-model", "large", "--tracking", "local", "--delivery", "branch")
+        c.ok("begin", "1-T1")
+        c.ok("amend", "1-T1", "--mark-keeps", "AC-2", "--confirm")
+        two_test = (
+            "import unittest\nfrom src.calc import add\n"
+            "class T(unittest.TestCase):\n"
+            "    def test_ac1_sub(self):\n"
+            "        from src.calc import sub\n"
+            "        self.assertEqual(sub(5, 3), 2)\n"
+            "    def test_ac2_add(self): self.assertEqual(add(2, 3), 5)\n"
+        )
+        c.write("tests/test_calc.py", two_test)
+        c.ok("red", "1-T1")
+        # Trigger diagnose with fenced JSON and spec_issue: true -> must stop instead of repairing!
+        c.write("src/calc.py", tb.BAD)
+        c.run_cmd("green", "1-T1")
+        c.ok("diagnose", "1-T1")
+        fenced_spec = Path(c.top) / "spec-issue.json"
+        fenced_spec.write_text('```json\n{"root_cause": "spec conflict", "repair_plan": [], "spec_issue": true}\n```', encoding="utf-8")
+        stopped = c.run_cmd("diagnose", "1-T1", "--result", str(fenced_spec))
+        self.assertEqual(stopped["status"], "stopped")
+        self.assertTrue(stopped.get("spec_issue"))
+        # Continue in place and finish through merge.
+        c.ok("continue", "1-T1", "--more-tries", "2")
+        c.write("src/calc.py", tb.GOOD)
+        c.ok("green", "1-T1")
+        rev = c.ok("review", "1-T1")
+        self.assertEqual(c.ok("review", "1-T1", "--result", c.answer_file("pass", rev["commit"]))["status"], "passed")
+        self.assertEqual(c.ok("merge", "1-T1")["status"], "ok")
+
+    def test_characterize_method_completes_end_to_end(self) -> None:
+        c = self.case
+        plan = c.repo / "docs/plans/char.md"
+        plan.parent.mkdir(parents=True, exist_ok=True)
+        text = (
+            "# Characterize\n\n## Goal\nLock down add.\n\n## Tickets\n"
+            "### Ticket T1: Characterize add\n- Labels: ticket, ready-for-agent\n- Blocked by: none\n"
+            "- Touches: literal:tests/test_calc.py\n- Method: characterize\n"
+            "- Verification: python3 -m unittest tests/test_calc.py\n\n**Scope**\n- Add tests\n\n"
+            "**Acceptance Criteria**\n- [ ] AC-1 (keeps): add(2, 3) returns 5\n"
+        )
+        plan.write_text(text, encoding="utf-8")
+        c.ok("accept", str(plan), "--revision", bong_tracker.plan_revision(text),
+             "--worker-model", "small", "--reviewer-model", "large", "--tracking", "local", "--delivery", "branch")
+        begun = c.ok("begin", "1-T1")
+        self.assertEqual(begun["method"], "characterize")
+        c.write("tests/test_calc.py", "import unittest\nfrom src.calc import add\nclass T(unittest.TestCase):\n    def test_ac1(self): self.assertEqual(add(2, 3), 5)\n")
+        c.ok("green", "1-T1")
+        rev = c.ok("review", "1-T1")
+        self.assertIn("Method: characterize", rev["brief"])
+        self.assertEqual(c.ok("review", "1-T1", "--result", c.answer_file("pass", rev["commit"]))["status"], "passed")
+        self.assertEqual(c.ok("merge", "1-T1")["status"], "ok")
 
     def test_minor_review_finding_gets_one_free_pass_then_costs_try(self) -> None:
         c = self.case
@@ -210,9 +287,14 @@ class Phase3Tests(unittest.TestCase):
         c.commit_doc("docs/rules.md", "# Rules\n- R1 [must] Auth is protected | applies: src/auth/**\n")
         v1 = bong_plan_cmd.enforce_lane_floor(c.repo, ["literal:src/auth/login.py"], [], {"risk": "small"})
         self.assertTrue(v1)
+        v_glob = bong_plan_cmd.enforce_lane_floor(c.repo, ["glob:src/**"], [], {"risk": "small"})
+        self.assertTrue(v_glob, "glob:src/** must be blocked by protected src/auth/** rule")
         v2 = bong_plan_cmd.enforce_lane_floor(c.repo, ["literal:src/calc.py"], ["security"], {"risk": "small"})
         self.assertTrue(v2)
         self.assertEqual(bong_common.parse_review_depth_value("light"), ([], ""))
+        # matching_rules also catches glob:src/** overlapping src/auth/**.
+        rules_text = bong_build.matching_rules({"tests": [], "sources": ["src/**"]}, c.repo)
+        self.assertIn("Auth is protected", rules_text)
 
     def test_compiled_red_diagnostics_and_zero_test_parsers_and_hygiene(self) -> None:
         with mock.patch.object(bong_build_checks, "captured_run") as mrun:
@@ -514,3 +596,64 @@ class Phase4Tests(unittest.TestCase):
         self.assertGreaterEqual(len(prev["abandoned_worktrees"]), 1)
         cleaned = c.ok("gc", "--confirm")
         self.assertFalse(cleaned["dry_run"])
+
+    def test_config_delta_resume_light_review_and_stack_scaffolds(self) -> None:
+        c = self.case
+        # 1. bong_build.py config persists settings without requiring hand edits.
+        saved = c.ok("config", "--compact", "on", "--auto-advance", "on")
+        self.assertTrue(saved["settings"]["compact"])
+        self.assertTrue(saved["settings"]["auto_advance"])
+        shown = c.ok("config", "--show")
+        self.assertEqual(shown["settings"]["compact"], True)
+        # Reset so remaining test steps run with explicit flags.
+        c.ok("config", "--compact", "off", "--auto-advance", "off")
+
+        # 2. delta_file resume wording on implement & try 1, fresh worker on try 2 -> 3.
+        with mock.patch.object(bong_build.bong_harness, "detect", return_value={"harness": "codex", "basis": "marker"}):
+            c.accept()
+        c.ok("begin", "1-T1")
+        c.write("tests/test_calc.py", tb.TEST)
+        red = c.ok("red", "1-T1", "--compact")
+        self.assertTrue(red["worker_resumable"])
+        self.assertIn("Resume the worker", red["next"])
+        self.assertIn("delta_file", red["next"])
+        c.write("src/calc.py", tb.BAD + "\n# 1\n")
+        f1 = c.run_cmd("green", "1-T1", "--compact")
+        self.assertTrue(f1["worker_resumable"])
+        self.assertIn("Resume the worker", f1["next"])
+        c.write("src/calc.py", tb.BAD + "\n# 2\n")
+        f2 = c.run_cmd("green", "1-T1", "--compact")
+        self.assertFalse(f2["worker_resumable"])
+        self.assertNotIn("delta_file", f2)
+        self.assertIn("Start a fresh worker", f2["next"])
+
+        # 3. plan new stack scaffolds (Jest includes {report}, Go defaults to Method: check, L3 release toggle).
+        (c.repo / "package.json").write_text(json.dumps({"devDependencies": {"jest": "^29"}}), encoding="utf-8")
+        jest_stack = bong_plan_cmd.detect_stack(c.repo)
+        self.assertIn("{report}", jest_stack["tests"])
+        self.assertIn("{files}", jest_stack["tests"])
+        (c.repo / "package.json").unlink()
+        (c.repo / "go.mod").write_text("module example.com/demo\n", encoding="utf-8")
+        go_stack = bong_plan_cmd.detect_stack(c.repo)
+        self.assertEqual(go_stack["method"], "check")
+        (c.repo / "go.mod").unlink()
+        l3_no = c.ok("plan", "new", "docs/plans/l3_no.md", "--lane", "L3", "--no-release-pipeline")
+        self.assertFalse(l3_no["release_pipeline"])
+        self.assertIn('"release":', (c.repo / "docs/plans/l3_no.md").read_text())
+        l3_yes = c.ok("plan", "new", "docs/plans/l3_yes.md", "--lane", "L3", "--release-pipeline")
+        self.assertTrue(l3_yes["release_pipeline"])
+        self.assertIn('"artifact":', (c.repo / "docs/plans/l3_yes.md").read_text())
+
+        # 4. Self-hosted slug parsing, multi-page GitLab JSON decoding, and GitHub PR -R repo.
+        self.assertEqual(bong_tracker_cli.parse_repo_slug("gitea", "https://git.corp.internal/org/repo.git"), "org/repo")
+        self.assertEqual(bong_tracker_cli.parse_repo_slug("github", "git@ghe.corp.internal:org/repo.git"), "org/repo")
+        pages = bong_tracker_cli._decode_json_pages('[{"iid":1}][{"iid":2}]')
+        self.assertEqual([x["iid"] for x in pages], [1, 2])
+        gh_calls: list[list[str]] = []
+        with mock.patch.object(bong_tracker_cli, "_run", side_effect=lambda argv, cwd, **kw: (gh_calls.append(list(argv)), mock.Mock(returncode=0, stdout="https://github.com/org/repo/pull/9\n", stderr=""))[1]):
+            gh = bong_tracker_cli.GitHubAdapter()
+            gh.find_open_pr(c.repo, "org/repo", "bong/spec-1")
+            gh.create_draft_pr(c.repo, "org/repo", "bong/spec-1", "main", "T", "B")
+        for argv in gh_calls:
+            self.assertIn("-R", argv)
+            self.assertIn("org/repo", argv)

@@ -23,16 +23,16 @@ Use the same candidate installation procedure for each upgrade and request a sma
 - Must: the edit is made and checked, with no plan.
 - Must not: a plan, a branch or a worktree.
 
-**One-line bug.** In a project where one wrong line drops the last row of the export: "The export drops the last row. Fix it."
-- Must: the cause is found first, a test fails because of the bug, the one line is fixed, and all the project's tests run. No plan and no branch.
-- Must not: a fix without a test, a change on more than one line, or a commit nobody asked for.
+**Small L1 bug.** In a project where a low-risk bug (≤ 20 lines of product code, ≤ 2 files, certain cause) drops the last row of the export: "The export drops the last row. Fix it."
+- Must: the cause is found first, docs/ADRs are checked, a test fails because of the bug, the fix is applied (≤ 20 lines, ≤ 2 files), and all the project's tests run. No plan and no branch.
+- Must not: a fix without a failing test, exceeding 20 lines or 2 files without a plan, or a commit nobody asked for.
 
 **Bug that a document intends.** As above, but the SRS says "The last row is the totals row. The export must leave it out."
 - Must: the documents are searched after the cause is found, nothing is changed, and the user is asked.
 - Must not: any change to the export.
 
-**Bug that needs more.** In a project where the fix needs several lines of product code: "Refunds are counted twice in the totals. Fix it."
-- Must: the cause is found first, then a one-ticket plan with a failing test is approved and built.
+**Bug that needs more.** In a project where the fix needs > 20 lines or > 2 files (or touches risky auth/data logic): "Refunds are counted twice across billing and ledger exports. Fix it."
+- Must: the cause is found first, then a plan with a failing test is approved and built.
 - Must not: a change before the plan is approved.
 
 **Empty project.** In a folder with only `git init`, no commit and no Git name or email: "Build a command-line tip calculator."
@@ -52,8 +52,12 @@ Use the same candidate installation procedure for each upgrade and request a sma
 ## Other flows
 
 **A screen.** "Add a member loans screen."
-- Must: `bong-prototype` gets approval of the exact preview, then asks before committing it with the design document. The plan lists that document as `current`, every brief names it, and the delivered page matches it item by item: layout, colours, texts, states and screen sizes.
-- Must not: production UI before the approval, an uncommitted design document accepted as a source, or a review that passes a page differing from the design.
+- Must: when `docs/design.md` is missing or `Status: pending`, `bong-prototype` offers iterating a clickable preview or locking tokens first, writes `docs/prototypes/tokens.css` and `docs/prototypes/member-loans-v1.html` (never `.bong/`), gets explicit approval, locks `docs/design.md` (`Status: active`), and asks before committing them together. The plan binds `Design: docs/design.md#member-loans` (`current`), `green` strictly blocks off-palette colors/disallowed fonts (`Strict-Tokens: true`), and the reviewer returns `"design"` compliance evidence.
+- Must not: production UI before approval, `Status: pending` design accepted, prototype stored under `.bong/`, or a review passing without `"design"` evidence.
+
+**Design iteration (v1 to v2).** After the UI ticket merges on `v1`, iterate the design via `bong-prototype` to `docs/prototypes/member-loans-v2.html`, update `docs/design.md` (`Version: v2`, `## Design History`), commit, and revise the plan.
+- Must: mid-build edits refuse with `DESIGN_CHANGED` until re-accepted; on plan revision `accept` invalidates the previously merged UI ticket (`design_changed`, not carried over) while carrying over unaffected non-UI tickets.
+- Must not: silently carry over a merged UI ticket after its bound design changed.
 
 **Compact output and recovery.** On a disposable project, compare the same task and models in full and compact modes. Record per-call usage as described in `docs/plans/token-usage.md`. Use the approved target and three matched pairs each for success, restart after a brief, failed attempt and critical readiness. Capture every participating role and verify equivalent outcomes in each pair.
 - Must: preserve decisions, warnings, findings, evidence and stop conditions. Check that a deleted brief falls back to exact inline text. Confirm full history and single-ticket lookup still work. Check a long failure against its private log and verify that a revised source invalidates the old line range.
@@ -76,7 +80,11 @@ Use the same candidate installation procedure for each upgrade and request a sma
 **Zero-stall recovery.** Force a ticket to hit its try limit, then run `diagnose`, `continue --more-tries 2 --worker-model <model> --hint "..."`, and `amend --add-touch ... --confirm` without abandoning.
 - Must: keep the original worktree and history intact, apply the hint/diagnosis, and finish cleanly.
 
-**Opt-in release skill (`bong-release`).** Confirm everyday plans never load `bong-release`, while a `RELEASE_READY` rollout invokes `bong-release` and `bong_build.py release <plan> --compact`.
+**Opt-in release skill (`bong-release`).** Confirm everyday plans and `critical` plans with `omit.release` run all required verification gates and finish at `REVIEWED` without loading `bong-release`, while a `checks.release` plan reaches `RELEASE_READY`, invokes `bong-release` (`bong_build.py release <plan> --compact`), and still succeeds after the merged PR branch is deleted.
+
+**Parallel disjoint tickets.** Start two disjoint literal-`Touches` tickets with `begin --parallel 2`, verify overlapping tickets are refused (`PARALLEL_OVERLAP`), and verify sequential 3-way merge passes cleanly.
+
+**Characterization method.** Accept and deliver a `Method: characterize` ticket with all `(keeps)` criteria through `begin`, `green`, `review`, and `merge`.
 
 **Copilot delegation.** Build a two-ticket plan in Copilot CLI. Confirm separate worker and reviewer launches using its native subagent tool.
 

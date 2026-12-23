@@ -16,7 +16,7 @@ from typing import Any
 
 SCRIPT_VERSION = 10
 VERSION = 1
-_FIELD = re.compile(r"^\s*(?:-\s*)?(Parent|Blocked\s+by|Touches|Verification|Review\s+depth|Labels|Method)\s*:\s*(.*?)\s*$", re.I)
+_FIELD = re.compile(r"^\s*(?:-\s*)?(Parent|Blocked\s+by|Touches|Verification|Review\s+depth|Labels|Method|Design)\s*:\s*(.*?)\s*$", re.I)
 _HEADING = re.compile(r"^\s*(?:#{1,6}\s+(.+?)|\*\*([^*]+)\*\*)\s*$")
 _CRITERION = re.compile(r"^\s*-\s*\[[ xX]\]\s*([A-Za-z][A-Za-z0-9._-]*)(\s*\(keeps\))?\s*:\s*(\S.*)$")
 _CHECKBOX = re.compile(r"^\s*-\s*\[[ xX]\]")
@@ -194,7 +194,11 @@ def canonical_intent(title: str, body: str, dependencies: list[str]) -> dict[str
     method = {"method": fields["method"].strip().lower()} if "method" in fields else {}  # Absent keeps old fingerprints.
     if method and method["method"] not in ("tdd", "check", "inspection", "characterize"):
         raise ValueError("method must be tdd, check, inspection or characterize")
-    return {**method, "version": VERSION, "title": title.strip(), "sections": parsed["sections"],
+    design_items = [item.strip().strip("`") for item in fields.get("design", "").split(",") if item.strip()]
+    if len(design_items) == 1 and design_items[0].lower() in _EMPTY:
+        design_items = []
+    design = {"design": sorted(design_items)} if design_items else {}  # Absent keeps old fingerprints.
+    return {**method, **design, "version": VERSION, "title": title.strip(), "sections": parsed["sections"],
             "criteria": sorted(parsed["criteria"], key=lambda item: item["id"]), "touches": sorted(touches),
             "dependencies": sorted(deps), "verification": verification,
             "review_depth": fields.get("review_depth", "standard").strip()}

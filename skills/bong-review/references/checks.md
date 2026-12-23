@@ -1,6 +1,6 @@
 # Review checklist details
 
-Load this file for `standard` and `deep` reviews.
+Load this file for `standard` and `deep` reviews (`light` reviews check criteria, scope, test validity, and any design contract directly from the brief).
 
 ## Verification & boundary checks
 
@@ -14,6 +14,6 @@ Load this file for `standard` and `deep` reviews.
 
 6. Nothing outside the ticket's scope changed. No copied logic and no new dependency without reason.
 7. Correctness, error handling, permissions, data loss, and the full user journey are sound.
-8. A screen matches its approved design document for listed items: layout structure, colours, texts, states, breakpoints, and accessibility target. Minor pixel deltas are `note` unless the design doc says `exact`.
+8. For UI tickets (including `light`), verify the screen against the bound `docs/design.md` (`## Design Tokens` + `## Screen: <id>`): layout structure, tokens/colours, fonts, copy/headings, interactive states, breakpoints, and accessibility target. Include `"design"` evidence in JSON. Minor pixel deltas are `note` unless the design doc says `exact`.
 9. A result contradicting a current plan document is blocked.
-10. For a deep review, also apply every requested lens in `references/depth.md`.
+10. For a deep review, apply every requested lens in `references/depth.md` and return `"lenses"` evidence.

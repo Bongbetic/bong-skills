@@ -8,7 +8,7 @@
   <p>Step-by-step guardrails that help AI coding assistants plan clearly, build safely, and double-check their own work.</p>
 </div>
 
-**[Bong Skills v10.3.0](https://github.com/Bongbetic/bong-skills/releases/tag/v10.3.0)** · [Changelog](CHANGELOG.md)
+**[Bong Skills v10.4.0](https://github.com/Bongbetic/bong-skills/releases/tag/v10.4.0)** · [Changelog](CHANGELOG.md)
 
 Normally, when you ask an AI coding assistant to build something or fix a problem, it jumps straight into editing files—and sometimes breaks things that already worked, misunderstands what you wanted, or misses edge cases.
 
@@ -27,6 +27,7 @@ You always stay in the driver's seat. Nothing goes into your main project unless
 
 ### What you need first
 
+- **Linux / macOS (POSIX):** `bong_build.py` uses `fcntl` file locking and `os.getuid()`, so native Windows is not supported.
 - **Node.js** (gives you the `npx` command used to install and update the skills)
 - **Python 3.10 or newer** (runs the built-in helper script behind the scenes)
 - **Git** (the standard tool for saving project history and tracking file changes)
@@ -63,7 +64,7 @@ npx -y skills@latest update -g -y
 If a new release ever adds brand-new skills, re-running the install command (`npx -y skills@latest add Bongbetic/bong-skills -g -s '*' -y`) will fetch everything cleanly.
 
 > **Upgrading from an older version (v9, v10.0, v10.1, or v10.2)?**  
-> Older v9/v10.0 versions stored a `.bong/runtime/`, `.bong/scripts/`, or `.bong/config.json` folder inside your project; v10.3 never reads, runs, or changes those old folders. Upgrading from v10.1 or v10.2 preserves your existing external project records and adds the seventh skill (`bong-release`) when you re-run `npx -y skills@latest add Bongbetic/bong-skills -g -s '*' -y`.
+> Older v9/v10.0 versions stored a `.bong/runtime/`, `.bong/scripts/`, or `.bong/config.json` folder inside your project; v10.4 never reads, runs, or changes those old folders. Upgrading from v10.1 or v10.2 preserves your existing external project records and adds the seventh skill (`bong-release`) when you re-run `npx -y skills@latest add Bongbetic/bong-skills -g -s '*' -y`.
 
 ---
 
@@ -116,16 +117,16 @@ Stops the AI from guessing, making surprise edits across random files, or breaki
 
 ---
 
-### 3. `bong-prototype` — Screen Preview Before Real Coding
+### 3. `bong-prototype` — UI Design System, Prototypes & Iterations
 
 **What it does:**  
-When your project includes a new or updated screen, web page, or user flow, `bong-prototype` lets you design and approve a clickable preview *before* any real app code is written.
+Owns the full UI design lifecycle before production UI coding: checks `docs/design.md` up front, establishes surface mode, design tokens, and anti-slop guardrails, builds clickable token-first HTML/CSS previews in `docs/prototypes/` (`tokens.css` + `<screen>-v1.html`), manages versioned design iterations (`v1` → `v2`), and locks `docs/design.md` (`Status: active`) so `bong_build.py` strictly enforces approved tokens at `green` and during review.
 
 **Key features:**
-- Asks about layout, colors, wording, typography, reusable pieces, screen sizes (desktop/mobile), keyboard navigation, and edge cases (empty screens, loading states, error messages).
-- Builds a clickable preview in a separate folder outside your production code (and offers 2–3 style directions when the look is still undecided).
-- Waits for your explicit approval before saving the exact design details into your design document (for example, `docs/design.md`), never overwriting your existing design files without asking.
-- Asks before saving the preview and design notes to Git, so later planning and reviews have an official reference to check against.
+- Checks `docs/design.md` at workflow start: if empty or `Status: pending`, asks whether to iterate on a clickable preview, lock tokens directly (or import from existing CSS / a connected visual canvas), or mark `Status: none`.
+- Uses DOM-native HTML/CSS prototypes in `docs/prototypes/` (never `.bong/`, which Git excludes) with real CSS custom properties (`tokens.css`), surface modes (`operate`, `persuade`, `read`, `experience`), responsive breakpoints (`375px`/`768px`/`1280px`), and anti-slop rules.
+- Versioned iterations (`v1` → `v2`) preserve prior previews, log deltas under `## Design History`, block mid-build drift (`DESIGN_CHANGED`), and automatically invalidate affected merged UI tickets on plan revision.
+- Zero-LLM deterministic UI linter runs during `bong_build.py green` (`Strict-Tokens: true` by default; opt-out `Strict-Tokens: false` for legacy repos) to block off-palette colors, disallowed fonts, AI-slop patterns, and missing accessibility basics before spending reviewer tokens.
 
 **How it helps your workflow:**  
 Lets you catch layout or wording mistakes in a quick preview rather than rewriting finished app code—and gives the reviewer a checklist to verify the final screen pixel by pixel.
@@ -199,15 +200,15 @@ Turns messy bug reports and scattered feature requests into clean, ready-to-buil
 
 ---
 
-### 7. `bong-release` — Staged Release Handoff
+### 7. `bong-release` — Opt-In Staged Release Handoff
 
 **What it does:**  
-Handles opt-in release preparation and staged rollout handoffs after a readiness-checked plan reaches `RELEASE_READY`.
+Handles opt-in release preparation and staged rollout handoffs after a readiness-checked plan with `checks.release` enabled reaches `RELEASE_READY`. Plans where you choose `omit.release` (including `critical` plans after all 5 verification gates pass) finish at `REVIEWED` and never load `bong-release`.
 
 **Key features:**
-- Keeps release instructions separate from everyday builds so plans that only need a branch or draft PR never load rollout guidance.
-- Uses `bong_build.py release <plan> --compact` to preview and record each separately approved operator step (staging, rehearsal, canary, promotion, monitoring, rollback).
-- Records receipts as `reported`; Bong never deploys automatically or infers production state from a merge or PR.
+- Explicitly selectable during planning (`--release-pipeline` / `--no-release-pipeline` on `plan new`): skip the release pipeline while keeping all required verification gates, or enable `checks.release` for staged rollout tracking.
+- Uses `bong_build.py release <plan> --compact` to preview and record each separately approved operator step (staging, rehearsal, canary, promotion, monitoring, rollback), even after a merged PR branch has been deleted.
+- Records receipts as `reported` (via `--result <file>` or `-` stdin); Bong never deploys automatically or infers production state from a merge or PR.
 
 ---
 

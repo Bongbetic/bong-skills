@@ -1,31 +1,43 @@
 # UI Design Contract
 
 Status: pending
+Strict-Tokens: true
+Surface: operate
+Density: balanced
+Motion: subtle
 
-<!-- pending: template value until a prototype is approved. active: set by bong-prototype when it locks the approved prototype here. none: set by setup-bong-skills for a project with no GUI. -->
+<!-- Status: pending until bong-prototype locks an approved design (active), or none when no GUI applies. Strict-Tokens: true blocks off-palette colors, banned fonts, and AI-slop at green; set false only for legacy codebases. -->
 
 ## Design inputs
 
-<!-- Record customer references, brand assets, UI constraints and open questions.
-If unavailable, write “Discuss before prototyping” here and keep the status pending.
-Keep requests for changes separate from approved designs. -->
-
-## Approved Prototype
-
-<!-- Path to approved prototype(s) (e.g., `.bong/prototypes/app-shell.html`) and approval date. -->
+<!-- Record customer references, brand assets, UI constraints, and open questions.
+If unavailable, write “Discuss before prototyping” here and keep Status: pending.
+Keep change requests separate from approved screens. -->
 
 ## Design Tokens
 
-<!-- Single source for colors (background, surface, text, accent, semantic states), typography scale, spacing scale, radii, and elevation. -->
+- Tokens-File: docs/prototypes/tokens.css
+- Palette:
+- Fonts:
+- Disallow-Fonts: Inter, Roboto, Arial
+- Disallow-Patterns: lorem ipsum, #6366f1, #8b5cf6
 
-## Components & Layout Patterns
+## Screen: example-screen
 
-<!-- Approved component variants, layout grid, navigation model, and reusable primitives. -->
+<!-- Replace or add one `## Screen: <screen-id>` section per approved screen. Store prototypes in `docs/prototypes/<screen-id>-v1.html` (never `.bong/`).
+- Version: v1
+- Status: pending
+- Prototype: docs/prototypes/example-screen-v1.html
+- Approved: pending
+- Supersedes: none
+- Layout: grid/structure, spacing, visual hierarchy
+- Copy: exact headings, CTAs, labels, error text
+- Components: reusable primitives and variants
+- States: default, hover/focus, loading, empty, error, invalid
+- Breakpoints: 375px, 768px, 1280px
+- Accessibility: WCAG 2.2 AA, keyboard nav, visible focus rings
+-->
 
-## Required Interactive States
+## Design History
 
-<!-- Explicit design rules for default, hover/focus, loading, empty, validation error, and failure states. -->
-
-## Responsive Breakpoints & Accessibility
-
-<!-- Supported viewport breakpoints and accessibility target (e.g., WCAG 2.2 AA, keyboard nav, contrast, focus rings). -->
+<!-- One line per iteration: - YYYY-MM-DD: <screen-id> v1 -> v2: <what changed> -->

@@ -7,7 +7,7 @@ This repository defines the `Bongbetic/bong-skills` skill pack. Treat the curren
 - `skills/<name>/SKILL.md`: seven skills. Each has matching `name`, a `Use when` description, a budget and must-keep checks in `tests/check_skill.py`.
 - `skills/setup-bong-skills/scripts/`: standard-library Python. `bong_build.py` is the only command, the controller the skills use. The other modules are its libraries.
 - `skills/setup-bong-skills/references/` and `templates/`: shared references and target-project templates. Nothing is installed into a project; the controller keeps its records outside it.
-- `skills/bong-orchestrate/references/` and `skills/bong-review/references/`: workflow references bundled with their skills.
+- `skills/bong-orchestrate/references/`, `skills/bong-plan/references/`, `skills/bong-prototype/references/`, `skills/bong-release/references/` and `skills/bong-review/references/`: workflow references bundled with their skills.
 - `tests/`: standard-library unit tests, checker and manual evaluation instructions. `CHANGELOG.md` records user-visible changes. `CLAUDE.md` and `.claude/skills` are symlinks.
 
 ## Rules

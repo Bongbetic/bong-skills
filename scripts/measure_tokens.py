@@ -47,8 +47,9 @@ def paired_usage(lines):
 
 
 def static_pack_sizes():
-    """Measure UTF-8 byte sizes of SKILL.md bodies, descriptions, and templates."""
+    """Measure UTF-8 byte sizes of SKILL.md bodies, descriptions, references, and templates."""
     skills = sorted((ROOT / "skills").glob("*/SKILL.md"))
+    references = sorted((ROOT / "skills").glob("*/references/*.md"))
     templates = sorted((ROOT / "skills" / "setup-bong-skills" / "templates").glob("*.md"))
     descs = 0
     for path in skills:
@@ -63,6 +64,7 @@ def static_pack_sizes():
     return {
         "skills_count": len(skills),
         "skills_bytes": sum(p.stat().st_size for p in skills),
+        "references_bytes": sum(p.stat().st_size for p in references),
         "descriptions_chars": descs,
         "templates_bytes": sum(p.stat().st_size for p in templates),
     }
@@ -96,9 +98,13 @@ def fixture(scenario, compact, count):
         cumulative_coord += turn_size
         quadratic_coord += cumulative_coord
         path = out.get("brief_file")
+        dpath = out.get("delta_file")
+        if dpath and dpath not in seen and out.get("worker_resumable"):
+            seen.add(dpath)
+            sizes["worker_delta"] += count(Path(dpath).read_text(encoding="utf-8"))
         if path and path not in seen:
             seen.add(path)
-            role = "reviewer" if command in ("review", "finish") else "worker"
+            role = "reviewer" if command in ("review", "finish") or (command == "green" and "review" in (out.get("advanced") or [])) else "worker"
             sizes[role] += count(Path(path).read_text(encoding="utf-8"))
         return out
 
@@ -113,6 +119,15 @@ def fixture(scenario, compact, count):
             review = case.ok("finish", "1")
             answer = Path(case.answer_file("pass", review["commit"]))
             case.ok("finish", "1", "--result", str(answer))
+        elif scenario == "l2_advance":
+            case.accept()
+            case.ok("begin", "1-T1")
+            case.write("tests/test_calc.py", TEST)
+            case.ok("red", "1-T1")
+            case.write("src/calc.py", GOOD)
+            rev = case.ok("green", "1-T1", "--advance")
+            answer = Path(case.answer_file("pass", rev["commit"]))
+            case.ok("review", "1-T1", "--result", str(answer), "--advance")
         elif scenario == "readiness":
             case.commit_doc("driver.py", DRIVER)
             profile = config()
@@ -146,7 +161,7 @@ def fixture(scenario, compact, count):
 
 def benchmark(count):
     rows = []
-    for scenario in ("success", "l2_single", "interrupted", "failed", "readiness"):
+    for scenario in ("success", "l2_single", "l2_advance", "interrupted", "failed", "readiness"):
         full, before, quad_full = fixture(scenario, False, count)
         compact, after, quad_compact = fixture(scenario, True, count)
         if scenario in ("success", "readiness") and compact["coordinator"] > 0.55 * full["coordinator"]:

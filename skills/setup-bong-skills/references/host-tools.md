@@ -1,10 +1,10 @@
-# Harnesses
+# Harnesses & personal config
 
-`python3 bong_build.py capabilities` (in `setup-bong-skills/scripts`) reports which harness runs the session, how it was detected, the models it lists and how it starts a fresh agent. Everything harness-specific lives in one table in the harness module beside it. No skill names a particular harness's tool.
+`python3 bong_build.py capabilities` (in `setup-bong-skills/scripts`) reports which harness runs the session, how it was detected, listed models, delegation mechanism, and installed tracker CLIs (`gh`, `gt`, `glab`). Everything harness-specific lives in the harness module beside it. No skill names a particular harness's tool.
 
-- **Detection.** A harness sets its own markers in the environment, and the nearest harness process decides when one runs inside another. If detection is unclear or wrong, the user states the harness and the session passes it with `--harness <name>`. Nothing is guessed, and harnesses are never mixed.
-- **Models.** The list is what the harness reports. A listed model may still be unavailable to the account: the first start confirms it, and a failure goes back to the user with no silent substitute. The worker and reviewer are chosen when a plan is accepted, and the architecture reviewer when a design is ready. Choices are remembered per harness in the user's own settings.
-- **Fresh agents.** The session starts workers and reviewers with its harness's own subagent tool. A harness without one uses a fresh session of the same harness, given the brief file's path. A clean exit with an empty answer is not a result.
-- **Any other harness** works through the same commands by hand: the controller prepares the worktree and the brief, and the user starts a fresh session.
-- **Sandboxes.** A harness may refuse to create branches, worktrees or files outside the project in a restricted mode. The controller reports the refused command, and the user decides whether to allow it.
-- **Questions.** Only the session that coordinates asks the user. It uses the harness's own question tool when there is one, otherwise the chat.
+- **Detection.** A harness sets environment markers; the nearest process decides when nested. If detection is unclear or wrong, pass `--harness <name>`. Never guess or mix harnesses.
+- **Custom harnesses.** Optional user-defined entries in `<records_base>/harnesses.json` (keyed by harness name with `markers`, optional `processes`, `binary`, `aliases`, `resumable`, `delegate`) extend detection without overriding built-in harnesses.
+- **Personal settings (`bong_build.py config`).** Run `python3 bong_build.py config --show` or set defaults in `<records_base>/settings.json` (`--compact on|off`, `--auto-advance on|off`, `--auto-diagnose on|off`, `--escalation-model <model>`). Model choices are remembered per harness here, never in the project.
+- **Models.** Listed models may still be unavailable to the account: the first start confirms availability, and failures return to the user with no silent substitute.
+- **Fresh & resumed agents.** Start workers and reviewers with the harness's own subagent tool (or a fresh session of the same harness). On resumable harnesses, resume the worker within tries 1–2 using `delta_file`; start fresh on try 3 or model switch. Reviewers are always fresh. A clean exit with an empty answer is not a result.
+- **Sandboxes & questions.** If a restricted sandbox blocks branches, worktrees, or external records, the controller reports the refused command so the user decides. Only the coordinating session asks the user.

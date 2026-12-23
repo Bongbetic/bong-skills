@@ -2,7 +2,33 @@
 
 All notable changes to bong-skills are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## Unreleased
+## [10.4.0] - 2026-12-23
+
+### Added
+
+- Added `bong_design.py` for controller-enforced UI design contracts (`docs/design.md`), versioned screen iterations (`v1` → `v2`), zero-LLM deterministic UI diff linting at `bong_build.py green` (`Strict-Tokens: true` by default; `Strict-Tokens: false` opt-out for legacy repos), `DESIGN_CHANGED` mid-build drift refusal, automatic UI ticket carry-over invalidation on design revision, and mandatory `"design"` reviewer evidence.
+- Expanded `bong-prototype` (keeping its directory name for non-breaking upgrades) with `references/craft.md` to own empty/`pending` `docs/design.md` setup, token-first DOM prototypes under `docs/prototypes/` (`tokens.css` + `<screen>-v<n>.html`), surface modes (`operate`/`persuade`/`read`/`experience`), anti-slop craft rules, optional visual canvas import, and `v1 → v2` design iterations.
+- Added explicit release-pipeline choice on `critical` and `standard` plans: `critical` plans still require all 5 verification gates (`regression`, `integration`, `e2e`, `security`, `performance`) while allowing explicit `omit.release` to deliver at `REVIEWED` without loading `bong-release`. Added `--release-pipeline` / `--no-release-pipeline` to `plan new` and `release_pipeline` to `accept` preview.
+- Added `bong_build.py config` (`--show`, `--compact`, `--auto-advance`, `--auto-diagnose`, `--escalation-model`) for personal defaults, `--advance` propagation in `next`, warm worker `delta_file` resume instructions in `next` (tries 1–2; fresh on try 3 or model switch), true `Review depth: light` briefs, pre-computed `git diff --stat` in review/final briefs, and `l2_advance` + `references_bytes` metrics in `scripts/measure_tokens.py`.
+
+### Changed
+
+- Moved default prototype storage from `.bong/prototypes/` (which conflicted with `/.bong/` in `.git/info/exclude`) to `docs/prototypes/`.
+- Slimmed `bong-plan/references/interview.md`, `bong-plan/references/readiness.md`, and `bong-release/references/schema.md` for lower planning/rollout token usage while keeping all guardrails intact.
+- Allowed safe non-secret URLs/refs (up to 240 chars) in `bong_build.py release` receipt `evidence`, and allowed `release` progression after a merged PR/MR branch has been deleted (while still blocking if an existing branch moved or the artifact digest changed).
+
+### Fixed
+
+- Fixed `Authority` compatibility for zero-stall recovery: added audited `rebind_attempt_actor` (fixing `continue --worker-model` and `diagnose` escalation through `review`/`merge`) and `amend_attempt_scope` (syncing `--add-touch` / `--mark-keeps` to the plan branch, `authority.db`, and versioned work grants). Fixed `diagnose` to strip JSON fences, honor `spec_issue: true` by stopping for a spec revision, and run `check_main`/`hand_over`.
+- Completed `Method: characterize` end-to-end across `bong_build.py` and `bong_authority.py` (`lead()`, `PROVEN`, `implementation_brief`/`delta`, `method_fields`, `_BEFORE`/`_AFTER`).
+- Closed the `glob:` L2 safety-floor and rule-injection bypass (`selector_pair_overlaps` now catches `glob:src/**` overlapping protected `src/auth/**` rules) and expanded `glob:` paths in `touches_inventory()`.
+- Fixed `plan new` scaffolds for Jest (`{report}` included), Go/Rust/Java (defaults to `Method: check` with JUnit hint), and L3 regression placeholder; fixed `plan lint --check-env` to match `- Verification:`/`Tests:`, run `Setup:` in a clean temporary checkout, and validate `Readiness`, lane floor, duplicate criterion IDs, and `Design:` contracts.
+- Fixed tracker adapters: self-hosted Gitea/GitLab/GitHub Enterprise URLs when `--tracking` is explicit, multi-page `glab api --paginate` JSON array decoding, `-R repo` on `gh pr`, paginated `GiteaAdapter.find_markers()`, public-repo warnings for Gitea/GitLab, and `gc` cleanup of abandoned branches, orphaned review worktrees, and superseded artifacts/runbooks.
+- Rejected `verdict: "blocked"` when all findings have `severity: "note"`, and resolved the `smoke.md`/`interview.md` L1 bug-size contradiction (`≤ 20 lines, ≤ 2 files`).
+
+### Limits
+
+- Verified offline with automated unit tests and simulated tracker CLIs; the 44 live rehearsals and 24 live paired token runs in `tests/evals/smoke.md` were not executed for this release candidate, so live qualification remains `unqualified`.
 
 ## [10.3.0] - 2026-12-21
 

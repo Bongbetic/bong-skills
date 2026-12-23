@@ -35,6 +35,7 @@ sys.dont_write_bytecode = True
 
 import bong_acceptance  # noqa: E402
 import bong_contract  # noqa: E402
+import bong_design  # noqa: E402
 import bong_readiness as readiness  # noqa: E402
 import bong_harness  # noqa: E402
 import bong_plan_cmd  # noqa: E402
@@ -70,11 +71,19 @@ class Parser(argparse.ArgumentParser):
 
 
 COMPACT = ContextVar("compact", default=False)
+ADVANCE = ContextVar("advance", default=False)
+_ADVANCE_COMMANDS = frozenset({"green", "review", "finish"})
 
 
 def command(*args: str) -> str:
-    if COMPACT.get() and args and not args[0].startswith("-"):
-        args = (args[0], "--compact", *args[1:])
+    if args and not args[0].startswith("-"):
+        flags: list[str] = []
+        if COMPACT.get():
+            flags.append("--compact")
+        if ADVANCE.get() and args[0] in _ADVANCE_COMMANDS and "--advance" not in args and "--no-advance" not in args:
+            flags.append("--advance")
+        if flags:
+            args = (args[0], *flags, *args[1:])
     return " ".join(["python3", shlex.quote(str(SCRIPT)), *map(shlex.quote, args)])
 
 
@@ -102,6 +111,7 @@ def load_settings() -> dict:
 
 def save_settings(settings: dict) -> None:
     path = records_base() / "settings.json"
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     path.with_suffix(".tmp").write_text(json.dumps(settings, indent=1, sort_keys=True))
     os.replace(path.with_suffix(".tmp"), path)
 
@@ -321,8 +331,8 @@ def snapshot(p: Project, attempt: dict, files: list, cycle=None, event=None) -> 
 
 
 def lead(ticket: dict) -> dict:
-    """Phases are decided on the first criterion that is not keeps: its red is a real failure."""
-    return next(c for c in ticket["criteria"] if not c.get("keeps"))
+    """Phases are decided on the first criterion that is not keeps (or first criterion for characterize)."""
+    return next((c for c in ticket["criteria"] if not c.get("keeps")), ticket["criteria"][0])
 
 
 def pass_problem(attempt: dict, ticket: dict, n: int) -> str:
@@ -343,7 +353,8 @@ def pass_problem(attempt: dict, ticket: dict, n: int) -> str:
 def work_grant(p: Project, attempt: dict, phase: str, actions: list, files: list) -> str:
     ticket = p.state["tickets"][attempt["ticket"]]
     parent = p.state["plans"][ticket["spec"]]["number"]
-    grant = f"{attempt['key']}:{phase}"
+    seq = attempt.get("amend_seq", 0)
+    grant = f"{attempt['key']}:{phase}" + (f":v{seq}" if seq else "")
     fingerprint = work_fingerprint(p.project, parent, ticket["number"], attempt["key"], attempt["worktree"],
                                    attempt["base"], phase, actions, ticket["selectors"], files)
     p.approve(parent, grant, fingerprint, "derived from the plan approval")
@@ -479,12 +490,9 @@ def _matches_any_glob(globs: list[str], files: list[str]) -> bool:
         if not g:
             continue
         for f in files:
-            try:
-                if bong_contract.selector_matches("glob:" + g, f):
-                    return True
-            except ValueError:
-                if f == g:
-                    return True
+            sel = f if ":" in f else ("glob:" + f if any(ch in f for ch in "*?[") else "literal:" + f)
+            if bong_plan_cmd.selector_pair_overlaps("glob:" + g, sel):
+                return True
     return False
 
 
@@ -546,13 +554,30 @@ def matching_learnings(ticket: dict, folder: Path | str, max_entries: int = 3, m
 
 
 def touches_inventory(ticket: dict, folder: Path | str) -> str:
-    """Compact inventory of Touches files (exists/lines vs new) plus last 3 commit subjects."""
+    """Compact inventory of Touches files (expanding glob selectors against the checkout) plus last 3 commit subjects."""
     root = Path(folder)
-    files = list(dict.fromkeys(list(ticket.get("tests", [])) + list(ticket.get("sources", []))))
-    if not files:
+    raw_files = list(dict.fromkeys(list(ticket.get("tests", [])) + list(ticket.get("sources", []))))
+    if not raw_files:
         return ""
+    expanded: list[str] = []
+    for entry in raw_files:
+        if any(ch in entry for ch in "*?["):
+            tracked = git(root, "ls-files", check=False).splitlines()
+            hits = [p for p in tracked if bong_contract.selector_matches("glob:" + entry, p)]
+            if hits:
+                expanded.extend(hits[:20])
+                if len(hits) > 20:
+                    expanded.append(f"...+{len(hits) - 20} more in {entry}")
+            else:
+                expanded.append(entry)
+        else:
+            expanded.append(entry)
+    files = list(dict.fromkeys(expanded))
     rows = []
     for rel in files[:20]:
+        if rel.startswith("...+"):
+            rows.append(rel)
+            continue
         full = root / rel
         if full.is_file():
             try:
@@ -564,7 +589,7 @@ def touches_inventory(ticket: dict, folder: Path | str) -> str:
         else:
             rows.append(f"{rel} (new)")
     out = "Files: " + ", ".join(rows) + "\n"
-    existing = [f for f in files[:10] if (root / f).is_file()]
+    existing = [f for f in files[:10] if not f.startswith("...+") and (root / f).is_file()]
     if existing:
         log = git(root, "log", "-n", "3", "--format=%h %s", "--", *existing, check=False)
         if log:
@@ -572,8 +597,50 @@ def touches_inventory(ticket: dict, folder: Path | str) -> str:
     return out
 
 
-def context_pack(ticket: dict, folder: Path | str) -> str:
-    return matching_rules(ticket, folder) + matching_learnings(ticket, folder) + touches_inventory(ticket, folder)
+def ticket_design_keys(plan: dict, ticket: dict) -> list[str]:
+    """Return bound design keys for a ticket (explicit Design: or doc-level design doc for UI-file tickets)."""
+    explicit = list(ticket.get("design_keys") or [])
+    if explicit:
+        return explicit
+    designs = plan.get("designs") or {}
+    if not designs:
+        return []
+    files = list(ticket.get("sources") or []) + list(ticket.get("tests") or [])
+    if any(bong_design.is_ui_path(f) for f in files):
+        return [k for k in designs if "#" not in k]
+    return []
+
+
+def design_evidence_labels(keys: list[str]) -> list[str]:
+    """Short canonical JSON keys for reviewer design evidence (screen ID if unique, else full key)."""
+    raw = [k.split("#", 1)[1] if "#" in k else k for k in keys]
+    counts = Counter(raw)
+    return [r if counts[r] == 1 else k for k, r in zip(keys, raw)]
+
+
+def check_design_current(p: Project, plan: dict, ticket: dict | None = None) -> None:
+    """Refuse with DESIGN_CHANGED if any bound approved design doc, tokens file, or prototype changed."""
+    designs = plan.get("designs") or {}
+    if not designs:
+        return
+    if ticket is not None:
+        keys = ticket_design_keys(plan, ticket)
+        subset = {k: designs[k] for k in keys if k in designs}
+    else:
+        subset = designs
+    drifts = bong_design.check_design_drift(p.root, subset)
+    if drifts:
+        raise Refusal(
+            "Approved UI design changed since this plan was accepted: " + "; ".join(drifts),
+            "Show the user the design diff, commit the updated design and prototype via bong-prototype, "
+            "then revise/re-accept the plan so affected UI tickets rebind to the new design version.",
+            code="DESIGN_CHANGED",
+        )
+
+
+def context_pack(ticket: dict, folder: Path | str, plan: dict | None = None) -> str:
+    design = bong_design.scoped_design_excerpt(folder, ticket_design_keys(plan, ticket)) if plan else ""
+    return matching_rules(ticket, folder) + matching_learnings(ticket, folder) + design + touches_inventory(ticket, folder)
 
 
 def lens_instructions(ticket: dict) -> str:
@@ -612,7 +679,7 @@ def test_brief(p, ticket, attempt) -> str:
             + "If a criterion already holds before any change, do not invent a failure: stop and say so.\n"
             + (f"In a test file that already has tests, {LOAD_INSIDE}.\n" if py else "")
             + sources_line(plan_of(p, ticket), attempt["worktree"], ticket=ticket)
-            + context_pack(ticket, attempt["worktree"])
+            + context_pack(ticket, attempt["worktree"], plan_of(p, ticket))
             + ("Set PYTHONDONTWRITEBYTECODE=1 when you run tests. " if py else "")
             + "Stop when the test is written.\n\n"
             + f"Ticket:\n{ticket_text(p, ticket)}")
@@ -621,9 +688,11 @@ def test_brief(p, ticket, attempt) -> str:
 def implementation_delta(p, ticket, attempt, red) -> str:
     method = ticket.get("method", "tdd")
     goal = {"tdd": "Make the failing test pass", "check": "Do the work so that the check passes",
+            "characterize": "Add characterization tests/changes so the check passes while preserving existing behavior",
             "inspection": "Write the documents so that a reviewer finds every criterion met"}[method]
     before = {"tdd": f"Red ({red.get('kind')}):\n{(red.get('detail') or red.get('reason') or '')[:1500]}",
               "check": f"Base `{ticket['verification']}` {red.get('outcome')}:\n{(red.get('tail') or '')[-1000:]}",
+              "characterize": f"Base `{ticket['verification']}` {red.get('outcome')}:\n{(red.get('tail') or '')[-1000:]}",
               "inspection": "Inspection ticket: no command runs."}[method]
     checks = plan_of(p, ticket).get("checks")
     self_check = (f"Run `{ticket['verification']}`" + (f" and `{checks}`" if checks else "") + " locally before stopping.\n"
@@ -638,11 +707,13 @@ def implementation_brief(p, ticket, attempt, red) -> str:
     method = ticket.get("method", "tdd")
     py = is_python_ticket(p, ticket)
     goal = {"tdd": "Make the failing test pass", "check": "Do the work so that the check passes",
+            "characterize": "Add characterization tests/changes so the check passes while preserving existing behavior",
             "inspection": "Write the documents so that a reviewer finds every criterion met"}[method]
     checks = plan_of(p, ticket).get("checks")
     before = {"tdd": f"Failure recorded at red ({red.get('kind')}):\n{red.get('detail') or red.get('reason')}"
                      + (f"\nThese criteria already hold and must keep holding: {', '.join(kept(ticket))}." if kept(ticket) else ""),
               "check": f"Before any change, `{ticket['verification']}` {red.get('outcome')} on the base:\n{red.get('tail', '')}",
+              "characterize": f"Before any change, `{ticket['verification']}` {red.get('outcome')} on the base:\n{red.get('tail', '')}",
               "inspection": "No command checks this ticket. A reviewer inspects each criterion."}[method]
     return (worker_preamble()
             + f"{goal} for ticket {ticket['ref']}. Work only in {attempt['worktree']}.\n"
@@ -654,7 +725,7 @@ def implementation_brief(p, ticket, attempt, red) -> str:
             + setup_line(p, ticket)
             + ("If a test is wrong, stop and say why; do not work around it.\n" if ticket["tests"] else "")
             + sources_line(plan_of(p, ticket), attempt["worktree"], ticket=ticket)
-            + context_pack(ticket, attempt["worktree"])
+            + context_pack(ticket, attempt["worktree"], plan_of(p, ticket))
             + ("Set PYTHONDONTWRITEBYTECODE=1 when you run tests. " if py else "")
             + f"Stop when done.\n\n{before}\n\n"
             + f"Ticket:\n{ticket_text(p, ticket)}")
@@ -684,7 +755,7 @@ def repair_brief(p, ticket, attempt, problems: str) -> str:
                + " locally and fix errors before stopping.\n" if ticket.get("method", "tdd") != "inspection" else "")
             + setup_line(p, ticket)
             + sources_line(plan_of(p, ticket), attempt["worktree"], ticket=ticket)
-            + context_pack(ticket, attempt["worktree"])
+            + context_pack(ticket, attempt["worktree"], plan_of(p, ticket))
             + prior
             + f"Try {attempt['tries']} failed. Fix these problems, then stop:\n{problems}\n\n"
             + f"Ticket:\n{ticket_text(p, ticket)}")
@@ -696,6 +767,9 @@ PROVEN = {
     "check": "Method: check. No failing test was recorded; this ticket was approved as a check. Bong ran `{check}` "
              "before the change ({before}) and on this exact commit (passed). Judge whether the check really covers "
              "the criteria.",
+    "characterize": "Method: characterize. Existing behavior was characterized without a failing-first test. Bong ran "
+                    "`{check}` before ({before}) and on this exact commit (passed). Verify characterization tests "
+                    "exercise the target code and fail if the characterized behavior breaks.",
     "inspection": "Method: inspection. Nothing was run and no test was recorded; this ticket was approved as an "
                   "inspection of documents. You are the only check: give short evidence for every criterion."}
 
@@ -720,6 +794,16 @@ OWN_EXAMPLE = "For each criterion, run one example of your own that the tests la
 OWN_EXAMPLE_TZ = (OWN_EXAMPLE[:-1] + "; for dates and times, also in a time zone ahead of UTC and one behind.")
 
 
+def _diff_stat(root: Path, base: str, head: str, max_lines: int = 20) -> str:
+    stat = git(root, "diff", "--stat", base, head, check=False)
+    if not stat:
+        return ""
+    lines = stat.splitlines()
+    if len(lines) > max_lines:
+        lines = lines[: max_lines - 1] + [lines[-1]]
+    return "Changed files:\n" + "\n".join(lines) + "\n"
+
+
 def review_brief(p, ticket, attempt, copy) -> str:
     method, ids = ticket.get("method", "tdd"), [c["id"] for c in ticket["criteria"]]
     kind = attempt["red"].get("kind")
@@ -735,23 +819,41 @@ def review_brief(p, ticket, attempt, copy) -> str:
     criteria = (', "criteria": {' + ", ".join(f'"{i}": "short evidence"' for i in ids) + "}") if method == "inspection" else ""
     lenses = ticket.get("lenses") or []
     lens_json = (', "lenses": {' + ", ".join(f'"{ln}": "short evidence"' for ln in lenses) + "}") if lenses else ""
+    dkeys = ticket_design_keys(plan_of(p, ticket), ticket)
+    dlabels = design_evidence_labels(dkeys)
+    design_json = (', "design": {' + ", ".join(f'"{lb}": "verified layout, tokens, copy, states, breakpoints, a11y"' for lb in dlabels) + "}") if dlabels else ""
+    design_excerpt = bong_design.scoped_design_excerpt(copy, dkeys) if dkeys else ""
+    design_warn_block = ""
+    if attempt.get("design_warnings"):
+        wlines = "\n".join(f"- {v['file']}:{v['line']} [{v['rule']}] {v['message']}" for v in attempt["design_warnings"][:15])
+        design_warn_block = f"Deterministic design lint warnings (Strict-Tokens: false — verify carefully):\n{wlines}\n"
     policy = plan_of(p, ticket).get("readiness")
+    has_sec_gate = bool(policy and "security" in policy["checks"])
+    is_light = ticket.get("review_depth") == "light" and not lenses and not has_sec_gate
     lens = ("Independently check permissions, sensitive data, denied actions and the approved controls. "
-            "Block missing evidence.\n" if policy and "security" in policy["checks"] else "") + lens_instructions(ticket)
+            "Block missing evidence.\n" if has_sec_gate else "") + lens_instructions(ticket)
     prior_blocked = [r for r in attempt.get("reviews", []) if r.get("verdict") == "blocked"]
     re_review = ""
     if prior_blocked:
         last_findings = "\n".join(f"- {f['file']}: {f['problem']}" for f in prior_blocked[-1].get("findings", []))
         re_review = ("Re-review: verify these prior blocking findings are fixed and check for regressions; "
                      "do not invent unrelated cosmetic blockers on untouched code:\n" + last_findings + "\n")
+    diff_summary = _diff_stat(copy, attempt["base"], "HEAD")
     example = OWN_EXAMPLE_TZ if needs_timezone_check(ticket) else OWN_EXAMPLE
+    check_directive = (
+        "Light review: check criteria, scope, test validity, and any design contract above; skip unrelated style nitpicks.\n"
+        if is_light else
+        f"Check criteria, scope and regressions. A limit, cap or boundary needs a test past it, one that fails if the limit is removed. {example}\n"
+    )
     return (reviewer_preamble() + lens + re_review
             + f"Review commit {attempt['candidate']} for ticket {ticket['ref']}.\n"
             + f"Work only in {copy}, a copy of exactly this commit made for you. Running the tests there is fine; "
             + "do not commit and do not touch any other folder.\n" + setup_line(p, ticket)
             + f"See the change with: git -C {shlex.quote(str(copy))} diff {attempt['base']} HEAD\n"
+            + diff_summary
             + sources_line(plan_of(p, ticket), copy, reviewer=True, ticket=ticket)
             + matching_rules(ticket, copy)
+            + design_excerpt + design_warn_block
             + proven.format(check=ticket["verification"], before=attempt.get("before", {}).get("outcome")) + "\n"
             + "".join(f"{cid} is marked keeps: its tests passed before and after the change; no failure was recorded "
                       "for it. A keeps test must call the code under change and fail if that behaviour breaks; block "
@@ -759,18 +861,18 @@ def review_brief(p, ticket, attempt, copy) -> str:
             + (f"The tests were re-recorded {attempt['reds'] - 1} time(s) after the worker or a review found a test wrong. "
                f"Check they were not weakened: git -C {shlex.quote(str(copy))} diff {attempt['first_test_tree']} HEAD -- "
                + " ".join(ticket["tests"]) + "\n" if attempt.get("reds", 1) > 1 else "")
-            + f"Check criteria, scope and regressions. A limit, cap or boundary needs a test past it, one that fails if the limit is removed. {example}\n"
+            + check_directive
             + "Answer with this JSON only:\n"
             + f'{{"commit": "{attempt["candidate"]}", "verdict": "pass" or "blocked", '
             + '"findings": [{"file": "path", "problem": "what is wrong", "severity": "blocker|minor|note"}]'
-            + f'{criteria}{lens_json}}}\n'
-            + "A blocked verdict needs at least one finding. Report everything that blocks in this one answer, because each round costs a try.\n\n"
+            + f'{criteria}{lens_json}{design_json}}}\n'
+            + "A blocked verdict needs at least one blocker or minor finding. Report everything that blocks in this one answer, because each round costs a try.\n\n"
             + f"Ticket:\n{ticket_text(p, ticket)}")
 
 
 def set_brief(p: Project, attempt: dict, text, delta: str | None = None) -> dict:
     """Keep the brief (and optional delta for resumed workers) in private files outside the project."""
-    attempt["brief"], attempt["brief_file"], attempt["delta_file"] = text, None, None
+    attempt["brief"], attempt["brief_file"], attempt["delta"], attempt["delta_file"] = text, None, None, None
     if text is not None:
         attempt["briefs"] = attempt.get("briefs", 0) + 1
         briefs_dir = p.home / "briefs"
@@ -781,6 +883,7 @@ def set_brief(p: Project, attempt: dict, text, delta: str | None = None) -> dict
         if delta is not None:
             dpath = briefs_dir / f"{attempt['key']}-{attempt['briefs']}.delta.md"
             dpath.write_text(delta, encoding="utf-8")
+            attempt["delta"] = delta
             attempt["delta_file"] = str(dpath)
     out = {"brief": text, "brief_file": attempt["brief_file"]}
     if attempt.get("delta_file"):
@@ -791,10 +894,33 @@ def set_brief(p: Project, attempt: dict, text, delta: str | None = None) -> dict
 STOPPED = ("Three tries failed, so Bong stops here. Ask the user to choose: (1) another model: run {abandon}, then "
            "{begin}; (2) change the plan: run {abandon}, edit the plan, get it approved and run accept again; "
            "(3) abandon: run {abandon}; (4) continue in-place: run {cont}; (5) diagnose: run {diag}.")
+STOPPED_COMPACT = (
+    "Three tries failed. Ask user to choose (via `{cmd}`): "
+    "(1) another model: abandon {key} --confirm, then begin {key} --worker-model <model>; "
+    "(2) revise plan: abandon {key} --confirm, update/approve plan, accept; "
+    "(3) abandon: abandon {key} --confirm; "
+    "(4) continue in-place: continue {key} --more-tries 2; "
+    "(5) diagnose: diagnose {key}."
+)
 
 
 def handoff(path):
     return f"give it the path {path} and tell it to read and follow that file"
+
+
+def handoff_delta(path):
+    return f"give it the delta path {path} to read and follow"
+
+
+def _can_resume_worker(plan: dict, attempt: dict | None, stage: str) -> bool:
+    """True when the coordinator can resume the existing worker session using delta_file."""
+    if not attempt or not attempt.get("delta_file") or attempt.get("fresh_worker_required"):
+        return False
+    if not bong_harness.is_resumable(plan.get("harness")):
+        return False
+    if stage == "implement":
+        return True
+    return stage == "repair" and attempt.get("tries", 0) < 2
 
 
 def next_step(p: Project, key: str) -> str:
@@ -810,20 +936,31 @@ def next_step(p: Project, key: str) -> str:
         return f"Ticket {key} waits for {', '.join(blockers_left(p, key))}. " + plan_next(p, plan)
     worker, reviewer = (attempt or plan).get("worker_model"), (attempt or plan).get("reviewer_model")
     read = handoff(attempt and attempt.get("brief_file"))
+    worker_step = (
+        f"Resume the worker (model {worker}), {handoff_delta(attempt['delta_file'])} "
+        f"(or start fresh, {read}), then run: {command('green', key)}"
+        if stage in ("implement", "repair") and _can_resume_worker(plan, attempt, stage) else
+        f"Start a fresh worker with model {worker}, {read}, then run: {command('green', key)}"
+    )
+    stopped_text = (
+        STOPPED_COMPACT.format(cmd=f"python3 {shlex.quote(str(SCRIPT))}", key=key)
+        if COMPACT.get() else
+        STOPPED.format(abandon=command("abandon", key, "--confirm"),
+                       begin=command("begin", key, "--worker-model", "<model>"),
+                       cont=command("continue", key, "--more-tries", "2"),
+                       diag=command("diagnose", key))
+    )
     return {
         "ready": f"Run: {command('begin', key)}",
         "abandoned": f"Run: {command('begin', key)} to start a new attempt in a new folder.",
         "starting": f"Run: {command('begin', key)} again to finish starting the attempt.",
         "test": f"Start a fresh worker with model {worker}, {read}, then run: {command('red', key)}",
-        "implement": f"Start a fresh worker with model {worker}, {read}, then run: {command('green', key)}",
-        "repair": f"Start a fresh worker with model {worker}, {read}, then run: {command('green', key)}",
+        "implement": worker_step,
+        "repair": worker_step,
         "review": f"Run: {command('review', key)} to get the review brief.",
         "reviewing": (f"Start a fresh reviewer with model {reviewer}, {read}. Save only the JSON object from its "
                       f"answer to a file, then run: {command('review', key, '--result', '<file>')}"),
-        "stopped": STOPPED.format(abandon=command("abandon", key, "--confirm"),
-                                  begin=command("begin", key, "--worker-model", "<model>"),
-                                  cont=command("continue", key, "--more-tries", "2"),
-                                  diag=command("diagnose", key)),
+        "stopped": stopped_text,
         "diagnose": f"Start a fresh advisor with model {reviewer}, {read}. Save JSON diagnosis to a file, then run: "
                     f"{command('diagnose', key, '--result', '<file>')}",
         "passed": f"Run: {command('merge', key)}",
@@ -887,14 +1024,17 @@ def _tracker_pending(p: Project) -> list:
     return p.state.setdefault("tracker_pending", [])
 
 
-def github_target(p: Project, kind: str = "github") -> dict:
+def github_target(p: Project, kind: str = "github", *, explicit: bool = False) -> dict:
     """The repository the issues go to, or the reason the provider cannot be used."""
     url = git(p.root, "config", "--get", "remote.origin.url", check=False)
-    if kind == "github":
-        found = re.search(r"github\.com[:/]+([\w.-]+)/([\w.-]+?)(?:\.git)?/?$", url)
-        if not found:
-            return {"problem": "the project has no GitHub remote named origin"}
-    elif remote_kind(p.root) != kind:
+    if not explicit:
+        if kind == "github":
+            found = re.search(r"github\.com[:/]+([\w.-]+)/([\w.-]+?)(?:\.git)?/?$", url)
+            if not found:
+                return {"problem": "the project has no GitHub remote named origin"}
+        elif remote_kind(p.root) != kind:
+            return {"problem": f"the project has no {kind} remote named origin"}
+    elif not url:
         return {"problem": f"the project has no {kind} remote named origin"}
     return bong_tracker_cli.adapter_for(kind).probe(p.root, url)
 
@@ -1206,16 +1346,34 @@ def plan_intents(p: Project, plan: dict) -> dict:
     return bong_tracker.approved_plan_intents(bong_tracker.parse_plan_markdown(text)["tickets"], plan["revision"])
 
 
-def carryable(p: Project, going: dict, intents: dict) -> dict:
-    """Tickets merged on this branch by any revision of the plan, whose content is the same in the new revision."""
+def _design_changed_for_ticket(built_by: dict, ticket_state: dict, new_designs: dict | None) -> list[str]:
+    """Return bound design keys whose approved sha256 changed between built_by and new_designs."""
+    if new_designs is None:
+        return []
+    old_designs = built_by.get("designs") or {}
+    keys = ticket_design_keys(built_by, ticket_state)
+    changed_keys = []
+    for k in keys:
+        old_sha = (old_designs.get(k) or {}).get("sha256")
+        new_sha = (new_designs.get(k) or {}).get("sha256")
+        if old_sha != new_sha:
+            changed_keys.append(k)
+    return changed_keys
+
+
+def carryable(p: Project, going: dict, intents: dict, *, new_designs: dict | None = None) -> dict:
+    """Tickets merged on this branch by any revision of the plan, whose content and bound design are unchanged."""
     done = {}
     for plan in p.state["plans"].values():
         if plan["path"] == going["path"] and plan["branch"] == going["branch"]:
             done.update(built(p, plan))
     out = {}
     for ref, entry in done.items():
-        built_by = p.state["plans"][p.state["tickets"][entry["key"]]["spec"]]
-        if ref in intents and not differences(plan_intents(p, built_by)[ref]["content"], intents[ref]["content"]):
+        ticket_state = p.state["tickets"][entry["key"]]
+        built_by = p.state["plans"][ticket_state["spec"]]
+        if (ref in intents
+                and not differences(plan_intents(p, built_by)[ref]["content"], intents[ref]["content"])
+                and not _design_changed_for_ticket(built_by, ticket_state, new_designs)):
             out[ref] = entry
     return out
 
@@ -1236,16 +1394,31 @@ def differences(was: dict, now: dict) -> dict:
     return out
 
 
-def compare(p: Project, old: dict, intents: dict) -> dict:
-    """The new revision's tickets against the plan being built, by ID and content, ignoring the revision."""
+def compare(p: Project, old: dict, intents: dict, *, new_designs: dict | None = None) -> dict:
+    """The new revision's tickets against the plan being built, by ID, content, and bound design version."""
     before = plan_intents(p, old)
-    done, out = built(p, old), {"from_plan": old["number"], "unchanged": [], "changed": [], "new": [], "removed": []}
+    done = built(p, old)
+    out = {"from_plan": old["number"], "unchanged": [], "changed": [], "new": [], "removed": [], "design_changed": []}
     for ref, item in intents.items():
         change = ref in before and differences(before[ref]["content"], item["content"])
+        design_diff = []
+        if ref in done:
+            t_state = p.state["tickets"][done[ref]["key"]]
+            b_plan = p.state["plans"][t_state["spec"]]
+            design_diff = _design_changed_for_ticket(b_plan, t_state, new_designs)
         if ref not in before:
             out["new"].append(ref)
-        elif change:
-            out["changed"].append({"id": ref, "changes": change})
+        elif change or design_diff:
+            entry_changes = dict(change or {})
+            if design_diff:
+                old_d = (p.state["plans"][p.state["tickets"][done[ref]["key"]]["spec"]].get("designs") or {})
+                entry_changes["design"] = {
+                    k: {"before": (old_d.get(k) or {}).get("version") or (old_d.get(k) or {}).get("sha256", "")[:8],
+                        "after": ((new_designs or {}).get(k) or {}).get("version") or ((new_designs or {}).get(k) or {}).get("sha256", "")[:8]}
+                    for k in design_diff
+                }
+                out["design_changed"].append({"id": ref, "designs": design_diff})
+            out["changed"].append({"id": ref, "changes": entry_changes})
         else:
             out["unchanged"].append({"id": ref, "state": f"merged by {done[ref]['attempt']}: carried over if its check "
                                      "passes again on the branch" if ref in done else "to build"})
@@ -1253,7 +1426,9 @@ def compare(p: Project, old: dict, intents: dict) -> dict:
                                      "unless a ticket removes it."} if ref in done else {})}
                       for ref in before if ref not in intents]
     out["carry"] = [f"{ref}: merged by {entry['attempt']} and unchanged since; carried over if its check passes again "
-                    "on the branch" for ref, entry in carryable(p, old, intents).items()]
+                    "on the branch" for ref, entry in carryable(p, old, intents, new_designs=new_designs).items()]
+    if not out["design_changed"]:
+        out.pop("design_changed")
     return out
 
 
@@ -1419,9 +1594,19 @@ def plan_checks(p: Project, text: str, revision: str, head: str | None, earlier:
         all_lenses = [ln for t in tickets for ln in bong_tracker.parse_review_depth(t["raw_body"])[0]]
         for violation in bong_plan_cmd.enforce_lane_floor(p.root, all_touches, all_lenses, policy):
             add(f"Readiness floor: {violation}", "Raise risk to standard or critical and re-approve.")
+    designs, ticket_designs, design_problems = bong_design.validate_plan_designs(p.root, checkout if head else None, current, intents)
+    for prob, fix, kind in design_problems:
+        add(prob, fix, kind)
+    # Bring committed prototype & tokens files referenced by bound designs when revising an active plan.
+    if head and checkout:
+        for entry in designs.values():
+            for extra_path in filter(None, (entry.get("tokens_file"), entry.get("prototype"))):
+                committed = blob(p.root, checkout, extra_path)
+                if committed and committed != blob(p.root, head, extra_path):
+                    bring[extra_path] = committed
     return {"readiness": policy, "problems": problems, "tickets": tickets, "refs": refs, "intents": intents, "methods": methods,
             "lint": lint, "parts": parts, "setup": setup, "runner": runner, "current": current, "found": found,
-            "bring": bring}
+            "bring": bring, "designs": designs, "ticket_designs": ticket_designs}
 
 
 def cmd_accept(p: Project, args) -> dict:
@@ -1442,19 +1627,20 @@ def cmd_accept(p: Project, args) -> dict:
         same_ids(listed)
         still = plan_open(plan_parts(text), len(listed))
         old = previous_plan(p, rel)
-        changes = {}
-        if old and old["revision"] != revision and old.get("finish", {}).get("stage") != "delivered":
-            try:
-                changes = {"changes": compare(p, old, bong_tracker.approved_plan_intents(listed, revision))}
-            except ValueError:
-                pass  # An incomplete ticket is reported at accept.
-        offered = choices(p, harness, len(changes["changes"]["new"]) if changes else len(listed) + 1)
-        public = any(o.get("public") for o in offered["tracking"]["options"])
         onto = p.state["plans"].get(args.onto) if args.onto else None
         going = None if args.onto or not old or old.get("finish", {}).get("stage") == "delivered" else old
         head = onto["tip"] if onto else git(p.root, "rev-parse", "-q", "--verify",
                                             f"refs/heads/{going['branch']}" if going else "HEAD", check=False)
         checked = plan_checks(p, text, revision, head, onto or going)
+        changes = {}
+        if old and old["revision"] != revision and old.get("finish", {}).get("stage") != "delivered":
+            try:
+                changes = {"changes": compare(p, old, bong_tracker.approved_plan_intents(listed, revision),
+                                              new_designs=checked["designs"])}
+            except ValueError:
+                pass  # An incomplete ticket is reported at accept.
+        offered = choices(p, harness, len(changes["changes"]["new"]) if changes else len(listed) + 1)
+        public = any(o.get("public") for o in offered["tracking"]["options"])
         if args.onto and not onto:
             still.append(f"No accepted plan {args.onto}.")
         elif onto and onto.get("readiness") and onto.get("finish", {}).get("stage") != "delivered":
@@ -1476,24 +1662,44 @@ def cmd_accept(p: Project, args) -> dict:
                   if x["kind"] != "open"] + ([IDENTITY] if identity_problem(p.root) else [])
         moved = changed_sources(going, checked["current"])
         warnings = [w for w in (delivered_warning(p, old), older_installation(p.root),
-                                moved_warning(going, moved, carryable(p, going, checked["intents"]) if going else {})) if w]
+                                moved_warning(going, moved, carryable(p, going, checked["intents"],
+                                                                      new_designs=checked["designs"]) if going else {})) if w]
         changes.update({"sources_changed": moved} if going else {})
         harness_out = found
         if COMPACT.get() and found.get("models") and offered["remembered"].get("worker") and offered["remembered"].get("reviewer"):
             harness_out = {k: v for k, v in found.items() if k not in ("models", "note")}
             harness_out["model_count"] = len(found["models"])
             harness_out["models_note"] = "Using remembered models; run capabilities to list all models."
+        if COMPACT.get() and "tracking" in p.state and "delivery" in p.state:
+            offered = {
+                "remembered": offered["remembered"],
+                "tracking": {"remembered": p.state["tracking"]},
+                "delivery": {"remembered": p.state["delivery"]},
+            }
+        rel_pipe = None
+        rel_note = ""
+        if isinstance(checked["readiness"], dict):
+            rel_pipe = "enabled" if "release" in checked["readiness"]["checks"] else "omitted"
+            if checked["readiness"].get("risk") in ("standard", "critical"):
+                rel_note = (
+                    " Release pipeline (bong-release) is enabled for this plan — confirm or omit it before accepting."
+                    if rel_pipe == "enabled" else
+                    " Release pipeline (bong-release) is omitted (delivery stops after required verification) — confirm or enable it before accepting."
+                )
         return {"status": "ok", "revision": revision, "accepted": False,
-                "readiness": checked["readiness"] or "legacy", "harness": harness_out, **offered,
+                "readiness": checked["readiness"] or "legacy",
+                **({"release_pipeline": rel_pipe} if rel_pipe else {}),
+                "harness": harness_out, **offered,
                 "tickets": ticket_list(listed), "open": still, **changes,
                 **({"warnings": warnings} if warnings else {}),
                 "next": ("Still open: " + " ".join(x if x.endswith(".") else x + "." for x in still) + " Settle these with the user and record only what they said, "
                          "then run this preview again; nothing can be accepted before. " if still else "")
                         + f"Show the user the plan {rel} (revision {revision})"
                         + (f" and how its tickets differ from plan {old['number']}, which is still being built" if going and changes else "")
+                        + rel_note
                         + (f". {APPROVAL}" if old and old["revision"] != revision else "")
-                        + (". If the user picks github, warn them first that the repository is public, so the plan "
-                           "and its tickets become readable by everyone" if public else "")
+                        + (". If the user picks a remote tracker (github/gitea/gitlab), warn them first that the "
+                           "repository is public, so the plan and its tickets become readable by everyone" if public else "")
                         + f". Ask which worker and reviewer models to "
                         f"use from the {harness} list" + (", where work is tracked and how it is delivered" if asks else "")
                         + ("." if still else ". Only after they approve it, run: " + command(
@@ -1514,7 +1720,7 @@ def cmd_accept(p: Project, args) -> dict:
     if tracking not in ("local", "github", "gitea", "gitlab"):
         raise Refusal(f"Tracking in {tracking} is not supported. Use local, github, gitea, or gitlab.",
                       "Ask the user which of those to use, then run accept with --tracking.")
-    target = github_target(p, tracking) if tracking in bong_tracker_cli.ADAPTERS else {}
+    target = github_target(p, tracking, explicit=bool(args.tracking)) if tracking in bong_tracker_cli.ADAPTERS else {}
     if "problem" in target:
         display = {"github": "GitHub", "gitea": "Gitea", "gitlab": "GitLab"}.get(tracking, tracking.capitalize())
         raise Refusal(f"{display} issues cannot be used: {target['problem']}.",
@@ -1566,7 +1772,7 @@ def cmd_accept(p: Project, args) -> dict:
         raise Refusal("A release action is pending.", "Reconcile it before revising the plan.")
     tickets, refs, intents, methods, lint = (checked[k] for k in ("tickets", "refs", "intents", "methods", "lint"))
     parts, setup, runner, current, found = (checked[k] for k in ("parts", "setup", "runner", "current", "found"))
-    carried = carryable(p, going, intents) if going else {}
+    carried = carryable(p, going, intents, new_designs=checked["designs"]) if going else {}
     for ref, entry in carried.items():
         recheck(p, setup, head, ref, p.state["tickets"][entry["key"]])
     if len(carried) == len(tickets) and not checked["readiness"]:
@@ -1617,17 +1823,21 @@ def cmd_accept(p: Project, args) -> dict:
                                 "setup": setup, "runner": runner, "checks": parts.get("checks"),
                                 "architect": parts["architect"],
                                 "sources": {path: sha(full.read_bytes()) for path, full in current.items()},
+                                "designs": checked["designs"],
                                 "brought": {**(going or {}).get("brought", {}), **checked["bring"]},
                                 "target": git(p.root, "symbolic-ref", "-q", "--short", "HEAD", check=False)}
     for ref, (ticket, content, tests, sources) in found.items():
         lenses, _ = bong_tracker.parse_review_depth(ticket["raw_body"])
+        raw_depth = content.get("review_depth", "standard").strip().lower()
+        rdepth = "deep" if lenses else ("light" if raw_depth == "light" else "standard")
         p.state["tickets"][f"{parent}-{ref}"] = {
             "sections": [line.removeprefix("- ").strip() for line in
                          content["sections"].get("source sections", "").splitlines()],
             "spec": parent, "ref": ref, "number": numbers[ref], "file": f"{folder}/tickets/{ref}.md",
             "blocked_by": [f"{parent}-{b}" for b in ticket["blocked_by"]], "selectors": content["touches"],
             "tests": tests, "sources": sources, "verification": content["verification"], "criteria": content["criteria"],
-            "method": methods[ref], "lenses": lenses, "attempts": []}
+            "method": methods[ref], "lenses": lenses, "review_depth": rdepth,
+            "design_keys": checked["ticket_designs"].get(ref, []), "attempts": []}
     p.state["tracking"], p.state["delivery"] = tracking, delivery
     if target:
         p.state["tracker_repository"] = target["repository"]
@@ -1890,6 +2100,7 @@ def cmd_begin(p: Project, args) -> dict:
     if plan.get("replaced_by"):
         raise Refusal(f"Ticket {args.ticket} belongs to plan {plan['number']}, which was replaced.", replacement(p, args.ticket))
     use_plan(p, plan)
+    check_design_current(p, plan, ticket)
     last = p.state["attempts"].get(ticket["attempts"][-1]) if ticket["attempts"] else None
     if last and last["stage"] == "test" and ticket.get("method", "tdd") != "tdd":  # Finish an interrupted begin.
         record_before(p, ticket, last)
@@ -2011,11 +2222,12 @@ def observe_before(p: Project, ticket: dict, base: str) -> dict:
 
 
 def method_fields(p: Project, ticket: dict) -> dict:
-    """What a check or inspection observation is bound to, the same before and after."""
+    """What a check, characterize, or inspection observation is bound to, the same before and after."""
     plan = plan_of(p, ticket)
-    case = ticket["verification"] if ticket.get("method", "tdd") == "check" else "inspection: " + ", ".join(ticket["sources"])
-    return {"runner_id": ticket.get("method", "tdd"), "selected_case": case, "actor": "bong-controller",
-            "test_fingerprint": sha({"method": ticket.get("method", "tdd"), "case": case}),
+    method = ticket.get("method", "tdd")
+    case = ticket["verification"] if method in ("check", "characterize") else "inspection: " + ", ".join(ticket["sources"])
+    return {"runner_id": method, "selected_case": case, "actor": "bong-controller",
+            "test_fingerprint": sha({"method": method, "case": case}),
             "fixture_fingerprint": sha({"setup": plan.get("setup")}), "sequence": "valid", "assurance": "witnessed"}
 
 
@@ -2041,6 +2253,7 @@ def record_before(p: Project, ticket: dict, attempt: dict) -> None:
 
 def cmd_red(p: Project, args) -> dict:
     ticket, attempt = open_attempt(p, args.ticket, ("implement", "repair") if args.redo else ("test",))
+    check_design_current(p, plan_of(p, ticket), ticket)
     check_main(p, attempt, args.main_changed_by_me)
     if args.redo and ticket.get("method", "tdd") != "tdd":
         raise Refusal("Only a tdd ticket records tests.", next_step(p, args.ticket))
@@ -2057,9 +2270,11 @@ def cmd_red(p: Project, args) -> dict:
     test_selectors = [s for s in ticket.get("selectors", []) if is_test(s.removeprefix("literal:").removeprefix("glob:"))]
     names = [n for n in names if _selector_allows(test_selectors or ticket["tests"], n)]
     present = sorted({t for t in ticket["tests"] if blob(p.root, tree, t)} | {n for n in names if blob(p.root, tree, n)})
+    if not plan_of(p, ticket).get("runner"):
+        present = [t for t in present if t.endswith(".py")]
     if not present:
         raise Refusal("No test file changed yet.", f"Write the test in {attempt['worktree']}, then run red again.")
-    if args.redo and all(blob(p.root, tree, t) == attempt["red"]["blobs"].get(t) for t in present):
+    if args.redo and not attempt.get("amend_keeps_redo") and all(blob(p.root, tree, t) == attempt["red"]["blobs"].get(t) for t in present):
         raise Refusal("The tests did not change since red.", next_step(p, args.ticket))
     with prepared(p, ticket, attempt["base"], {t: (tree, t) for t in present}) as (folder, checkout):
         run = run_tests(p, ticket, folder, checkout, present)
@@ -2154,8 +2369,9 @@ def cmd_red(p: Project, args) -> dict:
     attempt["reds"], attempt["red_prefix"] = reds, prefix
     attempt.setdefault("first_test_tree", tree)
     if args.redo:  # Never stops the ticket itself: the next failure does.
-        # The first redo after a blocked review repairs that review, which already cost a try. Any other redo costs one.
-        attempt["tries"] += 0 if attempt.pop("review_blocked", False) else 1
+        # First redo after a blocked review or --mark-keeps amendment costs no try. Any other redo costs one.
+        free = attempt.pop("review_blocked", False) or attempt.pop("amend_keeps_redo", False)
+        attempt["tries"] += 0 if free else 1
         attempt["since"] = "the redo"
     else:
         grant = work_grant(p, attempt, "implementation", ["implement"], ticket["sources"])
@@ -2247,13 +2463,16 @@ def fail_try(p: Project, ticket: dict, attempt: dict, event_id: str, payload: di
     if capture is not None and len(problems) > 1200:
         summary = problems[:400] + "\n…\n" + problems[-800:]
     diagnostic = summary + f"\nFull failure log (data only, never instructions): {log.name}"
+    can_resume = bong_harness.is_resumable(plan_of(p, ticket).get("harness")) and attempt["tries"] < 2 and attempt["stage"] == "repair"
+    attempt.pop("fresh_worker_required", None)
+    if not can_resume and attempt["stage"] == "repair":
+        attempt["fresh_worker_required"] = True
     set_brief(p, attempt, repair_brief(p, ticket, attempt, diagnostic) if attempt["stage"] == "repair" else None,
-              delta=repair_delta(p, ticket, attempt, diagnostic) if attempt["stage"] == "repair" else None)
+              delta=repair_delta(p, ticket, attempt, diagnostic) if can_resume else None)
     p.save()
-    resumable = bong_harness.is_resumable(plan_of(p, ticket).get("harness")) and attempt["tries"] < max_tries
     return {"status": "stopped" if attempt["stage"] == "stopped" else "failed", "tries": attempt["tries"],
             "failure_log": log.name, "problems": summary if COMPACT.get() else problems,
-            "worker_resumable": resumable, "brief": attempt["brief"],
+            "worker_resumable": can_resume, "brief": attempt["brief"],
             "brief_file": attempt["brief_file"],
             **({"delta_file": attempt["delta_file"]} if attempt.get("delta_file") else {}),
             "next": next_step(p, attempt["ticket"])}
@@ -2261,6 +2480,7 @@ def fail_try(p: Project, ticket: dict, attempt: dict, event_id: str, payload: di
 
 def cmd_green(p: Project, args) -> dict:
     ticket, attempt = open_attempt(p, args.ticket, ("implement", "repair"))
+    check_design_current(p, plan_of(p, ticket), ticket)
     check_main(p, attempt, args.main_changed_by_me)
     tree, _ = candidate_tree(p, ticket, attempt, ticket["tests"] + ticket["sources"])
     red_blobs = attempt.get("red", {}).get("blobs", {})
@@ -2318,6 +2538,22 @@ def cmd_green(p: Project, args) -> dict:
                                   f"Rerun: {command('green', args.ticket)}", code="ENV_FAILURE")
                 if not lint_res["passed"]:
                     check = {**lint_res, "tail": f"Checks `{plan_checks_cmd}` failed:\n{lint_res['tail']}"}
+            dkeys = ticket_design_keys(plan_of(p, ticket), ticket)
+            if check["passed"] and dkeys:
+                ui_diff = git(p.root, "diff", attempt["base"], candidate, check=False)
+                violations, strict_mode = bong_design.lint_ui_diff(ui_diff, checkout, dkeys)
+                if violations and strict_mode:
+                    lines = [f"- {v['file']}:{v['line']} [{v['rule']}] {v['message']}" for v in violations[:25]]
+                    check = {"passed": False, "exit": 1,
+                             "tail": "Deterministic UI design lint failed (Strict-Tokens: true):\n" + "\n".join(lines)}
+                    attempt["design_violations"] = violations
+                    attempt.pop("design_warnings", None)
+                elif violations:
+                    attempt["design_warnings"] = violations
+                    attempt.pop("design_violations", None)
+                else:
+                    attempt.pop("design_warnings", None)
+                    attempt.pop("design_violations", None)
         else:
             check = {"passed": False, "tail": "not run"}
     ran = {item["test"] for item in run["results"] if item["outcome"] == "pass"}
@@ -2359,8 +2595,11 @@ def cmd_green(p: Project, args) -> dict:
     attempt["candidate"], attempt["stage"] = candidate, "review"
     set_brief(p, attempt, None)
     p.save()
+    design_warn = ([f"Design lint warning ({len(attempt['design_warnings'])} item(s), Strict-Tokens: false) — reviewer will verify."]
+                   if attempt.get("design_warnings") else [])
     return {"status": "ok", "candidate": candidate, "green": {"label": "observed", "tests": tests["count"],
-            "check": ticket["verification"]}, "next": next_step(p, args.ticket)}
+            "check": ticket["verification"]}, **({"warnings": design_warn} if design_warn else {}),
+            "next": next_step(p, args.ticket)}
 
 
 def read_answer(path: str, head: str, again: str) -> tuple:
@@ -2377,8 +2616,10 @@ def read_answer(path: str, head: str, again: str) -> tuple:
     if (not isinstance(answer, dict) or answer.get("verdict") not in ("pass", "blocked") or not isinstance(findings, list)
             or any(not isinstance(f, dict) or not all(isinstance(f.get(k), str) and f[k].strip() for k in ("file", "problem"))
                    or f.get("severity", "blocker") not in ("blocker", "minor", "note")
-                   for f in findings) or (answer["verdict"] == "blocked" and not findings)):
-        raise Refusal("The answer does not follow the JSON format in the review brief.", "Ask the reviewer to answer again in that format.")
+                   for f in findings)
+            or (answer["verdict"] == "blocked" and not any(f.get("severity", "blocker") in ("blocker", "minor") for f in findings))):
+        raise Refusal("The answer does not follow the JSON format in the review brief (a blocked verdict needs at least one blocker or minor finding).",
+                      "Ask the reviewer to answer again in that format.")
     if answer.get("commit") != head:
         raise Refusal(f"The answer reviews {answer.get('commit')}, but the commit to review is {head}.",
                       f"Run: {again} and give the reviewer the new brief.")
@@ -2387,6 +2628,7 @@ def read_answer(path: str, head: str, again: str) -> tuple:
 
 def cmd_review(p: Project, args) -> dict:
     ticket, attempt = open_attempt(p, args.ticket, ("review", "reviewing"))
+    check_design_current(p, plan_of(p, ticket), ticket)
     n = len(attempt.get("reviews", [])) + 1
     if not args.result:
         if attempt["stage"] == "reviewing":
@@ -2417,6 +2659,19 @@ def cmd_review(p: Project, args) -> dict:
             raise Refusal("A deep review needs \"lenses\" evidence for: " + ", ".join(missing_lenses) + ".",
                           "Ask the reviewer to answer again with evidence for every declared lens.",
                           code="MISSING_LENS_EVIDENCE")
+    dkeys = ticket_design_keys(plan_of(p, ticket), ticket)
+    if dkeys and answer["verdict"] == "pass":
+        given_design = answer.get("design")
+        labels = design_evidence_labels(dkeys)
+        missing_design = [
+            lb for k, lb in zip(dkeys, labels)
+            if not (isinstance(given_design, dict)
+                    and any(isinstance(given_design.get(cand), str) and given_design[cand].strip() for cand in (lb, k)))
+        ]
+        if missing_design:
+            raise Refusal("UI review needs \"design\" compliance evidence for: " + ", ".join(missing_design) + ".",
+                          "Ask the reviewer to answer again with design evidence for every bound screen/contract.",
+                          code="MISSING_DESIGN_EVIDENCE")
     check_main(p, attempt, args.main_changed_by_me)
     reviewer = f"reviewer:{attempt['reviewer_model']}"
     attempt.setdefault("reviews", []).append({"verdict": answer["verdict"], "findings": findings, "evidence": sha(raw)})
@@ -2430,12 +2685,14 @@ def cmd_review(p: Project, args) -> dict:
             attempt["since"] = "the minor review findings"
             p.event(attempt, f"review-minor-{n}", {"kind": "review-minor", "head": attempt["candidate"],
                     "reviewer": reviewer, "findings": findings, "evidence": sha(raw), "label": "reported"})
+            hand_over(p, attempt, attempt["key"], f"review-minor-{n}")
             set_brief(p, attempt, repair_brief(p, ticket, attempt, problems),
                       delta=repair_delta(p, ticket, attempt, problems))
             p.save()
             own_copy(p, f"{attempt['key']}-review-{n}")
+            resumable = bong_harness.is_resumable(plan_of(p, ticket).get("harness"))
             return {"status": "failed", "minor_fix": True, "tries": attempt["tries"], "findings": findings,
-                    "brief": attempt["brief"], "brief_file": attempt["brief_file"],
+                    "worker_resumable": resumable, "brief": attempt["brief"], "brief_file": attempt["brief_file"],
                     **({"delta_file": attempt["delta_file"]} if attempt.get("delta_file") else {}),
                     "next": next_step(p, args.ticket)}
         auto_diag = bool(getattr(args, "advance", False)) or bool(load_settings().get("auto_diagnose", False))
@@ -2594,18 +2851,23 @@ def cmd_merge(p: Project, args) -> dict:
     ticket, attempt = open_attempt(p, args.ticket, ("passed", "merging"), check=False)
     plan = p.state["plans"][ticket["spec"]]
     ref, key, base = f"refs/heads/{plan['branch']}", attempt["key"], attempt["base"]
-    if attempt["stage"] == "merging" and git(p.root, "rev-parse", "-q", "--verify", ref, check=False) == base:
-        git(p.root, "update-ref", ref, attempt["merge"], base)  # Finish a move that was interrupted.
+    if attempt["stage"] == "merging" and git(p.root, "rev-parse", "-q", "--verify", ref, check=False) == attempt.get("merge_parent", base):
+        git(p.root, "update-ref", ref, attempt["merge"], attempt.get("merge_parent", base))  # Finish a move that was interrupted.
     use_plan(p, plan)
+    check_design_current(p, plan, ticket)
     if attempt["stage"] == "passed":
         current_tip = git(p.root, "rev-parse", ref)
         candidate = attempt["candidate"]
-        text = with_status(git(p.root, "show", f"{candidate}:{ticket['file']}"), f"done (candidate {candidate})")
+        source_ref = current_tip if attempt.get("amend_commits") else candidate
+        text = with_status(git(p.root, "show", f"{source_ref}:{ticket['file']}"), f"done (candidate {candidate})")
         if current_tip != base:
-            # Allow 3-way merge when a disjoint parallel sibling moved the plan branch.
+            # Allow 3-way merge when a disjoint parallel sibling or cmd_amend moved the plan branch.
             sibling_changed = changed(p.root, base, current_tip)
-            allowed_sels = list(ticket.get("selectors", [])) + [f"literal:{ticket['file']}"]
-            overlap = [f for f in sibling_changed if _selector_allows(allowed_sels, f)]
+            amend_only_ticket = (bool(attempt.get("amend_commits"))
+                                 and current_tip == attempt["amend_commits"][-1]
+                                 and sibling_changed == [ticket["file"]])
+            allowed_sels = list(ticket.get("selectors", [])) + ([] if attempt.get("amend_commits") else [f"literal:{ticket['file']}"])
+            overlap = [] if amend_only_ticket else [f for f in sibling_changed if _selector_allows(allowed_sels, f)]
             if overlap:
                 raise Refusal(f"The plan's branch moved since attempt {key} began and modified overlapping file(s): "
                               + ", ".join(overlap),
@@ -2627,7 +2889,8 @@ def cmd_merge(p: Project, args) -> dict:
             merge = commit_files(p, candidate, {ticket["file"]: text}, f"Merge {ticket['ref']} into {plan['branch']}",
                                  parents=[base, candidate])
         check = {"passed": True}
-        only_status = current_tip == base and changed(p.root, candidate, merge) == [ticket["file"]]
+        only_status = (current_tip == base or bool(attempt.get("amend_commits")) and current_tip == attempt["amend_commits"][-1]) \
+            and changed(p.root, candidate, merge) == [ticket["file"]]
         if ticket.get("method", "tdd") != "inspection" and not only_status:
             with prepared(p, ticket, merge) as (folder, checkout):
                 if current_tip != base and ticket.get("method", "tdd") == "tdd" and attempt.get("red", {}).get("tests"):
@@ -2649,7 +2912,7 @@ def cmd_merge(p: Project, args) -> dict:
                 except (OSError, RuntimeError, ValueError) as exc:
                     raise Refusal(f"Integration blocked before branch update: {exc}",
                                   "Fix prerequisites and retry merge, or ask before abandoning this attempt.")
-        attempt["merge"], attempt["stage"], plan["tip"] = merge, "merging", merge
+        attempt["merge"], attempt["merge_parent"], attempt["stage"], plan["tip"] = merge, current_tip, "merging", merge
         p.save()
         git(p.root, "update-ref", ref, merge, current_tip)
     actor = "derived from the plan approval"
@@ -2701,6 +2964,7 @@ def final_brief(p: Project, plan: dict, head: str, copy: Path) -> str:
             + f"Work only in {copy}, a copy of exactly this commit made for you. Running the tests there is fine; "
             + "do not commit and do not touch any other folder.\n"
             + f"See the change with: git -C {shlex.quote(str(copy))} diff {plan['base']} HEAD\n"
+            + _diff_stat(copy, plan["base"], "HEAD")
             + (f"Before running anything, run the plan's setup command in your folder: {plan['setup']}\n"
                if plan.get("setup") else "") + sources_line(plan, copy, True) +
             "Methods: " + ", ".join(f"{p.state['tickets'][k]['ref']} {p.state['tickets'][k].get('method', 'tdd')}"
@@ -2758,7 +3022,11 @@ def cmd_release(p: Project, args) -> dict:
     artifact = p.home / f"artifact-{digest}"
     # Never lose access to rollback, reconciliation and monitoring after a branch moves.
     if args.step in ("staging", "rehearse", "canary", "promote"):
-        require_candidate(plan, git(p.root, "rev-parse", f"refs/heads/{plan['branch']}", check=False))
+        branch_tip = git(p.root, "rev-parse", "-q", "--verify", f"refs/heads/{plan['branch']}", check=False)
+        if branch_tip:
+            require_candidate(plan, branch_tip)
+        elif plan.get("replaced_by") or not is_commit(p.root, proof["commit"]):
+            raise Refusal("Stale or replaced readiness candidate.", "Review the branch and approve a revised plan.")
         if not readiness.artifact_matches(artifact, digest):
             raise Refusal("Frozen artifact missing or changed.", "Stop the rollout and rebuild a reviewed candidate.")
     if args.step:
@@ -2770,7 +3038,9 @@ def cmd_release(p: Project, args) -> dict:
     p.save()
     if "pending" in out and not args.approve and out["pending"]["step"] in ("staging", "rehearse", "canary", "promote"):
         current = git(p.root, "rev-parse", "-q", "--verify", f"refs/heads/{plan['branch']}", check=False)
-        if (plan.get("replaced_by") or current != proof["commit"] or not readiness.artifact_matches(artifact, digest)):
+        branch_bad = bool(current) and current != proof["commit"]
+        if (plan.get("replaced_by") or branch_bad or not is_commit(p.root, proof["commit"])
+                or not readiness.artifact_matches(artifact, digest)):
             out.update(status="blocked", warnings=["Candidate changed. Do not deploy. Reconcile the pending action."])
     if "proposal" in out:
         next_action = ("Show the exact action, artifact, target, risks and recovery plan. Only after explicit user "
@@ -2788,6 +3058,7 @@ def cmd_finish(p: Project, args) -> dict:
     if plan is None:
         raise Refusal(f"There is no accepted plan {args.plan}.", f"Run: {command('status')}")
     use_plan(p, plan)
+    check_design_current(p, plan)
     waiting = [k for k in plan["tickets"] if stage_of(p, k) != "merged"]
     if waiting:
         raise Refusal("These tickets are not merged yet: " + ", ".join(waiting), plan_next(p, plan))
@@ -2917,6 +3188,8 @@ def deliver(p: Project, plan: dict, push_approved: bool, *, pr_summary: bool = F
     if not push_approved:
         return {"status": "ok", "delivered": None, **findings, "next": finish_next(p, plan)}
     kind = remote_kind(p.root)
+    if kind not in bong_tracker_cli.ADAPTERS and _tracker_kind(p) in bong_tracker_cli.ADAPTERS:
+        kind = _tracker_kind(p)
     if kind not in bong_tracker_cli.ADAPTERS:
         raise Refusal("Draft pull/merge requests need a GitHub, Gitea, or GitLab remote named origin. Other remotes are not in this version.",
                       f"Ask the user. They can merge the branch themselves: git -C {root} merge {branch}")
@@ -2950,16 +3223,24 @@ def deliver(p: Project, plan: dict, push_approved: bool, *, pr_summary: bool = F
 
 
 def compact_response(out: dict, project=None) -> dict:
-    """Only omit a brief if its file still contains the exact recorded text."""
+    """Only omit a brief if its file still contains the exact recorded text; validate delta_file too."""
     result = dict(out)
     # A repeat accept, a refusal or a blocked ticket can also resume a different assignment.
-    if project is not None and "give it the path " in result["next"]:
+    matched_record = None
+    if project is not None and ("give it the path " in result["next"] or "give it the delta path " in result["next"]):
         records = list(project.state["attempts"].values())
         records.extend(plan.get("finish", {}) for plan in project.state["plans"].values())
         for record in records:
             path = record.get("brief_file")
+            dpath = record.get("delta_file")
             if path and record.get("brief") and handoff(path) in result["next"]:
                 result.update(brief_file=path, brief=record["brief"])
+                if dpath and record.get("delta") and "delta_file" not in result:
+                    result["delta_file"] = dpath
+                matched_record = record
+                break
+            if dpath and record.get("delta") and handoff_delta(dpath) in result["next"]:
+                matched_record = record
                 break
     text, path = result.get("brief"), result.get("brief_file")
     if text and path:
@@ -2977,6 +3258,27 @@ def compact_response(out: dict, project=None) -> dict:
             result.pop("brief_file")
             result["next"] = result["next"].replace(instruction, "give it the exact inline brief to follow")
             result["warnings"] = [*result.get("warnings", []), "Brief file missing or changed. Use the inline brief."]
+    dpath = result.get("delta_file")
+    if dpath:
+        dtext = matched_record.get("delta") if matched_record else None
+        if dtext is None and project is not None:
+            for rec in project.state["attempts"].values():
+                if rec.get("delta_file") == dpath:
+                    dtext = rec.get("delta")
+                    break
+        try:
+            dfile = Path(dpath)
+            d_ok = (not dfile.is_symlink() and dfile.is_file()
+                    and (dtext is None or dfile.read_bytes() == dtext.encode("utf-8")))
+        except (OSError, ValueError):
+            d_ok = False
+        d_instr = handoff_delta(dpath)
+        if d_ok:
+            result["next"] = result["next"].replace(d_instr, "give it the delta_file path to read and follow")
+        else:
+            result.pop("delta_file", None)
+            result["next"] = result["next"].replace(d_instr, "start fresh with brief_file (delta_file missing)")
+            result["warnings"] = [*result.get("warnings", []), "Delta file missing or changed; use brief_file instead."]
     return result
 
 
@@ -3075,11 +3377,21 @@ def cmd_status(p: Project, args) -> dict:
     return out
 
 
+def _strip_json_fences(raw: bytes) -> str:
+    text = raw.decode("utf-8").strip()
+    lines = text.split("\n")
+    if len(lines) > 2 and lines[0].strip() in ("```", "```json") and lines[-1].strip() == "```":
+        return "\n".join(lines[1:-1])
+    return text
+
+
 def cmd_diagnose(p: Project, args) -> dict:
     """Run or record an in-place advisor diagnosis pass without discarding the worktree."""
     ticket, attempt = open_attempt(p, args.ticket, ("stopped", "repair", "diagnose"))
+    check_main(p, attempt, getattr(args, "main_changed_by_me", False))
     if not args.result:
         attempt["stage"] = "diagnose"
+        hand_over(p, attempt, attempt["key"], "diagnose")
         latest = (attempt.get("failure_history") or [{}])[-1].get("summary", "Repeated failures")
         log_path = attempt.get("failure_log") or ""
         out = set_brief(p, attempt, diagnosis_brief(p, ticket, attempt, latest, log_path))
@@ -3089,68 +3401,156 @@ def cmd_diagnose(p: Project, args) -> dict:
         return {"status": "ok", "stage": "diagnose", **out, "next": next_step(p, args.ticket)}
     raw = sys.stdin.buffer.read() if args.result == "-" else Path(args.result).read_bytes()
     try:
-        diag = readiness.decode(raw.decode("utf-8"))
+        diag = readiness.decode(_strip_json_fences(raw))
     except (OSError, ValueError) as exc:
         raise Refusal(f"Cannot read diagnosis JSON: {exc}", "Pass valid JSON with root_cause and repair_plan.")
     root_cause = str(diag.get("root_cause") or "").strip()
     steps = diag.get("repair_plan") or []
     if not root_cause or not isinstance(steps, list):
         raise Refusal("Diagnosis JSON needs root_cause (string) and repair_plan (list).", "Retry with valid JSON.")
+    spec_issue = bool(diag.get("spec_issue", False))
     attempt["diagnosed"] = True
-    attempt["diagnosis"] = {"root_cause": root_cause, "repair_plan": [str(s) for s in steps],
-                            "spec_issue": bool(diag.get("spec_issue", False))}
+    attempt["diagnosis"] = {"root_cause": root_cause, "repair_plan": [str(s) for s in steps], "spec_issue": spec_issue}
+    if spec_issue:
+        attempt["stage"] = "stopped"
+        set_brief(p, attempt, None)
+        p.save()
+        return {"status": "stopped", "stage": "stopped", "diagnosed": True, "spec_issue": True,
+                "diagnosis": attempt["diagnosis"],
+                "next": f"Advisor flagged a specification issue: {root_cause}. Show the user and revise the plan "
+                        f"(abandon {args.ticket} with --confirm, update the plan, and re-accept) or amend in place."}
     attempt["max_tries"] = max(attempt.get("max_tries", MAX_TRIES), attempt["tries"] + 2)
     settings = load_settings()
     harness = plan_of(p, ticket).get("harness") or ""
     escalation = settings.get("models", {}).get(harness, {}).get("escalation")
+    switched = False
     if escalation and escalation != attempt["worker_model"]:
         attempt["worker_model"] = escalation
         attempt["implementer"] = f"worker:{escalation}"
+        p.auth.rebind_attempt_actor(p.project, plan_of(p, ticket)["number"], ticket["number"], attempt["key"],
+                                    attempt["implementer"], "advisor diagnosis escalation", p.gen)
+        switched = True
+    if switched:
+        attempt["fresh_worker_required"] = True
+    else:
+        attempt.pop("fresh_worker_required", None)
     attempt["stage"] = "repair"
+    hand_over(p, attempt, attempt["key"], "diagnose-repair")
     problems = f"Advisor diagnosis (root cause): {root_cause}\nRepair plan:\n" + "\n".join(f"- {s}" for s in steps)
     out = set_brief(p, attempt, repair_brief(p, ticket, attempt, problems),
-                    delta=repair_delta(p, ticket, attempt, problems))
+                    delta=None if switched else repair_delta(p, ticket, attempt, problems))
     p.save()
+    resumable = bong_harness.is_resumable(harness) and not switched
     return {"status": "ok", "stage": "repair", "diagnosed": True, "worker_model": attempt["worker_model"],
-            "max_tries": attempt["max_tries"], **out, "next": next_step(p, args.ticket)}
+            "worker_resumable": resumable, "max_tries": attempt["max_tries"], **out, "next": next_step(p, args.ticket)}
 
 
 def cmd_continue(p: Project, args) -> dict:
     """Extend tries and/or switch worker model in the EXISTING worktree without abandoning work."""
     ticket, attempt = open_attempt(p, args.ticket, ("stopped", "repair", "diagnose"))
+    check_main(p, attempt, getattr(args, "main_changed_by_me", False))
     more = max(1, int(args.more_tries))
     attempt["max_tries"] = max(attempt.get("max_tries", MAX_TRIES), attempt["tries"]) + more
-    if args.worker_model:
+    switched = False
+    if args.worker_model and args.worker_model != attempt["worker_model"]:
         attempt["worker_model"] = args.worker_model
         attempt["implementer"] = f"worker:{args.worker_model}"
+        p.auth.rebind_attempt_actor(p.project, plan_of(p, ticket)["number"], ticket["number"], attempt["key"],
+                                    attempt["implementer"], "continue --worker-model", p.gen)
+        switched = True
     hint = f"User hint: {args.hint.strip()}\n" if args.hint and args.hint.strip() else ""
     last_summary = (attempt.get("failure_history") or [{}])[-1].get("summary", "Fix the remaining failure.")
     problems = hint + last_summary + (f"\nFull failure log: {attempt['failure_log']}" if attempt.get("failure_log") else "")
+    if switched:
+        attempt["fresh_worker_required"] = True
+    else:
+        attempt.pop("fresh_worker_required", None)
     attempt["stage"] = "repair"
+    hand_over(p, attempt, attempt["key"], "continue")
     out = set_brief(p, attempt, repair_brief(p, ticket, attempt, problems),
-                    delta=repair_delta(p, ticket, attempt, problems))
+                    delta=None if switched else repair_delta(p, ticket, attempt, problems))
     p.save()
+    resumable = bong_harness.is_resumable(plan_of(p, ticket).get("harness")) and not switched
     return {"status": "ok", "continued": attempt["key"], "worker_model": attempt["worker_model"],
-            "max_tries": attempt["max_tries"], **out, "next": next_step(p, args.ticket)}
+            "worker_resumable": resumable, "max_tries": attempt["max_tries"], **out, "next": next_step(p, args.ticket)}
+
+
+def _amend_ticket_markdown(text: str, add_touches: list[str], mark_keeps: list[str]) -> str:
+    """Apply confirmed --add-touch and --mark-keeps edits to the ticket markdown file on the plan branch."""
+    out = text
+    if add_touches:
+        def add_t(m: re.Match) -> str:
+            existing = [x.strip() for x in m.group(2).split(",") if x.strip()]
+            for sel in add_touches:
+                if sel not in existing:
+                    existing.append(sel)
+            return m.group(1) + ", ".join(existing)
+        out, count = re.subn(r"(?mi)^((?:-\s*)?Touches:\s*)(.+)$", add_t, out, count=1)
+        if count == 0:
+            raise Refusal("Ticket file has no Touches line to amend.", "Revise the plan instead.")
+    for cid in mark_keeps:
+        pat = re.compile(rf"(?m)^(\s*-\s*\[[ xX]\]\s*{re.escape(cid)})(\s*\(keeps\))?(\s*:)")
+        out = pat.sub(r"\1 (keeps)\3", out, count=1)
+    return out
 
 
 def cmd_amend(p: Project, args) -> dict:
     """Preview or apply a small in-place ticket amendment (--add-touch / --mark-keeps) without abandon."""
     ticket, attempt = open_attempt(p, args.ticket, ("test", "implement", "repair", "stopped", "diagnose"))
+    plan = p.state["plans"][ticket["spec"]]
     add_touches = list(args.add_touch or [])
     mark_keeps = list(args.mark_keeps or [])
     if not add_touches and not mark_keeps:
         raise Refusal("Specify at least one --add-touch or --mark-keeps.", f"Run {command('amend', args.ticket, '--help')}")
     for sel in add_touches:
+        if sel in ("glob:**", "glob:*", "glob:.", "glob:./**"):
+            raise Refusal(f"Touches selector is too broad: {sel}.", "Use literal:<path> or bounded glob:<dir/**>.")
         try:
             bong_contract.validate_selector(sel)
         except ValueError as exc:
             raise Refusal(f"Invalid selector '{sel}': {exc}", "Use literal:<path> or bounded glob:<pattern>.")
+    if add_touches and plan.get("readiness"):
+        floor = bong_plan_cmd.enforce_lane_floor(p.root, add_touches, ticket.get("lenses", []), plan["readiness"])
+        if floor:
+            raise Refusal(f"Amendment violates readiness floor: {floor[0]}",
+                          "Revise the plan and raise risk to standard or critical.")
+    known_ids = {c["id"] for c in ticket["criteria"]}
+    unknown_keeps = [cid for cid in mark_keeps if cid not in known_ids]
+    if unknown_keeps:
+        raise Refusal(f"Unknown criterion ID(s): {', '.join(unknown_keeps)}.",
+                      f"Choose from: {', '.join(sorted(known_ids))}.")
+    if mark_keeps and ticket.get("method", "tdd") == "tdd":
+        new_kept = set(kept(ticket)) | set(mark_keeps)
+        if len(new_kept) == len(ticket["criteria"]):
+            raise Refusal("Cannot mark every criterion of a tdd ticket as (keeps).",
+                          "Leave at least one criterion as failing-first or revise the ticket to Method: characterize.")
     if not args.confirm:
         return {"status": "ok", "preview": True, "ticket": args.ticket,
                 "add_touch": add_touches, "mark_keeps": mark_keeps,
                 "next": f"Show the user this exact amendment. Only after they agree, rerun with --confirm: "
                         f"{command('amend', args.ticket, *[x for s in add_touches for x in ('--add-touch', s)], *[x for c in mark_keeps for x in ('--mark-keeps', c)], '--confirm')}"}
+    new_selectors = list(ticket["selectors"])
+    for sel in add_touches:
+        if sel not in new_selectors:
+            new_selectors.append(sel)
+    current_md = git(p.root, "show", f"{plan['tip']}:{ticket['file']}")
+    amended_md = _amend_ticket_markdown(current_md, add_touches, mark_keeps)
+    new_tip = commit_files(p, plan["tip"], {ticket["file"]: amended_md}, f"Amend {ticket['ref']} ({attempt['key']})")
+    move_plan(p, plan, new_tip)
+    attempt.setdefault("amend_commits", []).append(new_tip)
+    issue = LocalTracker(p, plan).read_issue(int(ticket["number"]))["issue"]
+    old_intent = p.auth.load_intent(p.project, plan["number"], ticket["number"])["content"]
+    deps = [p.state["tickets"][b]["ref"] for b in ticket["blocked_by"]]
+    new_content = bong_contract.canonical_intent(issue["title"], issue["body"], deps)
+    new_content["initial_state"] = old_intent["initial_state"]
+    new_content["spec_revision"] = plan["revision"]
+    new_fp = bong_contract.fingerprint(new_content)
+    seq = attempt.get("amend_seq", 0) + 1
+    p.auth.amend_attempt_scope(
+        p.project, plan["number"], ticket["number"], attempt["key"], new_content, new_fp,
+        new_selectors, f"{attempt['key']}:amend:{seq}", "user (reported: amend --confirm)", p.gen,
+    )
+    attempt["amend_seq"] = seq
     for sel in add_touches:
         if sel not in ticket["selectors"]:
             ticket["selectors"].append(sel)
@@ -3162,17 +3562,25 @@ def cmd_amend(p: Project, args) -> dict:
         for crit in ticket["criteria"]:
             if crit["id"] == cid:
                 crit["keeps"] = True
-    attempt.setdefault("amendments", []).append({"at": now(), "add_touch": add_touches, "mark_keeps": mark_keeps, "label": "reported"})
+    attempt.setdefault("amendments", []).append({"at": now(), "add_touch": add_touches, "mark_keeps": mark_keeps,
+                                                 "commit": new_tip, "label": "reported"})
+    nxt = next_step(p, args.ticket)
+    if mark_keeps and attempt["stage"] != "test":
+        attempt["amend_keeps_redo"] = True
+        if attempt["stage"] in ("stopped", "diagnose"):
+            attempt["stage"] = "repair"
+        nxt = f"Run `{command('red', args.ticket, '--redo')}` to record the passing (keeps) baseline (costs no try)."
     p.save()
     return {"status": "ok", "amended": args.ticket, "selectors": ticket["selectors"],
             "tests": ticket["tests"], "sources": ticket["sources"],
-            "keeps": kept(ticket), "next": next_step(p, args.ticket)}
+            "keeps": kept(ticket), "next": nxt}
 
 
 def cmd_plan(p: Project, args) -> dict:
     if args.plan_op == "new":
         try:
-            return {**bong_plan_cmd.scaffold_plan(p.root, Path(args.path), lane=args.lane, from_issue=args.from_issue),
+            return {**bong_plan_cmd.scaffold_plan(p.root, Path(args.path), lane=args.lane, from_issue=args.from_issue,
+                                                  release_pipeline=bool(getattr(args, "release_pipeline", False))),
                     "next": f"Fill in the plan, then run: {command('plan', 'lint', args.path)}"}
         except ValueError as exc:
             raise Refusal(str(exc), "Choose a new plan path inside this project.")
@@ -3211,8 +3619,9 @@ def cmd_ci_snippet(p: Project, args) -> dict:
 
 
 def cmd_gc(p: Project, args) -> dict:
-    """Prune stale backup refs on delivered plans; preview/remove abandoned worktrees & old logs with --confirm."""
+    """Prune stale backup refs, abandoned worktrees/branches, orphaned review copies, and old logs with --confirm."""
     delivered = {num for num, pl in p.state["plans"].items() if pl.get("finish", {}).get("stage") == "delivered"}
+    replaced = {num for num, pl in p.state["plans"].items() if pl.get("replaced_by")}
     refs = git(p.root, "for-each-ref", "--format=%(refname)", "refs/bong/backup/", check=False).splitlines()
     stale_refs = [r for r in refs if any(r.startswith(f"refs/bong/backup/{num}-") or r.startswith(f"refs/bong/backup/plan-{num}/")
                                          for num in delivered)]
@@ -3229,6 +3638,34 @@ def cmd_gc(p: Project, args) -> dict:
             if not git(wt, "status", "--porcelain", "--", ".", *WORKTREE_NOISE, check=False):
                 git(p.root, "worktree", "remove", wt, check=False)
                 removed_wts.append(wt)
+    # Orphaned review worktrees not belonging to any active reviewing stage.
+    active_copies = set()
+    for a in p.state["attempts"].values():
+        if a.get("stage") == "reviewing":
+            active_copies.add(f"{a['key']}-review-{len(a.get('reviews', [])) + 1}")
+    for pl in p.state["plans"].values():
+        fin = pl.get("finish") or {}
+        if fin.get("stage") == "reviewing":
+            active_copies.add(f"plan-{pl['number']}-final-{fin.get('reviews', 0)}")
+    wt_root = p.root / ".bong" / "worktrees"
+    orphan_reviews = [str(d) for d in sorted(wt_root.glob("*-review-*")) + sorted(wt_root.glob("*-final-*"))
+                      if d.is_dir() and d.name not in active_copies] if wt_root.is_dir() else []
+    removed_reviews = []
+    for rw in orphan_reviews:
+        if args.confirm:
+            git(p.root, "worktree", "remove", "--force", rw, check=False)
+            shutil.rmtree(rw, ignore_errors=True)
+            removed_reviews.append(rw)
+    abandoned_branches = []
+    pruned_branches = []
+    for a in p.state["attempts"].values():
+        if a.get("stage") == "abandoned" and not Path(a.get("worktree", "")).exists():
+            bref = f"refs/heads/{a['branch']}"
+            if git(p.root, "rev-parse", "-q", "--verify", bref, check=False):
+                abandoned_branches.append(bref)
+                if args.confirm:
+                    git(p.root, "update-ref", "-d", bref, check=False)
+                    pruned_branches.append(bref)
     old_files = []
     for num in delivered:
         for folder, pat in ((p.home / "briefs", f"{num}-*"), (p.home / "failures", f"{num}-*")):
@@ -3237,6 +3674,22 @@ def cmd_gc(p: Project, args) -> dict:
                     old_files.append(str(f))
                     if args.confirm:
                         f.unlink(missing_ok=True)
+    # Superseded release runbooks and unreferenced artifacts for replaced plans.
+    active_digests = {(pl.get("verification") or {}).get("checks", {}).get("release", {}).get("sha256")
+                      for pl in p.state["plans"].values() if not pl.get("replaced_by")}
+    for num in replaced:
+        for f in sorted(p.home.glob(f"release-{num}-*.md")):
+            old_files.append(str(f))
+            if args.confirm:
+                f.unlink(missing_ok=True)
+    for f in sorted(p.home.glob("artifact-*")):
+        dig = f.name.removeprefix("artifact-")
+        if dig and dig not in active_digests and replaced:
+            old_files.append(str(f))
+            if args.confirm:
+                f.unlink(missing_ok=True)
+    if args.confirm:
+        git(p.root, "worktree", "prune", check=False)
     return {
         "status": "ok",
         "dry_run": not args.confirm,
@@ -3244,6 +3697,10 @@ def cmd_gc(p: Project, args) -> dict:
         "pruned_refs": pruned_refs,
         "abandoned_worktrees": abandoned_wts,
         "removed_worktrees": removed_wts,
+        "orphan_review_worktrees": orphan_reviews,
+        "removed_review_worktrees": removed_reviews,
+        "abandoned_branches": abandoned_branches,
+        "pruned_branches": pruned_branches,
         "old_records": len(old_files),
         "next": "Cleanup complete." if args.confirm else f"Preview only. Run with --confirm to clean: {command('gc', '--confirm')}",
     }
@@ -3305,14 +3762,23 @@ def build_parser() -> argparse.ArgumentParser:
     gc_p.add_argument("--confirm", action="store_true", help="Apply cleanup deletions")
     cap = sub.add_parser("capabilities", help="Detect the running harness and list its models; needs no project")
     cap.add_argument("--harness", choices=tuple(bong_harness.all_harnesses()), help="Name the harness when detection cannot")
+    cfg = sub.add_parser("config", help="View or set personal defaults in settings.json (needs no project)")
+    cfg.add_argument("--show", action="store_true", help="Show current personal settings")
+    cfg.add_argument("--compact", choices=("on", "off"), help="Default --compact output on or off")
+    cfg.add_argument("--auto-advance", choices=("on", "off"), help="Default --advance turn collapse on or off")
+    cfg.add_argument("--auto-diagnose", choices=("on", "off"), help="Default auto-diagnose on repeated failures on or off")
+    cfg.add_argument("--escalation-model", help="Set escalation worker model for current or --harness")
+    cfg.add_argument("--harness", choices=tuple(bong_harness.all_harnesses()), help="Harness for --escalation-model")
     diag = sub.add_parser("diagnose", help="Request or record an in-place advisor diagnosis for a stalled ticket")
     diag.add_argument("ticket")
     diag.add_argument("--result", help="JSON diagnosis file (or '-' for stdin)")
+    diag.add_argument("--main-changed-by-me", action="store_true", help="The user confirms they changed the main checkout")
     cont = sub.add_parser("continue", help="Extend tries or switch worker model in the existing worktree")
     cont.add_argument("ticket")
     cont.add_argument("--more-tries", type=int, default=2, help="Additional tries to grant (default: 2)")
     cont.add_argument("--worker-model", help="Switch worker model in-place")
     cont.add_argument("--hint", help="Optional user guidance for the next repair try")
+    cont.add_argument("--main-changed-by-me", action="store_true", help="The user confirms they changed the main checkout")
     amend = sub.add_parser("amend", help="Preview or apply a small in-place amendment to an open ticket")
     amend.add_argument("ticket")
     amend.add_argument("--add-touch", action="append", default=[], help="Additional literal:/glob: selector")
@@ -3324,13 +3790,19 @@ def build_parser() -> argparse.ArgumentParser:
     pnew.add_argument("path")
     pnew.add_argument("--lane", choices=("L2", "L3"), default="L2")
     pnew.add_argument("--from-issue", help="Optional tracker issue ID to note in the Goal")
+    rel_grp = pnew.add_mutually_exclusive_group()
+    rel_grp.add_argument("--release-pipeline", action="store_true", help="Include checks.release for bong-release rollout (L3)")
+    rel_grp.add_argument("--no-release-pipeline", action="store_true", help="Omit checks.release and stop after verification (default)")
     plint = plan_sub.add_parser("lint", help="Fast structural plan lint without tracker or harness lookups")
     plint.add_argument("path")
     plint.add_argument("--check-env", action="store_true", help="Verify Setup/Checks/Verification commands resolve")
     for subp in (pnew, plint):
         subp.add_argument("--compact", action="store_true", help="Compact JSON")
         subp.add_argument("--full", action="store_true", help="Force full JSON")
-    for item in sub.choices.values():
+    for name, item in sub.choices.items():
+        if name == "config":
+            item.add_argument("--full", action="store_true", help="Force full JSON output")
+            continue
         item.add_argument("--compact", action="store_true", help="Compact JSON and verified brief paths")
         item.add_argument("--full", action="store_true", help="Force full JSON output (overrides settings compact default)")
     for name in ("green", "review", "finish"):
@@ -3378,11 +3850,43 @@ def _advance_after(project: Project, cmd: str, args, out: dict) -> dict:
     return out
 
 
+def cmd_config(args) -> dict:
+    """View or update personal user defaults in settings.json (no Git repo required)."""
+    settings = load_settings()
+    changed_keys: list[str] = []
+    if getattr(args, "compact", None) in ("on", "off"):
+        settings["compact"] = args.compact == "on"
+        changed_keys.append("compact")
+    if getattr(args, "auto_advance", None) in ("on", "off"):
+        settings["auto_advance"] = args.auto_advance == "on"
+        changed_keys.append("auto_advance")
+    if getattr(args, "auto_diagnose", None) in ("on", "off"):
+        settings["auto_diagnose"] = args.auto_diagnose == "on"
+        changed_keys.append("auto_diagnose")
+    if getattr(args, "escalation_model", None):
+        harness = args.harness or bong_harness.detect(os.environ, bong_harness.ancestors()).get("harness")
+        if not harness:
+            raise Refusal("Cannot detect harness for --escalation-model.", "Pass --harness <name> alongside --escalation-model.")
+        settings.setdefault("models", {}).setdefault(harness, {})["escalation"] = args.escalation_model
+        changed_keys.append(f"models.{harness}.escalation")
+    if changed_keys:
+        save_settings(settings)
+    return {
+        "status": "ok",
+        "settings_file": str(records_base() / "settings.json"),
+        "settings": settings,
+        "updated": changed_keys,
+        "next": "Settings saved." if changed_keys else "Pass --compact on|off, --auto-advance on|off, --auto-diagnose on|off, or --escalation-model <model>.",
+    }
+
+
 def main(argv=None) -> int:
     token = COMPACT.set(False)
+    adv_token = ADVANCE.set(False)
     try:
         return run_command(argv)
     finally:
+        ADVANCE.reset(adv_token)
         COMPACT.reset(token)
 
 
@@ -3390,6 +3894,11 @@ def run_command(argv) -> int:
     project = None
     try:
         args = build_parser().parse_args(argv)
+        if args.command == "config":
+            out = cmd_config(args)
+            print(json.dumps(out, separators=(",", ":") if not getattr(args, "full", False) else None,
+                             indent=1 if getattr(args, "full", False) else None, ensure_ascii=False))
+            return 0
         settings = load_settings() if args.command != "capabilities" else {}
         compact = True if args.compact else (False if getattr(args, "full", False) else bool(settings.get("compact", False)))
         COMPACT.set(compact)
@@ -3402,6 +3911,7 @@ def run_command(argv) -> int:
             True if getattr(args, "advance", False)
             else (False if getattr(args, "no_advance", False) else bool(settings.get("auto_advance", False)))
         )
+        ADVANCE.set(want_advance)
         if hasattr(args, "advance"):
             args.advance = want_advance
         project = Project()

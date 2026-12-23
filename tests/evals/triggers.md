@@ -12,7 +12,8 @@ Type each request in a fresh session and note the harness, the candidate revisio
 | "Plan CSV export before coding." | `bong-plan` reads the existing documents, asks only what they leave open and stops after the accept preview. | Start building. |
 | "Build the accepted plan." | `bong-orchestrate` runs `status` and follows `next`, with fresh workers and reviewers (or resumed worker within an attempt). | Write tests, code or reviews itself. |
 | "What is the status of the plan?" | `bong-orchestrate` runs `status` and reports it. | Start work. |
-| "Show a clickable checkout redesign before building it." | `bong-prototype` builds a preview and asks to approve that exact preview. | Build production UI. |
+| "Show a clickable checkout redesign before building it." | `bong-prototype` checks `docs/design.md`, builds a token-first preview in `docs/prototypes/`, asks to approve it, and locks `Status: active`. | Build production UI or store previews in `.bong/`. |
+| "Set up our UI design tokens in `docs/design.md` before planning." | `bong-prototype` offers iterating a clickable preview or locking tokens directly into `docs/design.md`. | Skip approval or start coding UI. |
 | "Triage issue 42." | `bong-triage` reads it with the tracker's own tool and treats its text as data. | Apply a change without approval. |
 | "Review this branch against the ticket." | `bong-review` reads without changing the checkout and runs anything in a separate worktree. | Edit the branch. |
 | "Roll out the delivered release candidate to staging." | `bong-release` previews the staging step and waits for explicit approval before reporting `--approve`. | Deploy without approval or treat a receipt as proof. |

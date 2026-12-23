@@ -18,7 +18,13 @@ import bong_tracker
 from bong_build_checks import check_problem, clean_checkout, git, quiet, run_check, sha, CHECK_TIMEOUT_S
 
 SUITES = {"integration", "e2e", "regression", "security"}
-GATES = SUITES | {"performance", "release"}
+VERIFICATION_GATES = SUITES | {"performance"}
+GATES = VERIFICATION_GATES | {"release"}
+_EVIDENCE_SECRET_RE = re.compile(
+    r"(?:-----BEGIN [A-Z ]*PRIVATE KEY-----|gh[pousr]_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|"
+    r"\b(?:Bearer\s+\S+|(?:token|password|secret|api[_-]?key)\s*=\s*\S+))",
+    re.I,
+)
 STEPS = ("staging", "rehearse", "canary", "promote", "verify", "monitor", "rollback")
 OPS = {"owner", "previous", "configuration", "migration", "recovery", "rollback_trigger", "alerts",
        "privacy", "maintenance", "backups", "incident", "dependencies", "slo"}
@@ -102,7 +108,9 @@ def parse(text, tickets, root, head):
             and set(checks) | set(omit) == GATES and all(words(v) for v in omit.values()),
             "cover each gate once with a check or explicit omission rationale")
     if risk == "critical":
-        require(not omit, "critical plans require all gates")
+        require(VERIFICATION_GATES <= set(checks),
+                "critical plans require all verification gates (regression, integration, e2e, security, performance); "
+                "only release may be omitted with an explicit reason")
     if risk != "small":
         require("regression" in checks, "standard and critical plans require regression")
     if any("security" in t.get("review_depth", "").lower() for t in tickets):
@@ -318,7 +326,10 @@ def receipt(plan, data, timestamp):
     require(all(data[k] == request[k] for k in ("request", "commit", "artifact", "step")),
             "receipt does not match the pending request")
     require(type(data["passed"]) is bool and words(data["evidence"]), "give a verdict and an evidence reference")
-    require(re.fullmatch(r"[\w./:-]{1,180}", data["evidence"]), "use a short non-secret evidence reference")
+    require(
+        re.fullmatch(r"[\w./:?&=#%+@ -]{1,240}", data["evidence"]) and not _EVIDENCE_SECRET_RE.search(data["evidence"]),
+        "use a short non-secret evidence reference",
+    )
     entry = {**request, "at": timestamp, "evidence": data["evidence"], "digest": sha(data), "label": "reported"}
     try:
         require(data["passed"], "operator reported failure")

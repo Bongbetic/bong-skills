@@ -12,5 +12,5 @@
 - One plan approval covers local steps (branches, worktrees, commits, checks, merges into the plan branch). Ask before pushing, deleting data, spending money, using credentials, or leaving scope. A person merges finished work.
 - Workers stay inside the brief's folder and allowed files and do not commit. Reviewers use their own copy of the commit.
 - Changed behavior requires a failing test first, then a passing fix.
-- Screens need `bong-prototype` approval before production UI.
-- New plans list risk, checks, and justified omissions. Failed required checks block delivery. External rollout/rollback steps use `bong-release` and need separate approval.
+- UI screens require `bong-prototype` approval locked in `docs/design.md` (`Status: active`, prototypes in `docs/prototypes/`); `bong_build.py green` enforces design tokens strictly by default.
+- New plans list risk, required verification checks, and an explicit choice to include or omit the `bong-release` rollout pipeline. Failed required checks block delivery.

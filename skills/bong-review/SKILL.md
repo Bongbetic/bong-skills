@@ -10,8 +10,8 @@ Never edit the code under review. The implementer cannot approve its own result:
 ## With a Bong review brief
 
 1. Work only in the copy of the commit the brief names. Running tests there is fine. Do not commit.
-2. Apply the brief and `references/checks.md` (and `references/depth.md` for deep reviews). Include requested assurance evidence.
-3. Answer with only the JSON the brief shows: `"verdict": "pass"` or `"blocked"`, and findings (file, problem, and optional `severity`: `blocker`, `minor`, or `note`). Report everything that blocks in one answer. For an inspection ticket, add `criteria` with short evidence for every criterion ID.
+2. For `light` reviews check criteria, scope, test validity, and any design contract. For `standard`/`deep` reviews also apply `references/checks.md` (and `references/depth.md` for deep lenses). Include requested assurance evidence.
+3. Answer with only the JSON shown in the brief: `"verdict": "pass"` or `"blocked"`, and `findings` (`file`, `problem`, optional `severity`: `blocker` blocks/costs a try; `minor`-only gets one free fix pass; `note` is non-blocking — never block with only `note`). Report every blocker in one answer. Add `"criteria"` (short evidence for every criterion ID) for inspections, `"lenses"` for deep reviews, and `"design"` for UI tickets.
 
 ## For a branch or diff the user names
 
@@ -23,4 +23,4 @@ Never edit the code under review. The implementer cannot approve its own result:
 
 - Pass only when nothing blocks. Observed failures override written passes.
 - A skipped case, zero-test run, crash, changed assertion, or test that cannot fail proves nothing.
-- On a re-review after a blocked round, verify the prior blocking findings and check for regressions; do not invent unrelated cosmetic blockers on untouched code.
+- On re-review, verify prior blockers and check for regressions; do not invent cosmetic blockers on untouched code.

@@ -38,13 +38,35 @@ def parse_repo_slug(kind: str, url: str) -> str | None:
         return None
     if kind == "github":
         m = re.search(r"github\.com[:/]+([\w.-]+)/([\w.-]+?)(?:\.git)?/?$", url)
-        return "/".join(m.groups()) if m else None
-    # Generic SSH/HTTPS remote slug for Gitea (including self-hosted) and GitLab (including nested groups).
+        if m:
+            return "/".join(m.groups())
+    # Generic SSH/HTTPS remote slug for self-hosted GitHub Enterprise, Gitea, and GitLab (including nested groups).
     m = re.search(r"(?:@[^/:]+[:/]|https?://[^/]+/)([\w./-]+?)(?:\.git)?/?$", url)
     if not m:
         return None
     slug = m.group(1).strip("/")
     return slug if "/" in slug else None
+
+
+def _decode_json_pages(raw: str) -> list[Any]:
+    """Decode one or more concatenated JSON arrays/objects emitted by paginated API CLIs (e.g. glab api --paginate)."""
+    text = (raw or "").strip()
+    if not text:
+        return []
+    decoder = json.JSONDecoder()
+    items: list[Any] = []
+    pos = 0
+    while pos < len(text):
+        while pos < len(text) and text[pos].isspace():
+            pos += 1
+        if pos >= len(text):
+            break
+        obj, pos = decoder.raw_decode(text, pos)
+        if isinstance(obj, list):
+            items.extend(obj)
+        else:
+            items.append(obj)
+    return items
 
 
 def _run(argv: list[str], cwd: Path, *, body: str | None = None, timeout: int = CLI_TIMEOUT) -> subprocess.CompletedProcess[str]:
@@ -192,12 +214,18 @@ class GitHubAdapter(TrackerAdapter):
             raise RuntimeError("Could not attach " + failures[0] + f" ({len(failures)} failed)")
 
     def find_open_pr(self, cwd: Path, repo: str, branch: str) -> str | None:
-        proc = _run([self.binary, "pr", "list", "--head", branch, "--state", "open", "--json", "url", "--jq", ".[0].url"], cwd)
+        args = [self.binary, "pr", "list", "--head", branch, "--state", "open", "--json", "url", "--jq", ".[0].url"]
+        if repo:
+            args[3:3] = ["-R", repo]
+        proc = _run(args, cwd)
         return proc.stdout.strip() if proc.returncode == 0 and proc.stdout.strip() else None
 
     def create_draft_pr(self, cwd: Path, repo: str, branch: str, base: str, title: str, body: str) -> str:
-        proc = _run([self.binary, "pr", "create", "--draft", "--head", branch, "--base", base,
-                     "--title", title, "--body", body], cwd)
+        args = [self.binary, "pr", "create", "--draft", "--head", branch, "--base", base,
+                "--title", title, "--body-file", "-"]
+        if repo:
+            args[3:3] = ["-R", repo]
+        proc = _run(args, cwd, body=body)
         if proc.returncode:
             raise RuntimeError(proc.stderr.strip() or "gh pr create failed")
         return proc.stdout.strip().split("\n")[-1]
@@ -234,10 +262,23 @@ class GiteaAdapter(TrackerAdapter):
                           "--color", color if color.startswith("#") else f"#{color}", "--description", text)
 
     def find_markers(self, cwd: Path, repo: str) -> dict[str, int]:
-        raw = self.call(cwd, "issue", "list", "-R", repo, "--state", "all", "-L", "1000", "--no-input", "--json", "number,body")
-        items = json.loads(raw or "[]")
-        return {m: int(item["number"]) for item in items if isinstance(item, dict)
-                for m in re.findall(r"<!-- bong-issue \S+ -->", item.get("body") or "")}
+        markers: dict[str, int] = {}
+        page_size = 500
+        for page in range(1, 51):
+            args = ["issue", "list", "-R", repo, "--state", "all", "-L", str(page_size), "--no-input", "--json", "number,body"]
+            if page > 1:
+                args += ["--page", str(page)]
+            raw = self.call(cwd, *args)
+            items = json.loads(raw or "[]")
+            if not isinstance(items, list) or not items:
+                break
+            for item in items:
+                if isinstance(item, dict):
+                    for m in re.findall(r"<!-- bong-issue \S+ -->", item.get("body") or ""):
+                        markers[m] = int(item["number"])
+            if len(items) < page_size:
+                break
+        return markers
 
     def create_issue(self, cwd: Path, repo: str, title: str, body: str, labels: list[str],
                      blocked_by: list[int] | None = None) -> int:
@@ -311,7 +352,7 @@ class GitLabAdapter(TrackerAdapter):
     def ensure_labels(self, cwd: Path, repo: str, labels: dict[str, tuple[str, str]]) -> None:
         encoded = quote(repo, safe="")
         raw = self.call(cwd, "api", "--paginate", f"projects/{encoded}/labels?per_page=100")
-        have = {x["name"] for x in json.loads(raw or "[]") if isinstance(x, dict) and "name" in x}
+        have = {x["name"] for x in _decode_json_pages(raw) if isinstance(x, dict) and "name" in x}
         for name, (color, text) in labels.items():
             if name not in have:
                 self.call(cwd, "label", "create", "-R", repo, "--name", name,
@@ -320,20 +361,20 @@ class GitLabAdapter(TrackerAdapter):
     def find_markers(self, cwd: Path, repo: str) -> dict[str, int]:
         encoded = quote(repo, safe="")
         raw = self.call(cwd, "api", "--paginate", f"projects/{encoded}/issues?state=all&per_page=100")
-        items = json.loads(raw or "[]")
+        items = _decode_json_pages(raw)
         return {m: int(item["iid"]) for item in items if isinstance(item, dict)
                 for m in re.findall(r"<!-- bong-issue \S+ -->", item.get("description") or "")}
 
     def create_issue(self, cwd: Path, repo: str, title: str, body: str, labels: list[str],
                      blocked_by: list[int] | None = None) -> int:
-        args = ["issue", "create", "-R", repo, "--yes", "--title", title, "--description", body]
+        args = ["issue", "create", "-R", repo, "--yes", f"--title={title}", f"--description={body}"]
         if labels:
             args += ["--label", ",".join(labels)]
         out = self.call(cwd, *args)
         return bong_tracker.parse_created_issue_number("gitlab", out)
 
     def edit_issue(self, cwd: Path, repo: str, number: str, title: str, body: str) -> None:
-        self.call(cwd, "issue", "update", number, "-R", repo, "--title", title, "--description", body)
+        self.call(cwd, "issue", "update", number, "-R", repo, f"--title={title}", f"--description={body}")
 
     def set_label(self, cwd: Path, repo: str, number: str, add: str | None, remove: str | None) -> None:
         args = ["issue", "update", number, "-R", repo]
@@ -344,7 +385,7 @@ class GitLabAdapter(TrackerAdapter):
         self.call(cwd, *args)
 
     def comment_issue(self, cwd: Path, repo: str, number: str, body: str) -> None:
-        self.call(cwd, "issue", "note", number, "-R", repo, "--message", body)
+        self.call(cwd, "issue", "note", number, "-R", repo, f"--message={body}")
 
     def close_issue(self, cwd: Path, repo: str, number: str) -> None:
         self.call(cwd, "issue", "close", number, "-R", repo)
@@ -352,8 +393,8 @@ class GitLabAdapter(TrackerAdapter):
     def find_open_pr(self, cwd: Path, repo: str, branch: str) -> str | None:
         try:
             raw = self.call(cwd, "mr", "list", "-R", repo, "--source-branch", branch, "-F", "json")
-            for mr in json.loads(raw or "[]"):
-                if mr.get("web_url"):
+            for mr in _decode_json_pages(raw):
+                if isinstance(mr, dict) and mr.get("web_url"):
                     return str(mr["web_url"])
         except (RuntimeError, ValueError):
             return None
@@ -361,7 +402,7 @@ class GitLabAdapter(TrackerAdapter):
 
     def create_draft_pr(self, cwd: Path, repo: str, branch: str, base: str, title: str, body: str) -> str:
         out = self.call(cwd, "mr", "create", "-R", repo, "--draft", "--yes", "--source-branch", branch,
-                        "--target-branch", base, "--title", title, "--description", body)
+                        "--target-branch", base, f"--title={title}", f"--description={body}")
         m = re.search(r"https?://\S+", out)
         return m.group(0) if m else out.strip().splitlines()[-1]
 

@@ -638,9 +638,10 @@ class Authority:
                 launch = db.execute("SELECT payload FROM operations WHERE project=? AND parent=? AND operation_id=?",
                                     (project_id, attempt["parent"], "launch:" + attempt_key)).fetchone()
                 launch_payload = json.loads(launch["payload"]) if launch else {}
+                effective_actor = self._effective_actor(db, project_id, assignment, attempt_key, launch_payload)
                 result = payload.get("result")
                 if (attempt["state"] != "settled" or payload.get("generation") != owner_generation
-                        or payload.get("attempt") != attempt_key or payload.get("recipient") != launch_payload.get("actor")
+                        or payload.get("attempt") != attempt_key or payload.get("recipient") != effective_actor
                         or payload.get("request_digest") != launch_payload.get("host_request_digest")
                         or not isinstance(payload.get("proof"), dict) or not payload["proof"]
                         or not isinstance(result, dict) or result.get("recipient") != payload.get("recipient")
@@ -1312,8 +1313,9 @@ class Authority:
                 raise AuthorityError("a protected completed launch is required")
             launch_payload = json.loads(launch["payload"])
             self._require_launch_approvals(db, project_id, parent, assignment, launch_payload)
+            actor = self._effective_actor(db, project_id, assignment, attempt_key, launch_payload)
             if (launch_payload.get("assignment") != assignment or launch_payload.get("attempt_key") != attempt_key
-                    or launch_payload.get("actor") != request.get("actor")
+                    or actor != request.get("actor")
                     or launch_payload.get("host_request_digest") != decision_snapshot.get("host_request_digest")):
                 raise AuthorityError("phase actor or host request differs from the protected launch")
             if request.get("checkout") != attempt["checkout"] or request.get("revision") != attempt["base"]:
@@ -1349,7 +1351,7 @@ class Authority:
                              cycle["implementation_event_id"], method)
                 if phase == "review":
                     _check_host_result(db, project_id, parent, assignment, attempt, launch_payload,
-                                       request["actor"], cycle["candidate_revision"], green)
+                                       request["actor"], cycle["candidate_revision"], green, effective_actor=actor)
             db.execute("UPDATE attempts SET phase=?,actions=? WHERE project=? AND parent=? AND assignment=? AND attempt_key=?",
                        (phase, _json(list(permitted_actions)), project_id, parent, assignment, attempt_key))
             return {"state": phase, "attempt_key": attempt_key}
@@ -1395,7 +1397,7 @@ class Authority:
             raise AuthorityError("protected completed launch is required")
         launch_payload = json.loads(launch["payload"])
         self._require_launch_approvals(db, project_id, parent, assignment, launch_payload)
-        actor, head = launch_payload.get("actor"), review.get("head")
+        actor, head = self._effective_actor(db, project_id, assignment, attempt_key, launch_payload), review.get("head")
         if (review.get("implementer") != actor or review.get("host_result_event_id") != "host-result:" + attempt_key
                 or not isinstance(head, str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", head)
                 or review.get("spec_revision") != content.get("spec_revision")
@@ -1410,8 +1412,9 @@ class Authority:
             raise AuthorityError("review must bind every approved condition")
         method = content.get("method", "tdd")
         if any(item.get("keeps") for item in criteria_items) and (
-                method != "tdd" or all(item.get("keeps") for item in criteria_items)):
-            raise AuthorityError("keeps criteria need a tdd ticket with a criterion that is not keeps")
+                method not in ("tdd", "characterize")
+                or (method == "tdd" and all(item.get("keeps") for item in criteria_items))):
+            raise AuthorityError("keeps criteria need a tdd ticket with a criterion that is not keeps (or characterize)")
         evidence = review.get("criteria")
         if method == "inspection" and (not isinstance(evidence, dict) or set(evidence) != set(criteria)
                                        or not all(_text(value) for value in evidence.values())):
@@ -1425,14 +1428,111 @@ class Authority:
             cycle = {"attempt": attempt_key, "baseline": attempt["base"], "candidate_revision": head,
                      "verified_revision": head}
             fields = ("condition_fingerprint", "attempt", "baseline", "sequence", "observation", "assurance")
-            kind = "keeps" if criteria[item["condition"]].get("keeps") else method
+            kind = "keeps" if (method == "tdd" and criteria[item["condition"]].get("keeps")) else method
             _check_red(red, {key: red.get(key) for key in fields}, cycle, _fingerprint(criteria[item["condition"]]),
                        actor, kind)
             _check_implementation(implementation, red, red_id, cycle, actor)
             _check_green(green, red, red_id, cycle, actor, implementation, impl_id, kind)
-            _check_host_result(db, project_id, parent, assignment, attempt, launch_payload, actor, head, green)
+            _check_host_result(db, project_id, parent, assignment, attempt, launch_payload, actor, head, green,
+                               effective_actor=actor)
             _check_review_cycle(item, red, implementation, green, content["spec_revision"], actor, kind)
         return {"state": "verified", "head": head, "actor": actor}
+
+    def _effective_actor(self, db, project_id, assignment, attempt_key, launch_payload):
+        row = db.execute(
+            "SELECT payload,fingerprint FROM events WHERE project=? AND assignment=? AND attempt_key=? "
+            "AND event_id LIKE 'rebind-actor:%' ORDER BY rowid DESC LIMIT 1",
+            (project_id, assignment, attempt_key),
+        ).fetchone()
+        if row is not None:
+            if hashlib.sha256(row["payload"].encode("utf-8")).hexdigest() != row["fingerprint"]:
+                raise AuthorityError("protected rebind event is corrupted")
+            data = json.loads(row["payload"])
+            if data.get("kind") == "rebind-actor" and _text(data.get("new_actor")):
+                return data["new_actor"]
+        return launch_payload.get("actor")
+
+    def rebind_attempt_actor(self, project_id, parent, assignment, attempt_key, new_actor, reason, owner_generation):
+        """Record an audited in-place worker model/actor switch on an active attempt."""
+        self._project(project_id)
+        _require_texts(parent, assignment, attempt_key, new_actor, reason)
+        with self._transaction(owner_generation) as db:
+            parent = self._parent(db, project_id, parent)
+            attempt = db.execute(
+                "SELECT * FROM attempts WHERE project=? AND parent=? AND assignment=? AND attempt_key=?",
+                (project_id, parent, assignment, attempt_key),
+            ).fetchone()
+            if attempt is None or attempt["state"] != "reserved":
+                raise AuthorityError("active reserved attempt is required to rebind worker")
+            launch = db.execute(
+                "SELECT payload,state,outcome FROM operations WHERE project=? AND parent=? AND operation_id=?",
+                (project_id, parent, "launch:" + attempt_key),
+            ).fetchone()
+            if launch is None or launch["state"] != "completed" or launch["outcome"] != "completed":
+                raise AuthorityError("protected completed launch is required")
+            previous = self._effective_actor(db, project_id, assignment, attempt_key, json.loads(launch["payload"]))
+            seq = db.execute(
+                "SELECT COUNT(*) FROM events WHERE project=? AND assignment=? AND attempt_key=? "
+                "AND event_id LIKE 'rebind-actor:%'",
+                (project_id, assignment, attempt_key),
+            ).fetchone()[0] + 1
+            event_id = f"rebind-actor:{attempt_key}:{seq}"
+            payload = {"kind": "rebind-actor", "attempt": attempt_key, "previous_actor": previous,
+                       "new_actor": new_actor, "reason": reason, "label": "reported"}
+            encoded, digest = _json(payload), _fingerprint(payload)
+            db.execute("INSERT INTO events VALUES (?,?,?,?,?,?,?)",
+                       (project_id, assignment, attempt_key, event_id, encoded, digest, owner_generation))
+            return {"state": "rebound", "event_id": event_id, "actor": new_actor}
+
+    def amend_attempt_scope(self, project_id, parent, assignment, attempt_key, content, new_fingerprint,
+                            selectors, approval_id, actor, owner_generation):
+        """Record a user-confirmed in-place scope amendment on an active attempt."""
+        self._project(project_id)
+        _require_texts(parent, assignment, attempt_key, new_fingerprint, approval_id, actor)
+        if not isinstance(content, dict) or not isinstance(selectors, list) or not selectors:
+            raise AuthorityError("valid amended content and selectors are required")
+        encoded_content = _json(content)
+        if hashlib.sha256(encoded_content.encode("utf-8")).hexdigest() != new_fingerprint:
+            raise AuthorityError("amended intent fingerprint does not match content")
+        for sel in selectors:
+            validate_selector(sel)
+        with self._transaction(owner_generation) as db:
+            parent = self._parent(db, project_id, parent)
+            attempt = db.execute(
+                "SELECT * FROM attempts WHERE project=? AND parent=? AND assignment=? AND attempt_key=?",
+                (project_id, parent, assignment, attempt_key),
+            ).fetchone()
+            if attempt is None or attempt["state"] != "reserved":
+                raise AuthorityError("active reserved attempt is required to amend scope")
+            intent = db.execute(
+                "SELECT local_ref,fingerprint FROM intents WHERE project=? AND parent=? AND ticket_id=?",
+                (project_id, parent, assignment),
+            ).fetchone()
+            if intent is None or intent["fingerprint"] != attempt["fingerprint"]:
+                raise AuthorityError("current approved intent does not match attempt")
+            db.execute("INSERT INTO approvals VALUES (?,?,?,?,?,?)",
+                       (approval_id, project_id, parent, new_fingerprint, actor, 1))
+            db.execute(
+                "UPDATE intents SET fingerprint=?,content=? WHERE project=? AND parent=? AND ticket_id=?",
+                (new_fingerprint, encoded_content, project_id, parent, assignment),
+            )
+            db.execute(
+                "UPDATE attempts SET fingerprint=?,selectors=? WHERE project=? AND parent=? AND assignment=? AND attempt_key=?",
+                (new_fingerprint, _json(list(selectors)), project_id, parent, assignment, attempt_key),
+            )
+            seq = db.execute(
+                "SELECT COUNT(*) FROM events WHERE project=? AND assignment=? AND attempt_key=? "
+                "AND event_id LIKE 'amend-scope:%'",
+                (project_id, assignment, attempt_key),
+            ).fetchone()[0] + 1
+            event_id = f"amend-scope:{attempt_key}:{seq}"
+            payload = {"kind": "amend-scope", "attempt": attempt_key, "approval_id": approval_id,
+                       "previous_fingerprint": attempt["fingerprint"], "new_fingerprint": new_fingerprint,
+                       "selectors": list(selectors), "label": "reported"}
+            encoded, digest = _json(payload), _fingerprint(payload)
+            db.execute("INSERT INTO events VALUES (?,?,?,?,?,?,?)",
+                       (project_id, assignment, attempt_key, event_id, encoded, digest, owner_generation))
+            return {"state": "amended", "event_id": event_id, "fingerprint": new_fingerprint}
 
     def get_reservation(self, project_id, parent, assignment, attempt_key):
         self._project(project_id)
@@ -1489,8 +1589,9 @@ class Authority:
             raise AuthorityError("protected completed launch is required for a result")
         launch_payload = json.loads(launch["payload"])
         self._require_launch_approvals(db, project_id, parent, assignment, launch_payload)
+        effective_actor = self._effective_actor(db, project_id, assignment, attempt_key, launch_payload)
         if (request.get("checkout") != attempt["checkout"] or request.get("revision") != attempt["base"]
-                or request.get("actor") != launch_payload.get("actor")
+                or request.get("actor") != effective_actor
                 or decision_snapshot.get("host_request_digest") != launch_payload.get("host_request_digest")):
             raise AuthorityError("result scope or actor differs from reservation")
         selectors, files = json.loads(attempt["selectors"]), request.get("files")
@@ -1570,10 +1671,11 @@ def _load_observation(db, project_id, assignment, attempt_key, event_id):
 
 # Methods other than tdd record a "before" observation in place of Red and an "after" one in place of Green.
 _BEFORE = {"tdd": ("red", "intended_failure", ()), "check": ("before", "baseline_recorded", ("passed", "failed")),
+           "characterize": ("before", "baseline_recorded", ("passed", "failed")),
            "inspection": ("before", "baseline_recorded", ("not_run",)),
            "keeps": ("before", "baseline_recorded", ("passed",))}  # A tdd criterion approved as already holding.
-_AFTER = {"tdd": ("green", "passed"), "check": ("after", "passed"), "inspection": ("after", "inspected"),
-          "keeps": ("after", "passed")}
+_AFTER = {"tdd": ("green", "passed"), "check": ("after", "passed"), "characterize": ("after", "passed"),
+          "inspection": ("after", "inspected"), "keeps": ("after", "passed")}
 
 
 def _check_red(red, evidence, cycle, condition, implementer, method="tdd"):
@@ -1639,14 +1741,16 @@ def _check_green(green, red, red_id, cycle, implementer, implementation, impleme
         raise AuthorityError("protected Green and regression evidence do not match this candidate")
 
 
-def _check_host_result(db, project_id, parent, assignment, attempt, launch_payload, actor, head, green):
+def _check_host_result(db, project_id, parent, assignment, attempt, launch_payload, actor, head, green, *,
+                       effective_actor=None):
+    expected_actor = effective_actor if effective_actor is not None else launch_payload.get("actor")
     event_id = "host-result:" + attempt["attempt_key"]
     result = _load_observation(db, project_id, assignment, attempt["attempt_key"], event_id)
     row = db.execute("SELECT generation FROM events WHERE project=? AND assignment=? AND attempt_key=? AND event_id=?",
                      (project_id, assignment, attempt["attempt_key"], event_id)).fetchone()
     returned = result.get("result")
     if (not isinstance(head, str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", head)
-            or launch_payload.get("actor") != actor or row is None
+            or expected_actor != actor or row is None
             or row["generation"] != attempt["generation"] or result.get("kind") != "host_result"
             or result.get("generation") != attempt["generation"] or result.get("attempt") != attempt["attempt_key"]
             or result.get("recipient") != actor or result.get("request_digest") != launch_payload.get("host_request_digest")

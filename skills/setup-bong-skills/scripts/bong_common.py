@@ -142,7 +142,7 @@ def matches_no_path(pattern: str) -> bool:
 REVIEW_LENSES = ("security", "data", "api", "money")
 _REVIEW_DEPTH_RE = re.compile(r"^[ \t]*(?:-[ \t]*)?Review depth:[ \t]*(.*?)[ \t]*$", re.IGNORECASE | re.MULTILINE)
 _DEEP_VALUE_RE = re.compile(r"deep[ \t]*\((.*)\)", re.IGNORECASE)
-_DEPTH_FORMAT = f"'standard' or 'deep (<lens>, ...)' with lenses from {', '.join(REVIEW_LENSES)}"
+_DEPTH_FORMAT = f"'light', 'standard', or 'deep (<lens>, ...)' with lenses from {', '.join(REVIEW_LENSES)}"
 
 
 def ordered_lenses(lenses: Any) -> list[str]:

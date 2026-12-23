@@ -13,10 +13,10 @@ One plan approval covers local steps (branches, worktrees, commits, checks, merg
 
 ## Steps
 
-1. Run `python3 <scripts>/bong_build.py status --compact` at startup, recovery, or on request. Follow `next` and show all `warnings`. Tracker warnings never stop work; `sync` sends queued updates.
-2. Start or resume agents with your harness's own subagent tool and the model `next` names (or a fresh session of the same harness from a temporary folder outside all checkouts). Give a fresh worker only the `brief_file` path (or exact inline `brief` on fallback). Within one attempt (tries 1–2), resume that worker with the short delta if provided; start fresh on try 3 or model switch. Reviewers are always fresh.
-3. Save reviewer JSON outside the project and pass `--result` (or `-` via stdin). Pass `--advance` on `green`/`review` to skip empty hops.
-4. Never write tests, code, or reviews yourself; do not fix a worker's folder by hand: send it back. Never clean up harness metadata. Never clean, restore, or reset the user's main checkout yourself. On unexpected files or a changed main checkout, stop, show what changed, and wait.
-5. Flags (`--confirm`, `--failure-confirmed`, `--main-changed-by-me`, `--deliver-with-findings`, `--push-approved`, `--approve`) are used only after you showed what the controller printed, asked, and they said yes.
-6. On refusal, follow `next`. On a stall/stop, prefer `diagnose`, `continue`, or `amend` over `abandon`. After fixing a wrong test, run `red <ticket> --redo`.
-7. After `finish`, hand rollouts to sibling `bong-release`. Offer once to record a lesson (`references/learn.md`), writing only if agreed.
+1. Run `python3 <scripts>/bong_build.py status --compact` at startup, recovery, or on request. Follow `next` and show `warnings`. Tracker warnings never stop work; `sync` flushes queues. Use `config` for defaults (`--compact on`, `--auto-advance on`).
+2. Start or resume agents with your harness's own subagent tool and the model `next` names (or a fresh session of the same harness from a temporary folder outside all checkouts). Give a fresh worker only `brief_file` (or exact inline `brief` on fallback). On `implement`/`repair` tries 1–2 with `worker_resumable`, resume via `delta_file`; fresh on try 3 or model switch. Reviewers are always fresh.
+3. Pass reviewer JSON via `--result` (`-` for stdin) and `--advance` on `green`/`review`; `begin --parallel N` only for disjoint literals.
+4. Never write tests, code, or reviews yourself; do not fix a worker's folder by hand: send it back. Never clean up harness metadata. Never clean, restore, or reset the user's main checkout yourself. On unexpected files, changed main checkout, or `DESIGN_CHANGED`, stop, show what changed, and wait.
+5. Flags (`--confirm`, `--failure-confirmed`, `--main-changed-by-me`, `--deliver-with-findings`, `--push-approved`, `--approve`) require that you showed controller output, asked, and they said yes.
+6. On refusal, follow `next`. On stall/stop, prefer `diagnose`, `continue`, or `amend` over `abandon`. After fixing a wrong test, run `red <ticket> --redo`.
+7. After `finish`, hand `checks.release` rollouts to sibling `bong-release`. Offer `gc` or once to record a lesson (`references/learn.md`) if agreed.

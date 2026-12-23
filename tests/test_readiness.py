@@ -259,3 +259,50 @@ class ReadinessTests(unittest.TestCase):
         result.write_text('{"commit":"x","verdict":"blocked","verdict":"pass","findings":[]}')
         with self.assertRaises(build.bong_build.Refusal):
             build.bong_build.read_answer(str(result), "x", "retry")
+
+    def test_critical_can_omit_release_while_requiring_all_five_verification_gates(self):
+        c = self.case
+        spec = config()
+        del spec["checks"]["release"]
+        spec["omit"]["release"] = "handled by external pipeline"
+        preview = c.ok("accept", str(c.write_plan(plan(spec))))
+        self.assertEqual(preview["release_pipeline"], "omitted")
+        self.assertEqual(c.accept(text=plan(spec))["readiness"], "PLANNED")
+        c.build("1-T1", {"tests/test_calc.py": build.TEST}, {"src/calc.py": build.GOOD})
+        brief = c.ok("finish", "1", "--compact")
+        self.assertEqual(brief["readiness"], "VERIFIED")
+        answer = Path(c.answer_file("pass", brief["commit"]))
+        answer.write_text(json.dumps({**json.loads(answer.read_text()), "assurance":
+                                      {k: "checked driver.py" for k in ready.VERIFICATION_GATES | {"risk"}}}))
+        done = c.ok("finish", "1", "--result", str(answer))
+        self.assertEqual(done["readiness"], "REVIEWED")
+        self.assertNotIn("runbook", done)
+        for gate in sorted(ready.VERIFICATION_GATES):
+            bad = config()
+            del bad["checks"][gate]
+            bad["omit"][gate] = "too slow"
+            with self.subTest(gate=gate):
+                self.assertEqual(c.accept(text=plan(bad))["status"], "refused")
+
+    def test_release_succeeds_after_merged_branch_deleted_and_validates_url_evidence(self):
+        c = self.case
+        c.accept(text=plan(config()))
+        c.build("1-T1", {"tests/test_calc.py": build.TEST}, {"src/calc.py": build.GOOD})
+        brief = c.ok("finish", "1", "--compact")
+        answer = Path(c.answer_file("pass", brief["commit"]))
+        answer.write_text(json.dumps({**json.loads(answer.read_text()), "assurance":
+                                      {k: "checked driver.py" for k in ready.GATES | {"risk"}}}))
+        done = c.ok("finish", "1", "--result", str(answer))
+        self.assertEqual(done["readiness"], "RELEASE_READY")
+        (c.repo / "docs" / "plans" / "sub.md").unlink(missing_ok=True)
+        build.git(c.repo, "merge", "--ff-only", "bong/spec-1")
+        build.git(c.repo, "branch", "-d", "bong/spec-1")
+        proposal = c.ok("release", "1", "--step", "staging")
+        request = c.ok("release", "1", "--step", "staging", "--approve", proposal["token"])["pending"]
+        base = {k: request[k] for k in ("step", "commit", "artifact", "request")}
+        base.update(passed=True, metrics={"errors": 0}, checks={k: True for k in ready.PROOFS["staging"]})
+        answer.write_text(json.dumps({**base, "evidence": "ghp_secret12345678901234567890"}))
+        c.refused("release", "1", "--result", str(answer), contains="evidence")
+        answer.write_text(json.dumps({**base, "evidence": "https://ci.example.com/runs?id=42#staging"}))
+        res = c.ok("release", "1", "--result", str(answer))
+        self.assertEqual(res["state"], "STAGED")
