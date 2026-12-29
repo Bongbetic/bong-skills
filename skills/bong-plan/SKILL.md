@@ -33,6 +33,7 @@ Save `docs/plans/<name>.md` (`plan new`/`plan lint`; `--greenfield`, `--from-inv
 - A `tdd` criterion describes something that does not work yet; `(keeps)` only if passing. Use `refactor`/`characterize` where apt.
 - UI binds `Design: docs/design.md#<screen>` (`Status: active`, `current`).
 - `Touches`: `literal:<path>` (e.g. `literal:src/calc.mjs`) or bounded `glob:<dir/**>`.
+- A current source with `REQ-<n>` headings gets a `- Requirement REQ-<n>: <text> | Tickets: ...` row (or `| Deferred: <reason>`).
 
 ## 5. Architecture review (>1 ticket)
 

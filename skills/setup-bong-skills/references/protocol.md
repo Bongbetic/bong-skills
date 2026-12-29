@@ -18,7 +18,7 @@
 | `bong_build.py diagnose <ticket>` | Request/record in-place advisor diagnosis (stops on `spec_issue: true`). |
 | `bong_build.py continue <ticket>` | Extend tries or switch worker model in the existing worktree (audited in `authority.db`). |
 | `bong_build.py amend <ticket>` | Preview/confirm in-place `--add-touch` or `--mark-keeps` (synced to plan branch & `authority.db`). |
-| `bong_build.py merge <ticket>` | Merge passed ticket into plan branch. |
+| `bong_build.py merge <ticket>` | Merge passed ticket into plan branch. While tickets or the final review remain, the output carries `session_hint`: show it and pause for a new chat that runs `resume`. |
 | `bong_build.py finish <plan>` | Run candidate verification gates & final review, then deliver (`--pr-summary`). |
 | `bong_build.py release <plan>` | Preview/record separately approved external rollout steps (opt-in `checks.release` plans only). |
 | `bong_build.py abandon <ticket> --confirm` | Close open attempt after user confirmation. |

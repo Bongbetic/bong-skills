@@ -2,6 +2,33 @@
 
 All notable changes to bong-skills are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## Unreleased
+
+### Added
+
+- **Conditional sources:** a Sources line may add `| when: security, data, api, money, refactor, planning`. A conditional source reaches only the tickets whose review lenses (or `Method: refactor`) match, and it is always included when a ticket names it in Source sections. `planning` never reaches worker or ticket-reviewer briefs. Unknown tokens are refused. Plans without `when:` behave as before.
+- **Requirement traceability (opt-in):** a plan with any `- Requirement REQ-<n>: <text> | Tickets: T1, T2` row must map each requirement to tickets whose acceptance criteria mention it, and a criterion may mention only the REQ IDs mapped to its ticket. `| Deferred: <reason>` records a requirement that is not built yet. Tickets without requirements stay legal. Current-source headings with REQ IDs that the plan neither maps nor defers produce a warning. The final review gets a table of requirements and their criteria.
+- **Warnings for risky tickets:** a code ticket whose Verification names its own test file, with no regression check in the readiness section, is flagged (breaks elsewhere may go unnoticed). Tickets with more than 6 acceptance criteria or more than 8 Touches entries are flagged as oversized. Both appear in accept preview and plan lint.
+- **Resume after a merge:** a merge output with unmerged tickets or a pending final review carries `session_hint`, which names `resume` for a fresh chat. The orchestrate skill pauses there unless the user asked to build straight through.
+- **Worker review checks:** test and implementation briefs state what the reviewer blocks on, and deep-review lens checks reach workers as well as reviewers.
+
+### Changed
+
+- Requirement rows are enforced in every plan that has no `Bong plan format:` line. Before this release, a line that started `- Requirement` was ignored there; a line that starts `- Requirement REQ-<n>:` is now read as a row, so an unmapped requirement or a criterion without its REQ ID refuses accept. Plans with a `Bong plan format:` line keep those findings as warnings. A finding about a merged, unchanged ticket (a row its criteria do not name, for instance a row added for finished work) is a warning, because accept carries that ticket over; a merged ticket whose content changed is still refused. Lint gives the same warning for any merged ticket and leaves the decision to accept. The final brief prints `merged earlier, no criterion names it` for such a row.
+- Project rules from `docs/rules.md` are never dropped silently: every `must` rule is included even above the 1,500-byte budget, `should` rules are added while they fit, and any left out are named in one line.
+- Hinted sections (`Source sections`) that fit whole are inlined into test, implementation, repair and review briefs, up to 6,000 bytes per brief. Every inlined line starts with `| `, so document text cannot end the block or fake a ticket line, and the prefix counts toward the cap. A section that does not fit keeps its `start at lines` pointer.
+- The final review lists only the conditional sources that matched at least one ticket, and gives the line pointers of the tickets' hinted sections.
+- `green` reports `regression_scope` in its output and in the recorded green events: `ticket verification` when the ticket's command ran, `not run (inspection)` for inspection tickets. The event still records `regressions: passed` as before.
+- Review blocks in worker briefs follow the ticket: none for inspection tickets, only the criteria, scope and test-validity checks for light tickets, and the tests part in test briefs (the implementation part in implementation and repair briefs).
+
+### Fixed
+
+- A Source sections hint that names a non-current document, a missing heading or an ambiguous heading was silently ignored. Accept and plan lint now refuse it, naming the ticket, the hint and the cause. A merged, unchanged ticket with such a hint is carried over with a warning instead, so a renamed heading does not block the next revision.
+- Hints written with bullets or backticks (`- docs/spec.md#Add` with its bullet and backticks) now resolve in briefs, including hints already stored in state.
+- Narrow verification is read from the Verification command with shell quoting: `python3 -m unittest tests.test_calc`, `pytest tests/test_calc.py::Case` and similar forms are recognised, and a directory or other target beside the own test file stops the warning.
+- A single-ticket plan advanced with `--advance` no longer reports a stale resume hint once it has passed or been delivered.
+- `resume` with every ticket merged names the plan's final review (and the plan), and delivered or replaced plans stay out.
+
 ## [10.5.0] - 2026-12-23
 
 ### Added

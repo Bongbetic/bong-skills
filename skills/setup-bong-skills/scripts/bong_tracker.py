@@ -638,6 +638,268 @@ def _plan_placeholder(value: str) -> bool:
     return value.strip().lower() in {"", "...", "tbd", "todo", "none", "n/a"} or bool(re.fullmatch(r"<[^>]+>", value.strip()))
 
 
+# --- Sources, section hints and requirement rows: shared by bong_build and bong_plan_cmd ----------
+
+SOURCE_KINDS = ("current", "superseded", "ignored")
+SOURCE_WHEN_TOKENS = ("security", "data", "api", "money", "refactor", "planning")
+_SOURCE_LINE_RE = re.compile(r"-\s*(.+?)\s*\|\s*(current|superseded|ignored)\s*(?:\|\s*when:\s*(.*?)\s*)?", re.I)
+_HEADING_LINE_RE = re.compile(r"^(#{1,6})\s+(.+)$")
+REQUIREMENT_RE = re.compile(r"- Requirement (REQ-[0-9]+): (.+?) \| (?:Tickets: (.+?)|Deferred: (.+?))")
+REQUIREMENT_START_RE = re.compile(r"- Requirement REQ-[0-9]+(?!\w)")  # A row: enforced only when it starts a line like this.
+_NEAR_MISS_RE = re.compile(r"(?i)^\s*(?:[-*+]\s+)?requirement\s+REQ-[0-9]+\s*:")
+REQ_ID_RE = re.compile(r"\bREQ-[0-9]+\b")
+
+
+def parse_sources(section: str) -> dict[str, Any]:
+    """Read a Sources section: {'sources': {path: kind}, 'source_when': {path: tokens}, 'bad_sources': [lines]}.
+
+    A line is '- <path> | current|superseded|ignored'. A current source may add '| when: <tokens>', comma
+    separated from SOURCE_WHEN_TOKENS. Lines that do not read that way are bad_sources, not sources.
+    """
+    kinds: dict[str, str] = {}
+    when: dict[str, list[str]] = {}
+    bad: list[str] = []
+    for raw in section.splitlines():
+        line = raw.strip()
+        if not line.startswith("-"):
+            continue
+        m = _SOURCE_LINE_RE.fullmatch(line)
+        tokens = None if m is None or m.group(3) is None else [t.strip().lower() for t in m.group(3).split(",")]
+        if m is None or (tokens is not None and (m.group(2).lower() != "current"
+                                                 or not all(t in SOURCE_WHEN_TOKENS for t in tokens))):
+            bad.append(line)
+            continue
+        path = m.group(1).strip("` ")
+        kinds[path] = m.group(2).lower()
+        if tokens is not None:
+            when[path] = tokens
+    return {"sources": kinds, "source_when": when, "bad_sources": bad}
+
+
+def markdown_headings(text: str) -> tuple[list[str], list[tuple[int, int, str]]]:
+    """A document's lines, and its headings outside code fences as (1-based line, depth, title)."""
+    lines = text.splitlines()
+    heads = []
+    for i, line in enumerate(_masked_lines(lines), 1):
+        m = _HEADING_LINE_RE.match(line)
+        if m:
+            heads.append((i, len(m.group(1)), m.group(2).strip()))
+    return lines, heads
+
+
+def heading_section(lines: list[str], heads: list[tuple[int, int, str]], title: str) -> tuple[int, int] | str:
+    """The 1-based first and last line of the section under the one heading called title, or 'missing' / 'ambiguous'."""
+    hits = [(i, depth) for i, depth, name in heads if name == title]
+    if not hits:
+        return "missing"
+    if len(hits) > 1:
+        return "ambiguous"
+    start, depth = hits[0]
+    end = next((i - 1 for i, level, _ in heads if i > start and level <= depth), len(lines))
+    return start, end
+
+
+def split_hint(hint: str) -> tuple[str, str | None]:
+    """A Source sections line 'path#Heading' as (path, heading). A line without '#' names a whole document: heading None."""
+    path, sep, heading = hint.partition("#")
+    return path.strip(), (heading.strip() if sep else None)
+
+
+def normalise_hint(line: str) -> str | None:
+    """One Source sections entry as the hint it names: without its bullet or backticks. None when it names nothing."""
+    text = re.sub(r"^[-*+]\s+", "", line.strip()).replace("`", "").strip()
+    return None if not text or text.lower() in ("none", "n/a") else text
+
+
+def source_hints(section: str) -> list[str]:
+    """The hints of a ticket's Source sections field, normalised. Empty and none-like entries are dropped."""
+    return [hint for hint in (normalise_hint(line) for line in section.splitlines()) if hint]
+
+
+def bad_when_message(line: str) -> str:
+    return (f"A Sources line has a bad when: part (use '| current | when: <tokens>' with tokens from "
+            f"{', '.join(SOURCE_WHEN_TOKENS)}; when: needs '| current'): {line}")
+
+
+def section_hint_problems(ref: str, hints: list[str], current: dict[str, Path],
+                          when: dict[str, list[str]]) -> list[tuple[str, str]]:
+    """(problem, fix) for each Source sections hint that would otherwise be silently ignored."""
+    out: list[tuple[str, str]] = []
+    for hint in hints:
+        path, heading = split_hint(hint)
+        where = f"Ticket {ref}: Source sections hint '{hint}'"
+        if path not in current:
+            out.append((f"{where} is not a current source ({path or 'empty'} is not listed under Sources as '| current').",
+                        "List the document under Sources as '| current' and commit it, or remove the hint."))
+        elif set(when.get(path, ())) == {"planning"}:
+            out.append((f"{where} names a planning-only source, which never reaches workers or ticket reviewers.",
+                        "Remove the hint, or give the source another when: token."))
+        elif heading is not None and current[path].is_file():
+            try:
+                lines, heads = markdown_headings(current[path].read_text(encoding="utf-8", errors="replace"))
+            except OSError:
+                continue  # Reported elsewhere as a current source that cannot be read.
+            found = heading_section(lines, heads, heading)
+            if found == "missing":
+                out.append((f"{where} has no such heading in {path}.",
+                            f"Use the exact heading text from {path}, or remove the hint."))
+            elif found == "ambiguous":
+                out.append((f"{where}: the heading appears more than once in {path}.",
+                            f"Rename one heading in {path} so the hint names one section, commit it, then approve again."))
+    return out
+
+
+def plan_visible(text: str) -> str:
+    """The plan text before its first ticket heading, with fenced lines blanked."""
+    masked = _masked_lines(text.splitlines())
+    first = next((i for i, line in enumerate(masked) if TICKET_HEADING_RE.match(line)), len(masked))
+    return "\n".join(masked[:first])
+
+
+def _mentions(text: str) -> set[str]:
+    return set(REQ_ID_RE.findall(text))
+
+
+def is_format_plan(visible: str) -> bool:
+    """A plan that declares a 'Bong plan format:' line. Its requirement findings are warnings, as before v10.6."""
+    return bool(re.search(r"(?m)^Bong plan format:", visible))
+
+
+# A ticket merged earlier and unchanged is carried over by accept, so these findings about it are warnings.
+CARRIED_FINDINGS = frozenset({"traceability-criterion", "traceability-reference"})
+
+
+def carried_finding(finding: dict[str, Any], carried) -> bool:
+    """True for a requirement finding about a ticket in `carried` (merged and unchanged, or merged earlier in lint)."""
+    return finding.get("ticket") in carried and finding.get("code") in CARRIED_FINDINGS
+
+
+def requirement_check(visible: str, criteria: dict[str, list[dict[str, str]]], known: set[str], *,
+                      carried: dict[str, list[dict[str, str]]] | None = None,
+                      unknown_is_warning: bool = False) -> list[dict[str, Any]]:
+    """Opt-in traceability. A plan with any requirement row (a line that starts '- Requirement REQ-<n>') must map each
+    requirement to tickets whose acceptance criteria mention it, or defer it with a reason. Tickets without requirements
+    are fine. Each finding carries 'severity': 'error', or 'warning' where the plan cannot be sure: a merged earlier
+    ticket whose saved criteria do not mention the requirement, and an unknown ticket when unknown_is_warning is set.
+
+    criteria: ticket ID -> acceptance criteria ({'id', 'text'}) of the tickets listed in this plan.
+    carried: ticket ID -> saved criteria of tickets merged under an earlier revision and not listed again.
+    known: every ticket ID that exists, listed here or merged earlier.
+    """
+    if not any(REQUIREMENT_START_RE.match(line) for line in visible.splitlines()):
+        return []
+    carried = carried or {}
+    findings: list[dict[str, Any]] = []
+
+    def add(ticket_id: str | None, code: str, message: str, severity: str = "error") -> None:
+        findings.append({**_finding(ticket_id, None, code, message), "severity": severity})
+
+    mapped: dict[str, set[str]] = {}
+    seen: set[str] = set()
+    for line in visible.splitlines():
+        if not REQUIREMENT_START_RE.match(line):
+            continue
+        m = REQUIREMENT_RE.fullmatch(line.strip())
+        if m is None:
+            add(None, "traceability-row", f"malformed requirement row: {line.strip()}. Write "
+                "'- Requirement REQ-<n>: <text> | Tickets: T1, T2' or '... | Deferred: <reason>'.")
+            continue
+        req, text, tickets_text, reason = m.group(1), m.group(2).strip(), m.group(3), m.group(4)
+        if req in seen:
+            add(None, "traceability-id", f"{req} has more than one row; give each requirement one row")
+        seen.add(req)
+        if _plan_placeholder(text):
+            add(None, "traceability-row", f"{req} needs a description")
+        if reason is not None:
+            if _plan_placeholder(reason):
+                add(None, "traceability-deferred", f"{req} is deferred without a reason")
+            continue
+        tickets = [t.strip() for t in tickets_text.split(",") if t.strip()]
+        if not tickets:
+            add(None, "traceability-row", f"{req} names no ticket after Tickets:")
+        for tid in tickets:
+            if tid not in known:
+                add(None, "traceability-ticket", f"{req} maps to {tid}, which is not a ticket of this plan" + (
+                    ", but an accepted plan may own it, so accept decides" if unknown_is_warning else ""),
+                    "warning" if unknown_is_warning else "error")
+            mapped.setdefault(tid, set()).add(req)
+    for tid, reqs in sorted(mapped.items()):
+        listed = tid in criteria
+        if not listed and tid not in carried:
+            continue  # Merged under an earlier revision with nothing saved to compare.
+        texts = [c["text"] for c in (criteria[tid] if listed else carried[tid])]
+        for req in sorted(reqs):
+            if not any(req in _mentions(t) for t in texts):
+                if listed:
+                    add(tid, "traceability-criterion", f"{tid} is mapped to {req}, but no acceptance criterion of {tid} mentions {req}")
+                else:
+                    add(tid, "traceability-criterion", f"{tid} was merged earlier and its saved criteria do not mention {req}, "
+                        "so the final review cannot confirm it", "warning")
+    for tid, items in criteria.items():
+        for c in items:
+            for req in sorted(_mentions(c["text"]) - mapped.get(tid, set())):
+                add(tid, "traceability-reference", f"{c['id']} mentions {req}, which is not mapped to {tid}")
+    return findings
+
+
+def requirement_near_misses(text: str) -> list[dict[str, Any]]:
+    """Lines that look like a requirement row but are not read as one, so they would be ignored: indented, starred,
+    in another case, or after the first ticket heading. Each is {'line', 'message'}; they are warnings."""
+    masked = _masked_lines(text.splitlines())
+    first = next((i for i, line in enumerate(masked) if TICKET_HEADING_RE.match(line)), len(masked))
+    out: list[dict[str, Any]] = []
+    for i, line in enumerate(masked):
+        if not _NEAR_MISS_RE.match(line) or (i < first and REQUIREMENT_START_RE.match(line)):
+            continue
+        why = "after the first ticket heading" if i >= first else "not at the start of the line, or not in the exact form"
+        out.append({"line": i + 1, "message": f"Line {i + 1} looks like a requirement row but is {why}, so it is ignored: "
+                    f"'{line.strip()}'. Write it unindented above the first ticket as '- Requirement REQ-<n>: <text> | "
+                    "Tickets: T1' or '| Deferred: <reason>'."})
+    return out
+
+
+def requirement_table(visible: str, criteria: dict[str, list[dict[str, str]]]) -> list[dict[str, Any]]:
+    """The valid requirement rows, for the final review: {'id', 'tickets': {ticket: [criterion IDs]}, 'deferred'}."""
+    out: list[dict[str, Any]] = []
+    for line in visible.splitlines():
+        m = REQUIREMENT_RE.fullmatch(line.strip()) if REQUIREMENT_START_RE.match(line) else None
+        if m is None:
+            continue
+        if m.group(4) is not None:
+            out.append({"id": m.group(1), "tickets": {}, "deferred": m.group(4).strip()})
+            continue
+        tickets = {}
+        for tid in (t.strip() for t in m.group(3).split(",")):
+            if tid:
+                tickets[tid] = [c["id"] for c in criteria.get(tid, []) if m.group(1) in _mentions(c["text"])]
+        out.append({"id": m.group(1), "tickets": tickets, "deferred": None})
+    return out
+
+
+def requirement_warnings(visible: str, sources: dict[str, Path]) -> list[str]:
+    """Warnings, never errors: requirement IDs in headings of current sources that the plan neither maps nor defers."""
+    where: dict[str, str] = {}
+    for path, full in sorted(sources.items()):
+        if full.is_file():
+            _, heads = markdown_headings(full.read_text(encoding="utf-8", errors="replace"))
+            for _, _, title in heads:
+                for req in REQ_ID_RE.findall(title):
+                    where.setdefault(req, path)
+    if not where:
+        return []
+    if not any(REQUIREMENT_START_RE.match(line) for line in visible.splitlines()):
+        return [f"Requirement traceability is not checked: {', '.join(sorted(where))} appear in headings of current sources "
+                "(" + ", ".join(sorted(set(where.values()))) + "), but this plan has no requirement rows. Add one row per "
+                "requirement: '- Requirement REQ-<n>: <text> | Tickets: T1' or '- Requirement REQ-<n>: <text> | Deferred: <reason>'."]
+    rows = {m.group(1) for line in visible.splitlines()
+            if REQUIREMENT_START_RE.match(line) and (m := REQUIREMENT_RE.fullmatch(line.strip()))}
+    missing = sorted(req for req in where if req not in rows)
+    if missing:
+        return [f"{', '.join(missing)} appear in current sources, but this plan neither maps nor defers "
+                f"{'it' if len(missing) == 1 else 'them'}: add a '- Requirement' row with '| Tickets: ...' or '| Deferred: <reason>'."]
+    return []
+
+
 def _current_plan_errors(visible: str, domains: list[tuple[str, str, str]], tickets: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Validate traceability and deferred gates using one criteria scan per ticket."""
     errors: list[dict[str, Any]] = []

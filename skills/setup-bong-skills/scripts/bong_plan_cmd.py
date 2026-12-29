@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import posixpath
 import re
 import shutil
 import shlex
@@ -12,7 +13,10 @@ import bong_contract
 import bong_design
 import bong_readiness as readiness
 import bong_tracker
-from bong_build_checks import check_problem
+from bong_build_checks import check_problem, is_test
+
+SCOPE_CRITERIA_MAX = 6  # A ticket above either limit gets a warning: large tickets exhaust their tries.
+SCOPE_TOUCHES_MAX = 8
 
 _PROTECTED_RULE_RE = re.compile(
     r"^\s*-\s*R\d+\s+\[must\]\s+.*?(?:protected|auth|secret|migration|money|billing|ledger|permission)"
@@ -311,6 +315,102 @@ def enforce_lane_floor(root: Path, touches: list[str], lenses: list[str], readin
     return problems
 
 
+RUNNER_VALUE_OPTIONS = frozenset({"-k", "-m", "-p", "-c", "-o", "-n", "-r", "-s", "-t", "-W", "--rootdir",
+                                  "--ignore", "--maxfail"})  # Options whose next word is a value, not a target.
+
+
+def _target_candidates(word: str, dotted: bool) -> list[str]:
+    """The file a runner target may name: a path, a path::node form, or a dotted unittest module (tests.test_calc.Case
+    may be tests/test_calc/Case.py, tests/test_calc.py or tests.py). Any other word is a target that names no test file."""
+    path = word.split("::", 1)[0]
+    if "::" in word or "/" in path or path.endswith(".py"):
+        return [posixpath.normpath(path.removeprefix("./"))]
+    if dotted and re.fullmatch(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+", word):
+        parts = word.split(".")
+        return ["/".join(parts[:k]) + ".py" for k in range(len(parts), 0, -1)]
+    return [posixpath.normpath(word.removeprefix("./"))]
+
+
+def _runner_targets(command: str) -> list[list[str]] | None:
+    """The positional targets of a pytest or unittest command, each as its candidate paths. None when the command cannot
+    be read (malformed quoting) or names no runner, so nothing is inferred from it."""
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        return None
+    start, dotted = None, False
+    for i, word in enumerate(words):
+        base = posixpath.basename(word)
+        if base in ("pytest", "py.test"):
+            start = i + 1
+            break
+        if re.fullmatch(r"python[0-9.]*", base) and words[i + 1:i + 3] in (["-m", "pytest"], ["-m", "unittest"]):
+            dotted, start = words[i + 2] == "unittest", i + 3
+            break
+    if start is None:
+        return None
+    targets: list[list[str]] = []
+    skip = False
+    for word in words[start:]:
+        if skip:
+            skip = False
+        elif word.startswith("-"):
+            skip = word in RUNNER_VALUE_OPTIONS
+        else:
+            targets.append(_target_candidates(word, dotted))
+    return targets
+
+
+def _own_test(path: str, touches: list[str]) -> bool:
+    """A test file that one of the ticket's own Touches selects."""
+    if not is_test(path):
+        return False
+    for selector in touches:
+        try:
+            if bong_contract.selector_matches(selector, path):
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def narrow_targets(content: dict[str, Any]) -> list[str]:
+    """The ticket's own test files that its Verification runs directly, or [] unless every target is one of them: at
+    least one target, and no other path, directory or unknown target."""
+    targets = _runner_targets(content.get("verification", ""))
+    if not targets:
+        return []
+    own = []
+    for candidates in targets:
+        hit = next((c for c in candidates if _own_test(c, content.get("touches", []))), None)
+        if hit is None:
+            return []
+        own.append(hit)
+    return own
+
+
+def scope_warnings(contents: dict[str, dict[str, Any]], has_regression: bool) -> list[dict[str, Any]]:
+    """Warnings, never errors, shared by accept and plan lint. contents: ticket ID -> canonical intent content.
+
+    Returns {'ticket', 'code', 'message'} dicts: a code ticket whose Verification runs only its own test files while the
+    plan has no regression check, and tickets above SCOPE_CRITERIA_MAX criteria or SCOPE_TOUCHES_MAX touches.
+    """
+    out: list[dict[str, Any]] = []
+    for ref, content in contents.items():
+        own_tests = narrow_targets(content)
+        if content.get("method", "tdd") != "inspection" and own_tests and not has_regression:
+            out.append({"ticket": ref, "code": "narrow-verification", "message": (
+                f"Ticket {ref} verifies with its own test file ({', '.join(own_tests)}), so breaks elsewhere may go "
+                "unnoticed. Use the full suite as its Verification, or add a regression check to ## Readiness.")})
+        criteria, count = len(content.get("criteria", [])), len(content.get("touches", []))
+        if criteria > SCOPE_CRITERIA_MAX or count > SCOPE_TOUCHES_MAX:
+            out.append({"ticket": ref, "code": "oversized-ticket", "message": (
+                f"Ticket {ref} has {criteria} acceptance criteria (more than {SCOPE_CRITERIA_MAX}) or {count} Touches "
+                f"entries (more than {SCOPE_TOUCHES_MAX}). Large tickets are the ones that exhaust their tries: split it "
+                "into one screen or one behaviour each.")})
+    return out
+
+
 def lint_plan_fast(
     root: Path,
     plan_path: Path,
@@ -318,8 +418,16 @@ def lint_plan_fast(
     *,
     check_env: bool = False,
     bypassed: set[str] | None = None,
+    merged: dict[str, list[dict[str, str]]] | None = None,
+    owners_exist: bool = False,
 ) -> dict[str, Any]:
-    """Run structural plan lint without calling harness discovery or tracker APIs."""
+    """Run structural plan lint without calling harness discovery or tracker APIs.
+
+    merged: ticket ID -> saved criteria, for tickets merged under an earlier revision of this plan (read from state).
+    owners_exist: an accepted plan exists in state, so a ticket this plan names but does not list may belong to it;
+    accept decides that, so lint warns instead of failing.
+    """
+    merged = merged or {}
     resolved = plan_path.resolve() if plan_path.is_absolute() else (root / plan_path).resolve()
     text = resolved.read_text(encoding="utf-8")
     lint = bong_tracker.lint_plan(text)
@@ -342,10 +450,18 @@ def lint_plan_fast(
         tickets = bong_tracker.parse_plan_markdown(text)["tickets"]
     except ValueError:
         tickets = []
+    sources_info = bong_tracker.parse_sources(bong_tracker._section(text, "Sources"))
+    current_sources = {path: root / path for path, kind in sources_info["sources"].items() if kind == "current"}
     seen_ids: dict[str, str] = {}
     parsed_contents: list[dict[str, Any]] = []
     all_touches: list[str] = []
     all_lenses: list[str] = []
+    criteria_by_ticket: dict[str, list[dict[str, str]]] = {}
+    contents_by_ticket: dict[str, dict[str, Any]] = {}
+    for line in sources_info["bad_sources"]:
+        if "when:" in line.lower():
+            errors.append({"code": "SOURCES_WHEN", "ticket": None, "line": None, "message": bong_tracker.bad_when_message(line),
+                           "fix": f"Edit {resolved.name} to resolve.", "reference_section": "plan-format.md#sources"})
     for ticket in tickets:
         try:
             body = bong_contract.parse_body(ticket["raw_body"])
@@ -353,6 +469,16 @@ def lint_plan_fast(
             parsed_contents.append(content)
             all_touches.extend(content["touches"])
             all_lenses.extend(bong_tracker.parse_review_depth(ticket["raw_body"])[0])
+            criteria_by_ticket[ticket["id"]], contents_by_ticket[ticket["id"]] = body["criteria"], content
+            hints = bong_tracker.source_hints(body["sections"].get("source sections", ""))
+            for problem, fix in bong_tracker.section_hint_problems(ticket["id"], hints, current_sources, sources_info["source_when"]):
+                if ticket["id"] in merged:  # Merged earlier and carried when unchanged: accept decides, so warn here.
+                    warnings.append({"ticket": ticket["id"], "line": ticket["header_line"] + 1, "code": "source-section-hint",
+                                     "message": f"{problem} Ticket {ticket['id']} is merged earlier, so accept carries it over "
+                                                "unchanged and does not block on this hint."})
+                    continue
+                errors.append({"code": "SOURCE_SECTION_HINT", "ticket": ticket["id"], "line": ticket["header_line"] + 1,
+                               "message": problem, "fix": fix, "reference_section": "plan-format.md#sources"})
             for c in body["criteria"]:
                 if seen_ids.setdefault(c["id"], ticket["id"]) != ticket["id"]:
                     errors.append({
@@ -364,6 +490,7 @@ def lint_plan_fast(
                     })
         except ValueError:
             pass
+    policy = None
     if parsed_contents:
         try:
             policy = readiness.parse(text, parsed_contents, root, head)
@@ -386,12 +513,30 @@ def lint_plan_fast(
                     "message": violation,
                     "fix": "Raise risk to standard or critical.",
                 })
+    visible = bong_tracker.plan_visible(text)
+    carried = {tid: criteria for tid, criteria in merged.items() if tid not in criteria_by_ticket}
+    findings = bong_tracker.requirement_check(visible, criteria_by_ticket, {t["id"] for t in tickets} | set(merged),
+                                              carried=carried, unknown_is_warning=owners_exist)
+    format_plan = bong_tracker.is_format_plan(visible)  # Plans with a format line keep their requirement findings as warnings.
+    for finding in findings:
+        # Lint cannot tell an unchanged ticket from an edited one, so a merged ticket's finding is a warning: accept decides.
+        if finding.get("severity") == "warning" or format_plan or bong_tracker.carried_finding(finding, merged):
+            message = finding["message"]
+            if bong_tracker.carried_finding(finding, merged):
+                message += (f". Ticket {finding['ticket']} is merged earlier, so accept carries it over when it is unchanged "
+                            "and decides then.")
+            warnings.append({"ticket": finding["ticket"], "line": None, "code": finding["code"], "message": message})
+            continue
+        errors.append({"code": finding["code"].upper().replace("-", "_"), "ticket": finding["ticket"], "line": None,
+                       "message": finding["message"], "fix": f"Edit {resolved.name} to resolve.",
+                       "reference_section": "plan-format.md#requirements"})
+    warnings.extend({"ticket": None, "line": None, "code": "traceability", "message": message}
+                    for message in bong_tracker.requirement_warnings(visible, current_sources))
+    warnings.extend({"ticket": None, "line": miss["line"], "code": "requirement-near-miss", "message": miss["message"]}
+                    for miss in bong_tracker.requirement_near_misses(text))
+    warnings.extend({"line": None, **w} for w in scope_warnings(contents_by_ticket,
+                                                                bool(policy and "regression" in policy["checks"])))
     # Validate design contracts and Design: bindings.
-    sources_sec = bong_tracker._section(text, "Sources")
-    current_sources = {
-        m.group(1).strip("` "): root / m.group(1).strip("` ")
-        for m in re.finditer(r"(?mi)^\s*-\s*(.+?)\s*\|\s*current\s*$", sources_sec)
-    }
     intent_map = {t["id"]: {"content": c} for t, c in zip(tickets, parsed_contents)} if len(tickets) == len(parsed_contents) else {}
     if intent_map:
         _, _, d_problems = bong_design.validate_plan_designs(root, head, current_sources, intent_map)
