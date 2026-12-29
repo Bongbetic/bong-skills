@@ -242,7 +242,7 @@ class AdvancePauseTests(BuildFixture):
         self.ok("green", "1-T1")
         brief = self.ok("review", "1-T1")
         path = self.top / "advance-pass.json"
-        path.write_text(json.dumps({"commit": brief["commit"], "verdict": "pass", "findings": []}))
+        path.write_text(json.dumps({"commit": brief["commit"], "verdict": "pass", "findings": [], "criteria": {"AC-1": "checked by the test"}}))
         return self.ok("review", "1-T1", "--result", str(path), "--advance")
 
     def _attempts(self, ticket: str) -> list:
@@ -271,7 +271,7 @@ class AdvancePauseTests(BuildFixture):
         self.ok("green", "1-T1")
         brief = self.ok("review", "1-T1")
         path = self.top / "advance-last.json"
-        path.write_text(json.dumps({"commit": brief["commit"], "verdict": "pass", "findings": []}))
+        path.write_text(json.dumps({"commit": brief["commit"], "verdict": "pass", "findings": [], "criteria": {"AC-1": "checked by the test"}}))
         out = self.ok("review", "1-T1", "--result", str(path), "--advance")
         self.assertEqual(out["advanced"], ["review", "merge", "finish"])
         self.assertNotIn("session_hint", out)

@@ -644,10 +644,26 @@ SOURCE_KINDS = ("current", "superseded", "ignored")
 SOURCE_WHEN_TOKENS = ("security", "data", "api", "money", "refactor", "planning")
 _SOURCE_LINE_RE = re.compile(r"-\s*(.+?)\s*\|\s*(current|superseded|ignored)\s*(?:\|\s*when:\s*(.*?)\s*)?", re.I)
 _HEADING_LINE_RE = re.compile(r"^(#{1,6})\s+(.+)$")
-REQUIREMENT_RE = re.compile(r"- Requirement (REQ-[0-9]+): (.+?) \| (?:Tickets: (.+?)|Deferred: (.+?))")
-REQUIREMENT_START_RE = re.compile(r"- Requirement REQ-[0-9]+(?!\w)")  # A row: enforced only when it starts a line like this.
-_NEAR_MISS_RE = re.compile(r"(?i)^\s*(?:[-*+]\s+)?requirement\s+REQ-[0-9]+\s*:")
-REQ_ID_RE = re.compile(r"\bREQ-[0-9]+\b")
+# A requirement ID: an uppercase-led token whose last dash part is a number, optionally dotted (REQ-1, FR-12, NFR-2.1,
+# REQ-FUN-001, US-3). Prefixes that look alike but name standards or criteria are never requirements (AC-n is a criterion).
+NON_REQ_PREFIXES = ("AC", "ADR", "AES", "BCP", "COVID", "CVE", "CWE", "ECMA", "GPT", "HTTP", "HTTPS", "IEEE", "IPV", "ISO",
+                    "ITU", "MP", "NIST", "PCI", "PEP", "PHASE", "PKCS", "RFC", "RSA", "SHA", "SOC", "SSL", "STEP", "TLS",
+                    "UTF", "UUID", "W3C", "WCAG")
+REQ_ID = rf"(?!(?:{'|'.join(NON_REQ_PREFIXES)})-)[A-Z][A-Z0-9]*(?:-[A-Z][A-Z0-9]*)*-[0-9]+(?:\.[0-9]+)*"
+ID_TOKEN_RE = re.compile(rf"(?<![A-Za-z0-9_.-])({REQ_ID})(?![A-Za-z0-9_-])(?!\.[0-9])")  # Whole tokens only: FR-1 is not FR-12.
+REQUIREMENT_RE = re.compile(rf"- Requirement ({REQ_ID}): (.+?) \| (?:Tickets: (.+?)|Deferred: (.+?))")
+REQUIREMENT_START_RE = re.compile(rf"- Requirement {REQ_ID}(?![A-Za-z0-9_])")  # A row: enforced only when it starts a line like this.
+DEFERRED_START = "- Requirements deferred:"  # One row defers many IDs: unindented, above the first ticket.
+DEFERRED_ROW_RE = re.compile(r"- Requirements deferred: (.+?) \| (.+)")
+MAX_DEFERRED_IDS = 500
+_NEAR_MISS_RE = re.compile(rf"(?i)^\s*(?:[-*+]\s+)?requirement\s+{REQ_ID}\s*:")
+# An ID that leads a heading, a list item or the first cell of a table row (after bold, code or brackets).
+# Several IDs may lead one item: `- REQ-1, REQ-2: both`. The list is captured whole, then split into IDs.
+_ID_LIST = rf"{REQ_ID}(?:(?:\*\*|`|_)*\s*(?:,|/|&|and)\s*(?:\*\*|`|\[|_)*{REQ_ID})*"
+_ITEM_LEAD_RE = re.compile(rf"^\s*(?:[-*+]\s+(?:\[[ xX]\]\s+)?|\d+[.)]\s+)(?:\*\*|`|\[|_)*({_ID_LIST})(?![A-Za-z0-9_-])")
+# A plain line counts only when its leading ID is followed by a colon or a dash: 'FR-1: text', '**FR-1** - text'.
+_PLAIN_LEAD_RE = re.compile(rf"^\s*(?:\*\*|`|_)*({_ID_LIST})(?![A-Za-z0-9_-])(?=(?:\*\*|`|_)*\s*(?:[:\u2013\u2014]|-(?:\s|$)))")
+_HEADING_RE = re.compile(r"^\s*#{1,6}\s")
 
 
 def parse_sources(section: str) -> dict[str, Any]:
@@ -756,8 +772,133 @@ def plan_visible(text: str) -> str:
     return "\n".join(masked[:first])
 
 
-def _mentions(text: str) -> set[str]:
-    return set(REQ_ID_RE.findall(text))
+def id_mentions(text: str) -> set[str]:
+    """Every requirement-style ID in text, as whole tokens."""
+    return {m.group(1) for m in ID_TOKEN_RE.finditer(text)}
+
+
+def declared_ids(visible: str) -> set[str]:
+    """The IDs of the requirement rows (mapped or deferred), including those named by deferral rows."""
+    rows = {m.group(1) for line in visible.splitlines() if REQUIREMENT_START_RE.match(line)
+            and (m := REQUIREMENT_RE.fullmatch(line.strip()))}
+    return rows | set(deferred_rows(visible)[0])
+
+
+def _has_rows(visible: str) -> bool:
+    """Whether the plan opts into traceability: a requirement row or a deferral row."""
+    return any(REQUIREMENT_START_RE.match(line) or line.startswith(DEFERRED_START) for line in visible.splitlines())
+
+
+def _expand_item(item: str) -> tuple[list[str], str | None]:
+    """One comma-separated item of a deferral row: (IDs, problem). A range is FR-9..FR-40: one prefix and plain numbers
+    (zero-padded numbers need equal widths), start not after end, and at most MAX_DEFERRED_IDS IDs."""
+    if ".." not in item:
+        return ([item], None) if re.fullmatch(REQ_ID, item) else ([], f"'{item}' is not a requirement ID")
+    a, _, b = item.partition("..")
+    pa, _, na = a.rpartition("-")
+    pb, _, nb = b.rpartition("-")
+    if not (re.fullmatch(REQ_ID, a) and re.fullmatch(REQ_ID, b) and pa == pb and na.isdigit() and nb.isdigit()):
+        return [], f"'{item}' is not a range like FR-9..FR-40 (one prefix, plain numbers)"
+    padded = na.startswith("0") or nb.startswith("0")
+    if padded and len(na) != len(nb):
+        return [], f"'{item}' is a zero-padded range whose ends differ in width"
+    start, end = int(na), int(nb)
+    if end < start:
+        return [], f"'{item}' runs backwards"
+    if end - start + 1 > MAX_DEFERRED_IDS:
+        return [], f"'{item}' names more than {MAX_DEFERRED_IDS} IDs"
+    width = len(na) if padded else 0
+    return [f"{pa}-{n:0{width}d}" if width else f"{pa}-{n}" for n in range(start, end + 1)], None
+
+
+def deferred_rows(visible: str) -> tuple[dict[str, str], list[str]]:
+    """IDs that '- Requirements deferred: <IDs> | <reason>' rows defer, as {ID: reason}, and the problems found."""
+    out: dict[str, str] = {}
+    problems: list[str] = []
+    for line in visible.splitlines():
+        if not line.startswith(DEFERRED_START):
+            continue
+        m = DEFERRED_ROW_RE.fullmatch(line.strip())
+        if m is None:
+            problems.append(f"Malformed deferral row: {line.strip()}. Write '- Requirements deferred: FR-6, FR-9..FR-40 "
+                            "| <reason>'.")
+            continue
+        reason = m.group(2).strip()
+        for item in (part.strip() for part in m.group(1).split(",")):
+            ids, problem = _expand_item(item)
+            if problem:
+                problems.append(f"Deferral row: {problem}.")
+                continue
+            for rid in ids:
+                if rid in out:
+                    problems.append(f"{rid} is deferred more than once.")
+                out[rid] = reason
+    if len(out) > MAX_DEFERRED_IDS:
+        problems.append(f"Deferral rows name {len(out)} IDs; the limit is {MAX_DEFERRED_IDS} per plan.")
+    return out, problems
+
+
+def compact_ids(ids) -> str:
+    """Short form of requirement IDs for messages and outputs: runs of three or more consecutive numbers under one
+    prefix become a range (FR-9..FR-40); other IDs stay as listed, in order."""
+    groups: dict[str, set[tuple[int, str]]] = {}
+    loose: list[str] = []
+    for rid in dict.fromkeys(ids):
+        prefix, _, number = rid.rpartition("-")
+        if prefix and number.isdigit():
+            groups.setdefault(prefix, set()).add((int(number), number))
+        else:
+            loose.append(rid)
+    parts: list[str] = []
+    for prefix, pairs in groups.items():
+        runs: list[list[tuple[int, str]]] = []
+        for pair in sorted(pairs):
+            if runs and pair[0] == runs[-1][-1][0] + 1:
+                runs[-1].append(pair)
+            else:
+                runs.append([pair])
+        for run in runs:
+            if len(run) >= 3:
+                parts.append(f"{prefix}-{run[0][1]}..{prefix}-{run[-1][1]}")
+            else:
+                parts.extend(f"{prefix}-{text}" for _, text in run)
+    return ", ".join([*parts, *loose])
+
+
+def _mentions(text: str, declared=()) -> set[str]:
+    """IDs a criterion names for traceability: every REQ-<n>, and other IDs only when a requirement row declares them."""
+    return {t for t in id_mentions(text) if re.fullmatch(r"REQ-[0-9]+", t) or t in declared}
+
+
+def criterion_mentions(c: dict[str, Any], declared=()) -> set[str]:
+    """IDs a criterion names for traceability: the mentions in its text, and its link when that is a declared requirement."""
+    link = c.get("requirement")
+    return _mentions(c["text"], declared) | ({link} if link in declared else set())
+
+
+def plan_full_tests(text: str) -> list[str]:
+    """The `Full tests:` values in a plan's header (before its first ticket), read like its Checks: lines."""
+    top = re.split(r"(?m)^#+\s*Tickets\s*$", text)[0]
+    return [m.group(1).strip().strip("`") for m in re.finditer(r"(?mi)^Full tests:\s*(\S.*?)\s*$", top)]
+
+
+FULL_NONE_RE = re.compile(r"(?i)none\s*\|\s*(\S.*)")
+
+
+def plan_full_tests_command(text: str) -> list[str]:
+    """The plan's Full tests: commands: its values, except `none | <reason>`, which runs nothing."""
+    return [v for v in plan_full_tests(text) if not FULL_NONE_RE.fullmatch(v)]
+
+
+def plan_full_tests_none(text: str) -> list[str]:
+    """The reasons of `Full tests: none | <reason>` lines: the user approved a plan that runs no full suite."""
+    return [m.group(1).strip() for v in plan_full_tests(text) if (m := FULL_NONE_RE.fullmatch(v))]
+
+
+def plan_full_tests_now(text: str) -> list[str]:
+    """The `Full tests now:` values in a plan's header: the user approved a plan that starts on a failing suite."""
+    top = re.split(r"(?m)^#+\s*Tickets\s*$", text)[0]
+    return [m.group(1).strip() for m in re.finditer(r"(?mi)^Full tests now:[ \t]*(.*?)[ \t]*$", top)]
 
 
 def is_format_plan(visible: str) -> bool:
@@ -786,9 +927,10 @@ def requirement_check(visible: str, criteria: dict[str, list[dict[str, str]]], k
     carried: ticket ID -> saved criteria of tickets merged under an earlier revision and not listed again.
     known: every ticket ID that exists, listed here or merged earlier.
     """
-    if not any(REQUIREMENT_START_RE.match(line) for line in visible.splitlines()):
+    if not _has_rows(visible):
         return []
     carried = carried or {}
+    declared = declared_ids(visible)
     findings: list[dict[str, Any]] = []
 
     def add(ticket_id: str | None, code: str, message: str, severity: str = "error") -> None:
@@ -823,13 +965,20 @@ def requirement_check(visible: str, criteria: dict[str, list[dict[str, str]]], k
                     ", but an accepted plan may own it, so accept decides" if unknown_is_warning else ""),
                     "warning" if unknown_is_warning else "error")
             mapped.setdefault(tid, set()).add(req)
+    deferred, problems = deferred_rows(visible)
+    for problem in problems:
+        add(None, "traceability-deferred", problem)
+    if any(_plan_placeholder(reason) for reason in set(deferred.values())):
+        add(None, "traceability-deferred", "A deferral row has no reason after '|'.")
+    for rid in sorted(set(deferred) & seen):
+        add(None, "traceability-id", f"{rid} is named by a requirement row and by a deferral row; keep one.")
     for tid, reqs in sorted(mapped.items()):
         listed = tid in criteria
         if not listed and tid not in carried:
             continue  # Merged under an earlier revision with nothing saved to compare.
-        texts = [c["text"] for c in (criteria[tid] if listed else carried[tid])]
+        saved = criteria[tid] if listed else carried[tid]
         for req in sorted(reqs):
-            if not any(req in _mentions(t) for t in texts):
+            if not any(req in criterion_mentions(c, declared) for c in saved):
                 if listed:
                     add(tid, "traceability-criterion", f"{tid} is mapped to {req}, but no acceptance criterion of {tid} mentions {req}")
                 else:
@@ -837,7 +986,11 @@ def requirement_check(visible: str, criteria: dict[str, list[dict[str, str]]], k
                         "so the final review cannot confirm it", "warning")
     for tid, items in criteria.items():
         for c in items:
-            for req in sorted(_mentions(c["text"]) - mapped.get(tid, set())):
+            link = c.get("requirement")
+            if link and re.fullmatch(REQ_ID, link) and link not in declared:  # Like a REQ-<n> mention: it needs its own row.
+                add(tid, "traceability-reference", f"{c['id']} is linked to {link}, which has no requirement row; add "
+                    f"'- Requirement {link}: <text> | Tickets: {tid}' or remove the link")
+            for req in sorted(criterion_mentions(c, declared) - mapped.get(tid, set())):
                 add(tid, "traceability-reference", f"{c['id']} mentions {req}, which is not mapped to {tid}")
     return findings
 
@@ -859,44 +1012,127 @@ def requirement_near_misses(text: str) -> list[dict[str, Any]]:
 
 
 def requirement_table(visible: str, criteria: dict[str, list[dict[str, str]]]) -> list[dict[str, Any]]:
-    """The valid requirement rows, for the final review: {'id', 'tickets': {ticket: [criterion IDs]}, 'deferred'}."""
+    """The valid requirement rows, for the final review: {'id', 'text', 'tickets': {ticket: [criterion IDs]}, 'deferred'}."""
     out: list[dict[str, Any]] = []
+    declared = declared_ids(visible)
     for line in visible.splitlines():
         m = REQUIREMENT_RE.fullmatch(line.strip()) if REQUIREMENT_START_RE.match(line) else None
         if m is None:
             continue
         if m.group(4) is not None:
-            out.append({"id": m.group(1), "tickets": {}, "deferred": m.group(4).strip()})
+            out.append({"id": m.group(1), "text": m.group(2).strip(), "tickets": {}, "deferred": m.group(4).strip()})
             continue
         tickets = {}
         for tid in (t.strip() for t in m.group(3).split(",")):
             if tid:
-                tickets[tid] = [c["id"] for c in criteria.get(tid, []) if m.group(1) in _mentions(c["text"])]
-        out.append({"id": m.group(1), "tickets": tickets, "deferred": None})
+                tickets[tid] = [c["id"] for c in criteria.get(tid, []) if m.group(1) in criterion_mentions(c, declared)]
+        out.append({"id": m.group(1), "text": m.group(2).strip(), "tickets": tickets, "deferred": None})
+    out.extend({"id": rid, "tickets": {}, "deferred": reason} for rid, reason in deferred_rows(visible)[0].items())
     return out
 
 
-def requirement_warnings(visible: str, sources: dict[str, Path]) -> list[str]:
-    """Warnings, never errors: requirement IDs in headings of current sources that the plan neither maps nor defers."""
+def _ids_of(text: str) -> list[str]:
+    return ID_TOKEN_RE.findall(text)
+
+
+def source_line_ids(line: str) -> list[str]:
+    """Requirement IDs a source line makes requirements: any ID in a heading; the leading IDs of a list item, checkbox
+    item or table row (every table cell that starts with one); a plain line whose leading ID is followed by a colon or
+    a dash."""
+    if _HEADING_RE.match(line):
+        return _ids_of(line)
+    if line.lstrip().startswith("|"):
+        found: list[str] = []
+        for cell in line.strip().strip("|").split("|"):
+            m = re.match(rf"\s*(?:\*\*|`|\[|_)*({_ID_LIST})(?![A-Za-z0-9_-])", cell)  # Every cell that starts with IDs.
+            if m:
+                found += _ids_of(m.group(1))
+        return found
+    item = _ITEM_LEAD_RE.match(line)  # A list item, checkbox item or numbered item: the marker is required.
+    if item:
+        return _ids_of(item.group(1))
+    plain = _PLAIN_LEAD_RE.match(line)
+    return _ids_of(plain.group(1)) if plain else []
+
+
+REQUIREMENT_LINE_MAX = 300  # Characters of a source's wording shown for one requirement in a brief.
+
+
+def requirement_excerpts(docs: dict[str, list[str]], ids: Sequence[str],
+                         skip: dict[str, list[tuple[int, int]]] | None = None) -> dict[str, tuple[str, int, str]]:
+    """The best place each ID is named by a source line (see source_line_ids): {ID: (path, line, wording)}. A heading or
+    a list item beats a plain line, and a plain line beats a table cell; among equals the first path and line win. The
+    wording is that line with up to two lines after it, stopping at a blank line, a heading, a new list item or a line
+    that names a requirement. After a heading, blank lines are skipped first. Cut to REQUIREMENT_LINE_MAX characters.
+    Lines in a skip range (path -> [(first, last)]) are ignored, because their text is already inlined."""
+    skip = skip or {}
+    wanted, best = set(ids), {}
+    for path in sorted(docs):
+        raw = docs[path]
+        for i, line in enumerate(_masked_lines(raw), 1):
+            if any(first <= i <= last for first, last in skip.get(path, [])):
+                continue
+            hits = [rid for rid in source_line_ids(line) if rid in wanted]
+            if not hits:
+                continue
+            rank = 0 if (_HEADING_RE.match(line) or _ITEM_LEAD_RE.match(line)) else 2 if line.lstrip().startswith("|") else 1
+            start = i  # raw[start] is the line after the match (0-based).
+            if _HEADING_RE.match(line):
+                while start < len(raw) and not raw[start].strip():
+                    start += 1
+            parts = [raw[i - 1].strip()]
+            for j in range(start, min(start + 2, len(raw))):
+                if (not raw[j].strip() or _HEADING_RE.match(raw[j]) or _ITEM_LEAD_RE.match(raw[j])
+                        or source_line_ids(raw[j])):
+                    break
+                parts.append(raw[j].strip())
+            wording = " ".join(parts)[:REQUIREMENT_LINE_MAX]
+            for rid in hits:
+                if rid not in best or rank < best[rid][0]:
+                    best[rid] = (rank, path, i, wording)
+    return {rid: (path, i, wording) for rid, (_, path, i, wording) in best.items()}
+
+
+def source_ids(sources: dict[str, Path]) -> dict[str, str]:
+    """Requirement IDs a current source makes requirements (see source_line_ids), outside code: {ID: path}."""
     where: dict[str, str] = {}
     for path, full in sorted(sources.items()):
-        if full.is_file():
-            _, heads = markdown_headings(full.read_text(encoding="utf-8", errors="replace"))
-            for _, _, title in heads:
-                for req in REQ_ID_RE.findall(title):
-                    where.setdefault(req, path)
+        if not full.is_file():
+            continue
+        for line in _masked_lines(full.read_text(encoding="utf-8", errors="replace").splitlines()):
+            for rid in source_line_ids(line):
+                where.setdefault(rid, path)
+    return where
+
+
+def _listed(ids: list[str], limit: int = 12) -> str:
+    """A short list for a message: the first IDs, then how many more there are."""
+    return ", ".join(ids[:limit]) + (f" and {len(ids) - limit} more" if len(ids) > limit else "")
+
+
+def unmapped_source_ids(visible: str, sources: dict[str, Path]) -> list[str]:
+    """IDs in the current sources that no requirement row of the plan maps or defers, sorted."""
+    rows = declared_ids(visible)
+    return sorted(req for req in source_ids(sources) if req not in rows)
+
+
+def requirement_warnings(visible: str, sources: dict[str, Path]) -> list[str]:
+    """Warnings, never errors: requirement IDs in current sources that the plan neither maps nor defers."""
+    where = source_ids(sources)
     if not where:
         return []
-    if not any(REQUIREMENT_START_RE.match(line) for line in visible.splitlines()):
-        return [f"Requirement traceability is not checked: {', '.join(sorted(where))} appear in headings of current sources "
-                "(" + ", ".join(sorted(set(where.values()))) + "), but this plan has no requirement rows. Add one row per "
-                "requirement: '- Requirement REQ-<n>: <text> | Tickets: T1' or '- Requirement REQ-<n>: <text> | Deferred: <reason>'."]
-    rows = {m.group(1) for line in visible.splitlines()
-            if REQUIREMENT_START_RE.match(line) and (m := REQUIREMENT_RE.fullmatch(line.strip()))}
-    missing = sorted(req for req in where if req not in rows)
+    if not _has_rows(visible):
+        first = sorted(where)[0]
+        return [f"Requirement traceability is not checked: {_listed(sorted(where))} appear in current sources "
+                f"({_listed(sorted(set(where.values())))}), but this plan has no requirement rows. Add one row per "
+                f"requirement, for example '- Requirement {first}: <text> | Tickets: T1' or "
+                f"'- Requirement {first}: <text> | Deferred: <reason>'."]
+    missing = unmapped_source_ids(visible, sources)
     if missing:
-        return [f"{', '.join(missing)} appear in current sources, but this plan neither maps nor defers "
-                f"{'it' if len(missing) == 1 else 'them'}: add a '- Requirement' row with '| Tickets: ...' or '| Deferred: <reason>'."]
+        ids = compact_ids(missing)
+        return [f"{ids} appear in current sources, but this plan neither maps nor defers "
+                f"{'it' if len(missing) == 1 else 'them'}. Map each with a '- Requirement' row ('| Tickets: T1'), or defer "
+                f"the work for later phases in one row: '- Requirements deferred: {ids} | <reason>'."]
     return []
 
 
@@ -1023,6 +1259,14 @@ def lint_plan(source: Path | str, strict: bool = False) -> dict[str, Any]:
 
     duplicates = _duplicate_id_errors(tickets)
     errors.extend(duplicates)
+    full_now, full = plan_full_tests_now(text), plan_full_tests(text)
+    if full_now and full:  # Every try of such a ticket would fail on the old failures the whole suite still has.
+        for t in tickets:
+            if t["verification"].strip() == full[0].strip():
+                errors.append(_finding(t["id"], None, "full-tests-now-verification",
+                                       f"Ticket {t['id']} has the whole suite as its Verification, so with Full tests now: "
+                                       "failing every try fails on the old failures. Give it a narrower Verification command "
+                                       "for its own tests."))
     ids = {t["id"] for t in tickets}
     for ticket in tickets:
         errors.extend(_ticket_errors(ticket, ids))

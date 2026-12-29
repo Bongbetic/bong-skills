@@ -213,13 +213,15 @@ class RequirementTests(unittest.TestCase):
         self.assertIn("REQ-9", warnings[0])
         none = bong_tracker.requirement_warnings("# Plan\nNo rows.\n", sources)
         self.assertIn("Requirement traceability is not checked", none[0])
-        self.assertIn("- Requirement REQ-<n>: <text> | Tickets:", none[0])
+        self.assertIn("- Requirement REQ-1: <text> | Tickets:", none[0])  # The first real ID the sources name.
+        self.assertIn("- Requirement REQ-1: <text> | Deferred:", none[0])
+        self.assertNotIn("REQ-<n>", none[0])
 
     def test_requirement_table_lists_criteria_for_the_final_review(self) -> None:
         table = bong_tracker.requirement_table(self.VISIBLE + "- Requirement REQ-2: later | Deferred: not now\n",
                                                {"T1": [{"id": "AC-1", "text": "REQ-1 holds"}]})
-        self.assertEqual(table, [{"id": "REQ-1", "tickets": {"T1": ["AC-1"]}, "deferred": None},
-                                 {"id": "REQ-2", "tickets": {}, "deferred": "not now"}])
+        self.assertEqual(table, [{"id": "REQ-1", "text": "sub works", "tickets": {"T1": ["AC-1"]}, "deferred": None},
+                                 {"id": "REQ-2", "text": "later", "tickets": {}, "deferred": "not now"}])
         self.assertEqual(bong_build.requirement_lines({"requirements": table}).splitlines()[1],
                          "- REQ-1 -> T1: AC-1")
 
@@ -358,7 +360,8 @@ class HarnessTests(unittest.TestCase):
         path = self.plan_file("warn.md", text)
         preview = self.c.run_cmd("accept", str(path))
         joined = " ".join(preview.get("warnings", []))
-        self.assertIn("breaks elsewhere may go unnoticed", joined)
+        self.assertIn("no `Full tests:` line", joined)  # One warning for the cause, not narrow-verification too.
+        self.assertNotIn("breaks elsewhere may go unnoticed", joined)
         self.assertIn("split it into one screen", joined)
 
     def test_green_reports_what_the_regression_label_covers(self) -> None:
@@ -383,7 +386,8 @@ class HarnessTests(unittest.TestCase):
         self.c.ok("green", "1-T1")
         brief = self.c.ok("review", "1-T1")
         path = self.c.top / "advance-pass.json"
-        path.write_text(json.dumps({"commit": brief["commit"], "verdict": "pass", "findings": []}))
+        path.write_text(json.dumps({"commit": brief["commit"], "verdict": "pass", "findings": [],
+                                    "criteria": {"AC-1": "checked by the test"}}))
         out = self.c.ok("review", "1-T1", "--result", str(path), "--advance", "--compact")
         # Pause: the merge is advanced, but T2 is not begun in this chat. `next` names its begin; the hint says resume.
         self.assertEqual(out["advanced"], ["review", "merge"])
@@ -722,7 +726,7 @@ class RequirementRevisionTests(CaseTests):
         self.c.build(f"{spec}-T2", {"tests/test_mul.py": tb.MUL_TEST}, {"src/calc.py": tb.GOOD + tb.MUL})
         self.assertIn("- REQ-1 -> T1: merged earlier, no criterion names it; T2: AC-2", self.c.ok("finish", spec)["brief"])
 
-    def test_the_final_brief_lists_only_the_sources_that_matched_and_the_requirements(self) -> None:
+    def test_the_final_brief_lists_every_source_and_the_requirements(self) -> None:
         for name in ("plain", "sec", "plan"):
             self.c.commit_doc(f"docs/{name}.md", f"# {name}\n## Add\nx\n")
         sources = "- docs/plain.md | current\n- docs/sec.md | current | when: security\n- docs/plan.md | current | when: planning"
@@ -735,8 +739,8 @@ class RequirementRevisionTests(CaseTests):
         brief = self.c.ok("finish", "1")["brief"]
         line = next(item for item in brief.splitlines() if "current documents" in item)
         self.assertIn("docs/plain.md", line)
-        self.assertNotIn("docs/sec.md", line)
-        self.assertNotIn("docs/plan.md", line)
+        self.assertIn("docs/sec.md", line)  # The final reviewer gets every current source, conditional or not.
+        self.assertIn("docs/plan.md", line)
         self.assertIn("- REQ-1 -> T1: AC-1; T2: AC-2", brief)
 
 
@@ -837,7 +841,8 @@ class ResumeAndAdvanceTests(CaseTests):
         self.c.ok("green", "1-T1")
         brief = self.c.ok("review", "1-T1")
         path = self.c.top / "single-pass.json"
-        path.write_text(json.dumps({"commit": brief["commit"], "verdict": "pass", "findings": []}))
+        path.write_text(json.dumps({"commit": brief["commit"], "verdict": "pass", "findings": [],
+                                    "criteria": {"AC-1": "checked by the test"}}))
         return self.c.ok("review", "1-T1", "--result", str(path), "--advance", "--compact")
 
     def test_a_single_ticket_advance_that_passes_the_plan_drops_the_hint(self) -> None:
@@ -849,7 +854,8 @@ class ResumeAndAdvanceTests(CaseTests):
         self.c.ok("green", "1-T1")
         brief = self.c.ok("review", "1-T1")
         path = self.c.top / "single-merge.json"
-        path.write_text(json.dumps({"commit": brief["commit"], "verdict": "pass", "findings": []}))
+        path.write_text(json.dumps({"commit": brief["commit"], "verdict": "pass", "findings": [],
+                                    "criteria": {"AC-1": "checked by the test"}}))
         out = self.c.ok("review", "1-T1", "--result", str(path), "--advance", "--compact")
         self.assertIn("finish", out["advanced"])
         self.assertEqual(self.c.state()["plans"]["1"]["finish"]["stage"], "delivered", out)
@@ -887,7 +893,9 @@ class ResumeAndAdvanceTests(CaseTests):
                                                     sources="- docs/x.md | current | when: sec"))
         lint = self.lint(path)
         self.assertIn("SOURCES_WHEN", [e["code"] for e in lint["errors"]], lint)
-        self.assertIn("narrow-verification", [w["code"] for w in lint["warnings"]], lint)
+        codes = [w["code"] for w in lint["warnings"]]
+        self.assertIn("full-tests-missing", codes, lint)  # Replaces narrow-verification for the same cause.
+        self.assertNotIn("narrow-verification", codes, lint)
 
 
 class GreenScopeTests(CaseTests):

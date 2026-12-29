@@ -180,7 +180,8 @@ def fixture(scenario, compact, count):
             rev = case.ok("review", "1-T1")
             ans = Path(case.top) / "ui-pass.json"
             ans.write_text(json.dumps({"commit": rev["commit"], "verdict": "pass", "findings": [],
-                                       "design": {"loans": "ok"}, "visual_verification": "not_performed"}))
+                                       "criteria": {"AC-1": "checked by the measurement fixture"}, "design": {"loans": "ok"},
+                                       "visual_verification": "not_performed"}))
             case.ok("review", "1-T1", "--result", str(ans))
             case.ok("merge", "1-T1")
         elif scenario == "stall_recovery":

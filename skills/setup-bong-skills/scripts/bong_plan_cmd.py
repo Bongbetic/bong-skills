@@ -1,11 +1,13 @@
 """Plan scaffolding (`plan new`), fast linting (`plan lint`), and L2/L3 safety-floor checks."""
 from __future__ import annotations
 
+import fnmatch
 import json
 import posixpath
 import re
 import shutil
 import shlex
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -85,8 +87,27 @@ def detect_stack(root: Path) -> dict[str, str]:
     }
 
 
+PLANNING_DOC_PATTERNS = ("*srs*", "*prd*", "*spec*", "*requirements*")  # Names of tracked docs a new plan may cite.
+SOURCES_PLACEHOLDER = "- <path to the requirements document> | current"
+
+
+def planning_sources(root: Path) -> list[str]:
+    """Sources lines for a new plan: docs/context.md only if it exists, else up to 5 tracked docs/ files whose names look
+    like requirements, else a placeholder that lint reports until the user names the document."""
+    if (root / "docs" / "context.md").is_file():
+        return ["- docs/context.md | current"]
+    try:
+        tracked = subprocess.run(["git", "-C", str(root), "ls-files", "docs"], capture_output=True, text=True,
+                                 check=False).stdout.splitlines()  # One path per line: a name may hold spaces.
+    except OSError:  # No git: nothing is tracked.
+        tracked = []
+    found = [path for path in sorted(tracked) if path.count("/") == 1
+             and any(fnmatch.fnmatch(Path(path).name.lower(), pat) for pat in PLANNING_DOC_PATTERNS)]
+    return [f"- {path} | current" for path in found[:5]] or [SOURCES_PLACEHOLDER]
+
+
 def render_plan(stack: dict[str, str], title: str, lane: str = "L2", from_issue: str | None = None,
-                release_pipeline: bool = False, greenfield: bool = False) -> str:
+                release_pipeline: bool = False, greenfield: bool = False, sources: list[str] | None = None) -> str:
     """Render an L2 minimal, L3 full, or L3 greenfield bootstrap plan markdown scaffold."""
     if greenfield:
         lane = "L3"
@@ -99,6 +120,8 @@ def render_plan(stack: dict[str, str], title: str, lane: str = "L2", from_issue:
         header.append("<!-- Add a JUnit `Tests: <cmd> {report} {files}` line if you want Method: tdd for this stack -->")
     if stack.get("checks"):
         header.append(f"Checks: {stack['checks']}")
+    if stack.get("verification"):  # The whole suite: a regression gate for the plan and the check run after each ticket.
+        header.append(f"Full tests: {stack['verification']}")
     if header[-1] != "":
         header.append("")
     issue_note = f" (from issue #{from_issue.lstrip('#')})" if from_issue else ""
@@ -107,13 +130,12 @@ def render_plan(stack: dict[str, str], title: str, lane: str = "L2", from_issue:
         f"Describe the observable outcome{issue_note}.",
         "",
         "## Sources",
-        "- docs/context.md | current",
+        *(sources or [SOURCES_PLACEHOLDER]),
         "",
     ]
     if lane == "L3":
-        checks_cfg: dict[str, Any] = {
-            "regression": {"command": "python3 tools/readiness_report.py regression", "cases": {"core": ["AC-1"]}},
-        }
+        case_ids = ["AC-1", "AC-2"] if greenfield else ["AC-1"]  # Greenfield plans have one criterion per ticket.
+        checks_cfg: dict[str, Any] = {"regression": "full-tests"}  # The plan's Full tests: line is the gate.
         omit_cfg: dict[str, str] = {
             "integration": "Explain if N/A",
             "e2e": "Explain if N/A",
@@ -121,8 +143,8 @@ def render_plan(stack: dict[str, str], title: str, lane: str = "L2", from_issue:
             "performance": "Explain if N/A",
         }
         if release_pipeline:
-            checks_cfg["e2e"] = {"command": "python3 tools/readiness_report.py e2e", "cases": {"journey": ["AC-1"]}}
-            checks_cfg["security"] = {"command": "python3 tools/readiness_report.py security", "cases": {"controls": ["AC-1"]}}
+            checks_cfg["e2e"] = {"command": "python3 tools/readiness_report.py e2e", "cases": {"journey": case_ids}}
+            checks_cfg["security"] = {"command": "python3 tools/readiness_report.py security", "cases": {"controls": case_ids}}
             checks_cfg["release"] = {
                 "command": "python3 tools/package.py",
                 "artifact": "dist/artifact.tar",
@@ -241,8 +263,8 @@ def scaffold_plan(root: Path, target: Path, lane: str = "L2", from_issue: str | 
     stack = detect_stack(root)
     title = resolved.stem.replace("-", " ").replace("_", " ").capitalize()
     resolved.parent.mkdir(parents=True, exist_ok=True)
-    resolved.write_text(render_plan(stack, title, lane=lane, from_issue=from_issue,
-                                    release_pipeline=release_pipeline, greenfield=greenfield), encoding="utf-8")
+    resolved.write_text(render_plan(stack, title, lane=lane, from_issue=from_issue, release_pipeline=release_pipeline,
+                                    greenfield=greenfield, sources=planning_sources(root)), encoding="utf-8")
     return {"status": "ok", "plan": rel, "lane": lane, "greenfield": greenfield, "stack": stack,
             "release_pipeline": release_pipeline}
 
@@ -315,6 +337,9 @@ def enforce_lane_floor(root: Path, touches: list[str], lenses: list[str], readin
     return problems
 
 
+_FULL_SUITE_COMMANDS = (("npm", "test"), ("npm", "run", "test"), ("yarn", "test"), ("pnpm", "test"), ("cargo", "test"),
+                        ("mvn", "test"), ("gradle", "test"), ("./gradlew", "test"), ("go", "test", "./..."),
+                        ("make", "test"), ("tox",), ("nox",), ("rspec",), ("bundle", "exec", "rspec"))
 RUNNER_VALUE_OPTIONS = frozenset({"-k", "-m", "-p", "-c", "-o", "-n", "-r", "-s", "-t", "-W", "--rootdir",
                                   "--ignore", "--maxfail"})  # Options whose next word is a value, not a target.
 
@@ -389,7 +414,73 @@ def narrow_targets(content: dict[str, Any]) -> list[str]:
     return own
 
 
-def scope_warnings(contents: dict[str, dict[str, Any]], has_regression: bool) -> list[dict[str, Any]]:
+def is_full_suite(command: str) -> bool:
+    """True when a Verification command evidently runs the whole suite: a project's own test command, or a runner given no
+    test file or name. Anything less certain is not called full."""
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        return False
+    for pattern in _FULL_SUITE_COMMANDS:
+        if tuple(words[:len(pattern)]) == pattern and not [w for w in words[len(pattern):] if not w.startswith("-")]:
+            return True
+    targets = _runner_targets(command)
+    return targets is not None and (not targets or targets == [["discover"]])
+
+
+UNNUMBERED_SKIP_DOCS = ("docs/rules.md", "docs/design.md", "docs/context.md")
+ADR_PATH_RE = re.compile(r"(?i)(^|[/_-])adrs?([/._-]|$)")
+
+
+def unnumbered_source_warnings(sources: dict[str, Path], visible: str, tickets: int, risk: str | None) -> list[str]:
+    """A plan with several tickets, or standard or critical risk, that cites current sources with no requirement IDs and
+    no requirement rows: nothing checks their requirements, so a forgotten bullet passes silently. One message per plan."""
+    if not (tickets > 1 or risk in ("standard", "critical")) or bong_tracker._has_rows(visible):
+        return []
+    docs = {path: full for path, full in sources.items()
+            if path not in UNNUMBERED_SKIP_DOCS and "/plans/" not in f"/{path}" and not ADR_PATH_RE.search(path)}
+    if not docs or bong_tracker.source_ids(docs):
+        return []
+    return [f"The current sources ({', '.join(sorted(docs))}) name no numbered requirements, and this plan has no "
+            "requirement rows, so no requirement is checked. Number each requirement in the plan's rows, using the "
+            "source's own words, for example '- Requirement FR-1: <the source's wording> | Tickets: T1'."]
+
+
+def full_tests_warning(contents: dict[str, dict[str, Any]], has_full_line: bool, suggestion: str | None) -> list[dict[str, Any]]:
+    """One plan-level warning when code tickets have no Full tests: line and no Verification runs the whole suite."""
+    code = [c for c in contents.values() if c.get("method", "tdd") != "inspection"]
+    if has_full_line or not code or any(is_full_suite(c.get("verification", "")) for c in code):
+        return []
+    hint = (f" For this project, the suggested line is: Full tests: {suggestion}." if suggestion
+            else " Add a line such as: Full tests: <the command that runs every test>.")
+    return [{"ticket": None, "code": "full-tests-missing", "message": (
+        "The plan has code tickets but no `Full tests:` line, and no ticket's Verification runs the whole suite, so a "
+        "change can break existing tests unnoticed." + hint)}]
+
+
+def ticket_source_scope(contents: list[dict[str, Any]], lenses: list[str]) -> tuple[set[str], set[str]]:
+    """What the tickets can match a conditional Sources line with: (lens and refactor tags, documents they name)."""
+    tags = set(lenses) | ({"refactor"} if any(c.get("method") == "refactor" for c in contents) else set())
+    named = {bong_tracker.split_hint(h)[0] for c in contents
+             for h in bong_tracker.source_hints(c.get("sections", {}).get("source sections", ""))}
+    return tags, named
+
+
+def unmatched_source_warnings(source_when: dict[str, list[str]], tags: set[str], named: set[str]) -> list[str]:
+    """A conditional Sources line (when: <lens>) that no ticket's review lens, refactor method or Source sections name:
+    no worker or ticket reviewer would read it. planning-only lines are for the final review, so they never match."""
+    out = []
+    for path, when in source_when.items():
+        topics = set(when) - {"planning"}
+        if topics and not topics & tags and path not in named:
+            out.append(f"Sources line {path} is conditional (when: {', '.join(sorted(topics))}), but no ticket matches it, "
+                       "so no worker or ticket reviewer reads it. Add that review lens to a ticket's Review depth, name the "
+                       "source in a ticket's Source sections, or remove the when: part.")
+    return out
+
+
+def scope_warnings(contents: dict[str, dict[str, Any]], has_regression: bool,
+                   has_full_tests: bool = False) -> list[dict[str, Any]]:
     """Warnings, never errors, shared by accept and plan lint. contents: ticket ID -> canonical intent content.
 
     Returns {'ticket', 'code', 'message'} dicts: a code ticket whose Verification runs only its own test files while the
@@ -398,7 +489,7 @@ def scope_warnings(contents: dict[str, dict[str, Any]], has_regression: bool) ->
     out: list[dict[str, Any]] = []
     for ref, content in contents.items():
         own_tests = narrow_targets(content)
-        if content.get("method", "tdd") != "inspection" and own_tests and not has_regression:
+        if content.get("method", "tdd") != "inspection" and own_tests and not has_regression and not has_full_tests:
             out.append({"ticket": ref, "code": "narrow-verification", "message": (
                 f"Ticket {ref} verifies with its own test file ({', '.join(own_tests)}), so breaks elsewhere may go "
                 "unnoticed. Use the full suite as its Verification, or add a regression check to ## Readiness.")})
@@ -458,6 +549,12 @@ def lint_plan_fast(
     all_lenses: list[str] = []
     criteria_by_ticket: dict[str, list[dict[str, str]]] = {}
     contents_by_ticket: dict[str, dict[str, Any]] = {}
+    for path in current_sources:
+        if bong_tracker._plan_placeholder(path):  # The scaffold's placeholder: the user names the real document.
+            errors.append({"code": "SOURCES_PLACEHOLDER", "ticket": None, "line": None,
+                           "message": f"The Sources section still has the placeholder {path}. Replace it with the path of "
+                                      "the document that holds the requirements, or mark it ignored.",
+                           "fix": f"Edit {resolved.name} to resolve.", "reference_section": "plan-format.md#sources"})
     for line in sources_info["bad_sources"]:
         if "when:" in line.lower():
             errors.append({"code": "SOURCES_WHEN", "ticket": None, "line": None, "message": bong_tracker.bad_when_message(line),
@@ -534,20 +631,60 @@ def lint_plan_fast(
                     for message in bong_tracker.requirement_warnings(visible, current_sources))
     warnings.extend({"ticket": None, "line": miss["line"], "code": "requirement-near-miss", "message": miss["message"]}
                     for miss in bong_tracker.requirement_near_misses(text))
-    warnings.extend({"line": None, **w} for w in scope_warnings(contents_by_ticket,
-                                                                bool(policy and "regression" in policy["checks"])))
+    if bong_tracker.plan_full_tests_none(text) and (bong_tracker.plan_full_tests_now(text) or (
+            (policy or {}).get("checks") or {}).get("regression") == "full-tests"):
+        errors.append({"code": "FULL_TESTS_NONE", "ticket": None, "line": None,
+                       "message": "Full tests: none cannot be used with Full tests now: failing or with the regression "
+                                  "check full-tests.", "fix": f"Edit {resolved.name} to resolve.",
+                       "reference_section": "plan-format.md#tickets"})
+    has_full = bool(bong_tracker.plan_full_tests(text))
+    scope = scope_warnings(contents_by_ticket, bool(policy and "regression" in policy["checks"]), has_full)
+    missing_full = full_tests_warning(contents_by_ticket, has_full, detect_stack(root)["verification"] or None)
+    if missing_full:  # Same cause as narrow-verification, so the plan gets one warning, with the suggested line.
+        scope = [w for w in scope if w["code"] != "narrow-verification"]
+    warnings.extend({"line": None, **w} for w in scope)
+    if policy:  # With a readiness section the plan must decide on the full suite, so the missing line is an error.
+        errors.extend({"code": "FULL_TESTS_MISSING", "ticket": None, "line": None, "message": w["message"],
+                       "fix": f"Edit {resolved.name} to resolve.", "reference_section": "plan-format.md#tickets"}
+                      for w in missing_full)
+    else:
+        warnings.extend({"line": None, **w} for w in missing_full)
+    tags, named = ticket_source_scope(parsed_contents, all_lenses)
+    warnings.extend({"ticket": None, "line": None, "code": "unnumbered-sources", "message": message}
+                    for message in unnumbered_source_warnings(current_sources, visible, len(tickets),
+                                                              (policy or {}).get("risk")))
+    warnings.extend({"ticket": None, "line": None, "code": "source-unmatched", "message": message}
+                    for message in unmatched_source_warnings(sources_info["source_when"], tags, named))
     # Validate design contracts and Design: bindings.
     intent_map = {t["id"]: {"content": c} for t, c in zip(tickets, parsed_contents)} if len(tickets) == len(parsed_contents) else {}
     if intent_map:
         _, _, d_problems = bong_design.validate_plan_designs(root, head, current_sources, intent_map)
         for prob, fix, _ in d_problems:
             errors.append({"code": "DESIGN_CONTRACT", "ticket": None, "line": None, "message": prob, "fix": fix})
+    full_lines = bong_tracker.plan_full_tests(text)
+    if len(full_lines) > 1:
+        errors.append({"code": "FULL_TESTS_REPEATED", "ticket": None, "line": None,
+                       "message": "The plan header has more than one Full tests: line.",
+                       "fix": f"Keep one Full tests: line in {resolved.name}."})
+    now_lines = bong_tracker.plan_full_tests_now(text)
+    if now_lines and now_lines != ["failing"]:
+        errors.append({"code": "FULL_TESTS_NOW", "ticket": None, "line": None,
+                       "message": "The Full tests now line must read exactly `Full tests now: failing`.",
+                       "fix": f"Use that line or remove it in {resolved.name}."})
+    if now_lines and not full_lines:
+        errors.append({"code": "FULL_TESTS_NOW", "ticket": None, "line": None,
+                       "message": "Full tests now: failing needs a Full tests: line, so the suite that must pass at finish is named.",
+                       "fix": f"Add a Full tests: line in {resolved.name}."})
+    if not re.search(r"(?mi)^\s*(?:#{2,}\s*|\*\*)readiness(?:\*\*)?\s*:?\s*$", text) and parsed_contents:
+        warnings.append({"ticket": None, "line": None, "code": "readiness-missing", "message": (
+            "The plan has no ## Readiness section, so its risk and checks are not recorded. Add one; a single isolated "
+            "change can use risk: small.")})
     if check_env and head:
         # H7/§5.12: strictly read-only — NEVER execute Setup:. Report missing tools separately from invalid commands.
         setup_m = re.search(r"(?m)^Setup:\s*(\S.+)$", text)
         has_setup = bool(setup_m)
         for lineno, line in enumerate(text.splitlines(), 1):
-            m = re.match(r"^(?:-\s*)?(Setup|Checks|Tests|Verification):\s*(\S.+)$", line.strip())
+            m = re.match(r"^(?:-\s*)?(Setup|Checks|Tests|Verification|Full tests):\s*(\S.+)$", line.strip())
             if m:
                 kind, raw_cmd = m.group(1), m.group(2).strip().strip("`")
                 cmd = raw_cmd.replace("{report}", "r").replace("{files}", "f") if kind == "Tests" else raw_cmd

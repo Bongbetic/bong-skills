@@ -19,7 +19,14 @@ VERSION = 1
 _FIELD = re.compile(r"^\s*(?:-\s*)?(Parent|Blocked\s+by|Touches|Verification|Review\s+depth|Labels|Method|Design|Bootstrap|Contracts)\s*:\s*(.*?)\s*$", re.I)
 _ALLOWED_CONTRACTS = frozenset({"api", "db-schema", "db-migration", "openapi", "shared-types", "auth", "jobs", "config"})
 _HEADING = re.compile(r"^\s*(?:#{1,6}\s+(.+?)|\*\*([^*]+)\*\*)\s*$")
-_CRITERION = re.compile(r"^\s*-\s*\[[ xX]\]\s*([A-Za-z][A-Za-z0-9._-]*)(\s*\(keeps\))?\s*:\s*(\S.*)$")
+# A requirement reference in parentheses after the ID names the requirement the criterion serves. Never AC-n.
+_REQUIREMENT_REF = r"(?!AC-)[A-Z][A-Z0-9]*(?:-[A-Z][A-Z0-9]*)*-[0-9]+(?:\.[0-9]+)*"
+# One pattern for every accepted criterion form: '- [ ] AC-1: text', '- [ ] AC-1 (REQ-1): text', '(keeps)' before the colon.
+# Groups: 1 ID, 2 requirement, 3 keeps. mark_keeps and the parser both use it, so they cannot disagree.
+_CRITERION_HEAD = re.compile(rf"^\s*-\s*\[[ xX]\]\s*([A-Za-z][A-Za-z0-9._-]*)(?:\s*\(({_REQUIREMENT_REF})\))?(\s*\(keeps\))?\s*:")
+_CRITERION = re.compile(_CRITERION_HEAD.pattern + r"\s*(\S.*)$")
+_CRITERION_FORM = ("an acceptance condition must look like '- [ ] AC-1: text'. To name the requirement it serves, write "
+                   "'- [ ] AC-1 (REQ-1): text'. A condition that already holds is '- [ ] AC-1 (keeps): text'.")
 _CHECKBOX = re.compile(r"^\s*-\s*\[[ xX]\]")
 _FENCE = re.compile(r"^\s*(`{3,}|~{3,})")
 _EMPTY = {"none", "n/a", "-"}
@@ -63,6 +70,29 @@ def _visible_lines(text: str) -> list[tuple[str, bool]]:
     return out
 
 
+def mark_keeps(text: str, ident: str) -> str:
+    """Return the ticket markdown with criterion `ident` marked (keeps), keeping its other lines as they are.
+
+    Raises ValueError when the criterion is absent from the text or already keeps, so a caller never reports a change
+    that did not happen."""
+    lines, changed, kept_already = [], False, False
+    for line in text.split("\n"):
+        head = _CRITERION_HEAD.match(line)
+        if head and head.group(1) == ident and not changed and not kept_already:
+            if head.group(3):
+                kept_already = True
+            else:
+                colon = head.end() - 1  # The head ends at the colon.
+                line = line[:colon].rstrip() + " (keeps)" + line[colon:]
+                changed = True
+        lines.append(line)
+    if kept_already:
+        raise ValueError(f"{ident} already keeps")
+    if not changed:
+        raise ValueError(f"{ident} is not an acceptance condition in the ticket file")
+    return "\n".join(lines)
+
+
 def parse_body(body: str) -> dict[str, Any]:
     """Return single-valued controls and named sections; reject blank or repeated controls."""
     fields: dict[str, str] = {}
@@ -94,13 +124,14 @@ def parse_body(body: str) -> dict[str, Any]:
     for line in cleaned.pop("acceptance criteria", "").splitlines():
         match = _CRITERION.match(line)
         if match:
-            ident, keeps, text = match.groups()
+            ident, ref, keeps, text = match.groups()
             if ident in ids:
                 raise ValueError(f"duplicate acceptance condition {ident}")
             ids.add(ident)  # A "(keeps)" criterion already holds and must keep holding; absent keeps the fingerprint.
-            criteria.append({"id": ident, "text": text.strip(), **({"keeps": True} if keeps else {})})
+            criteria.append({"id": ident, "text": text.strip(), **({"requirement": ref} if ref else {}),
+                             **({"keeps": True} if keeps else {})})
         elif _CHECKBOX.match(line):
-            raise ValueError("acceptance conditions require a stable ID and text")
+            raise ValueError(_CRITERION_FORM)
         elif line.strip():
             if not criteria or not line[:1].isspace():
                 raise ValueError("unrecognized acceptance condition text")

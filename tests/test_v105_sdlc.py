@@ -135,7 +135,7 @@ class Phase3SDLCTests(unittest.TestCase):
         self.assertEqual(c.refused("review", "1-T1", "--result", no_ti, contains="test_integrity").get("code"),
                          "MISSING_TEST_INTEGRITY_EVIDENCE")
         ok_ti = c.top / "ok_ti.json"
-        ok_ti.write_text(json.dumps({"commit": rev["commit"], "verdict": "pass", "findings": [],
+        ok_ti.write_text(json.dumps({"commit": rev["commit"], "verdict": "pass", "findings": [], "criteria": {"AC-1": "checked by the test"},
                                      "test_integrity": "Consolidated 3 tests into parameterized loop preserving all cases."}),
                          encoding="utf-8")
         self.assertEqual(c.ok("review", "1-T1", "--result", str(ok_ti))["status"], "passed")
@@ -253,7 +253,7 @@ class Phase4BootstrapAndContractsTests(unittest.TestCase):
         # Bare "not_applicable" without reason refused
         bare_na = c.top / "bare_na.json"
         bare_na.write_text(json.dumps({
-            "commit": rev["commit"], "verdict": "pass", "findings": [],
+            "commit": rev["commit"], "verdict": "pass", "findings": [], "criteria": {"AC-1": "checked by the test"},
             "contracts": {"db-migration": {
                 "upgrade": "ok", "data_preservation": "ok", "repeatability": "ok",
                 "backfill": "not_applicable", "compatibility": "ok", "recovery": "ok", "post_migration": "ok",
@@ -263,7 +263,7 @@ class Phase4BootstrapAndContractsTests(unittest.TestCase):
         # Complete 7-key structured evidence with reasoned N/A passes!
         ok_mig = c.top / "ok_mig.json"
         ok_mig.write_text(json.dumps({
-            "commit": rev["commit"], "verdict": "pass", "findings": [],
+            "commit": rev["commit"], "verdict": "pass", "findings": [], "criteria": {"AC-1": "checked by the test"},
             "contracts": {"db-migration": {
                 "upgrade": "observed: ran 001.sql", "data_preservation": "reported: nullable column",
                 "repeatability": "observed: idempotent", "backfill": "not_applicable: new nullable column",

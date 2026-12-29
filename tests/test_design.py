@@ -198,7 +198,7 @@ class DesignEnforcementTests(unittest.TestCase):
 
         good_rev = Path(c.top) / "design-pass.json"
         good_rev.write_text(json.dumps({
-            "commit": rev["commit"], "verdict": "pass", "findings": [],
+            "commit": rev["commit"], "verdict": "pass", "findings": [], "criteria": {"AC-1": "checked by the test"},
             "design": {"loans": "Verified layout, #1c1b18/var(--bg) tokens, copy, focus-visible, and alt text."},
             "visual_verification": "not_performed",
         }), encoding="utf-8")
@@ -247,7 +247,7 @@ class DesignEnforcementTests(unittest.TestCase):
         c.ok("green", "1-T1")
         r1 = c.ok("review", "1-T1")
         pass1 = Path(c.top) / "p1.json"
-        pass1.write_text(json.dumps({"commit": r1["commit"], "verdict": "pass", "findings": [],
+        pass1.write_text(json.dumps({"commit": r1["commit"], "verdict": "pass", "findings": [], "criteria": {"AC-1": "checked by the test"},
                                      "design": {"loans": "matches v1"},
                                      "visual_verification": "not_performed"}), encoding="utf-8")
         c.ok("review", "1-T1", "--result", str(pass1))
@@ -361,7 +361,7 @@ class DesignEnforcementTests(unittest.TestCase):
         c.ok("green", "1-T1")
         rev = c.ok("review", "1-T1")
         no_vv = Path(c.top) / "no-vv.json"
-        no_vv.write_text(json.dumps({"commit": rev["commit"], "verdict": "pass", "findings": [],
+        no_vv.write_text(json.dumps({"commit": rev["commit"], "verdict": "pass", "findings": [], "criteria": {"AC-1": "checked by the test"},
                                      "design": {"loans": "ok"}}), encoding="utf-8")
         ref = c.refused("review", "1-T1", "--result", str(no_vv), contains="visual_verification")
         self.assertEqual(ref.get("code"), "MISSING_VISUAL_VERIFICATION")

@@ -8,7 +8,7 @@
   <p>Step-by-step guardrails that help AI coding assistants plan clearly, build safely, and double-check their own work.</p>
 </div>
 
-**[Bong Skills v10.6.0](https://github.com/Bongbetic/bong-skills/releases/tag/v10.6.0)** · [Changelog](CHANGELOG.md)
+**[Bong Skills v10.7.0](https://github.com/Bongbetic/bong-skills/releases/tag/v10.7.0)** · [Changelog](CHANGELOG.md)
 
 Normally, when you ask an AI coding assistant to build something or fix a problem, it jumps straight into editing files—and sometimes breaks things that already worked, misunderstands what you wanted, or misses edge cases.
 
@@ -105,6 +105,7 @@ Sizes up what you asked for before touching anything, reads your project's exist
 - **Reads before asking:** reads your existing project notes, requirements, and past decisions first, only asking questions your notes don't already answer—and flags conflicting notes for *you* to resolve.
 - **Breaks work into small tasks ("tickets"):** each task lists the exact files it is allowed to change and a clear checklist ("acceptance criteria") of what "done" looks like, plus which checks must keep passing (`(keeps)`).
 - **Pre-build design check:** for plans with multiple tasks, a separate AI model reviews the plan for gaps or problems before you approve it.
+- **Keeps requirements traceable:** each requirement ID in a current source (`REQ-1`, `FR-12`, `NFR-2.1`) maps to a ticket or a deferral. One `Requirements deferred:` row can defer a range of later-phase IDs. Unmapped IDs are listed at delivery, and the final review blocks on one only if the plan's goal claims it.
 - **Supports mid-build changes:** if your requirements change halfway through building, you can update the plan—Bong shows what changed, waits for your approval, and keeps already-finished tasks that weren't affected.
 
 **How it helps your workflow:**  
@@ -170,7 +171,7 @@ Acts as a strict, independent second pair of eyes. It checks completed tasks—o
 - **No self-grading:** the AI session that wrote the code is never allowed to approve its own work.
 - **Safe inspection:** works in a separate temporary copy of the code when running checks, leaving your main folder untouched.
 - **Checks reality, not just appearances:** verifies every checklist item with exact file and line numbers, confirms tests actually test the behavior (including boundary limits and dates/time zones), blocks out-of-scope edits or unnecessary new packages, and checks finished screens item by item against the approved design doc.
-- **Clear verdict:** reports `Verdict: PASS` or `Verdict: BLOCKED` with exact locations for every issue found (and supports deeper security, data, API, and money checks when a task calls for them).
+- **Clear verdict:** reports `Verdict: PASS` or `Verdict: BLOCKED` with exact locations for every issue found; a pass must give evidence for every criterion and carry no blocker (and supports deeper security, data, API, and money checks when a task calls for them).
 
 **How it helps your workflow:**  
 Catches weak tests, hidden bugs, scope creep, and visual mismatches before bad code enters your project.
@@ -225,10 +226,14 @@ Here is what using Bong Skills looks like from start to finish:
 
 ### Task verification styles and test tools
 
-Each task in a plan uses one of three verification styles:
+Each task in a plan uses one of five verification styles:
 - `tdd` *(default for code)*: write a check that fails before the change, then write the code that makes it pass.
 - `check` *(for cleanup or setup)*: run a chosen command and confirm it passes.
+- `characterize` *(for existing code)*: lock down current behaviour with tests that pass now.
+- `refactor` *(for behaviour-preserving changes)*: production code changes, and the test edits are checked.
 - `inspection` *(for documents)*: a reviewer checks each requirement and cites exact proof.
+
+A plan can also name one `Full tests:` command for the whole suite. Bong runs it after each ticket's own checks, on the merged branch before delivery, and reports `full_tests: passed` or `not run`. Without it, lint warns `full-tests-missing`. With the user's approval, `Full tests: none | <reason>` runs no suite and reports the reason. Only with the user's approval can a plan start on a failing suite: its header `Full tests now: failing` skips the base check, and finish still needs the suite to pass.
 
 Bong works with Python's built-in test tool (`unittest`) out of the box, or any test tool that saves standard test report files (`JUnit XML`, configured in the plan's `Tests:` line).
 
@@ -258,6 +263,7 @@ Your AI skills know how to locate the script folder automatically based on which
 New plans use `bong_build.py accept --compact --require-readiness <plan>`. See the [risk and check format](skills/bong-plan/references/readiness.md). Each gate needs an approved command or an explicit reason for omission. The old command still accepts legacy plans without a readiness section. Already accepted plans retain their checks. They cannot claim release readiness.
 
 - **Before delivery**, the controller checks mapped integration cases before moving the last affected ticket. Required suites then run against the assembled commit. Failed, skipped, empty and incomplete reports block delivery. Performance compares matched workloads and repeated samples. Required builds must produce the same digest twice. Local check commands run with your permissions. Review their contents and the accuracy of their reports.
+- **Regression** can be `"full-tests"`: the plan's `Full tests:` line is the gate, with no JSON adapter.
 - **Final review** requires reported evidence for risk and each applicable gate. The findings override is unavailable for readiness plans. A local branch or draft PR still requires a person to merge it.
 - **Release handoff** uses the [operator protocol](skills/bong-release/SKILL.md) (schema in [schema.md](skills/bong-release/references/schema.md)). The controller retains the frozen artifact and a runbook in the project's private records. Use `bong_build.py release <plan> --compact` to inspect state. Each step requires separate explicit approval. Existing delivery tools perform the operation. A receipt records what the operator reported. Bong cannot prove that an external action ran or that monitoring is continuously active.
 - **Progress** moves through PLANNED, IMPLEMENTED, VERIFIED and REVIEWED. A reviewed, reproducible release can reach RELEASE_READY. Reported staging, rehearsal and canary precede DEPLOYED and PRODUCTION_VERIFIED. Failed receipts halt progress. A verified rollback receipt records ROLLED_BACK. A new revision requires fresh evidence. A missing or changed active branch reports STALE and blocks further work on that candidate.

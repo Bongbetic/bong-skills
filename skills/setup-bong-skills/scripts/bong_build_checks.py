@@ -314,29 +314,96 @@ def run_check(checkout: Path, line: str, capture=None) -> dict:
         return {"exit": None, "passed": False, "tail": str(exc)}
     output = proc.stdout + proc.stderr
     tail = "\n".join(output.splitlines()[-30:])
-    empty = proc.returncode == 0 and (unittest_ran_nothing(output) or runner_ran_nothing(output))
+    empty = empty_run(proc.returncode, output)
     if empty:  # Some runners exit 0 after running no tests or skipping every test.
         tail = f"{tail}\n{empty}"
-    return {"exit": proc.returncode, "passed": proc.returncode == 0 and not empty, "tail": tail}
+    placeholders = NPM_PLACEHOLDER_RE.findall(output)  # npm's placeholder test scripts, by package, for a failing begin.
+    return {"exit": proc.returncode, "passed": proc.returncode == 0 and not empty, "tail": tail,
+            "empty": empty, **({"placeholders": placeholders} if placeholders else {})}
+
+
+JS_NO_TESTS_RE = re.compile(r"(?m)^\s*(?:Error: no test specified$|No tests found, exiting with code 1\b|No test files found\b)")
+NPM_PLACEHOLDER_RE = re.compile(r"(?m)^> (\S+) test\n> [^\n]*no test specified")
+NPM_HEADER_RE = re.compile(r"(?m)^> (?:\S+@\S+ )?[\w:.-]+\n> ([^\n]*)$")  # `> name@version script`, then `> command`.
+NPM_CALL_RE = re.compile(r"npm (?:run(?:-script)? )?[\w:.-]+(?: --?[\w-]+(?:=\S+)?)*")  # A command that only calls npm again.
+COMMAND_MISSING_RE = re.compile(r"(?m)^\S*: (?:\d+: )?\S+: not found$|command not found$")  # sh and bash wording.
+FAILURE_OR_CRASH_RE = re.compile(r"(?m)^\s*(?:FAIL\b|[✕✗×●✖])|\b\d+ (?:failed|failing)\b|\b[A-Za-z]+Error\b|"
+                                 r"^\s*Error: (?!no test specified$)|^\s*not ok\b|\berror TS\d+\b|Traceback \(most recent|"
+                                 r"Segmentation fault|Uncaught\b|core dumped")
+
+
+def npm_sections(output: str) -> list[tuple[str, str]]:
+    """Each npm script in the output as (command, text): from its `> name script` header to the next header."""
+    found = list(NPM_HEADER_RE.finditer(output))
+    return [(m.group(1), output[m.start(): found[i + 1].start() if i + 1 < len(found) else len(output)])
+            for i, m in enumerate(found)]
+
+
+def empty_run(returncode: int, output: str) -> str | None:
+    """Why a run proves that no tests ran, or None. Exit 5 counts only with pytest's or unittest's own no-tests line.
+    Exit 1 counts only with no failure, crash or missing command in the output, no runner summary that ran tests, and
+    the no-tests line of npm, Jest or Vitest. With npm script headers, every script that is not npm calling npm must
+    show its own no-tests line. Exit 0 counts with the runners' zero-test summaries. Any other non-zero exit is a
+    failure, whatever its output says."""
+    if returncode == 5:
+        if re.search(r"(?m)^(?:=+ )?no tests ran\b|^collected 0 items\b|^NO TESTS RAN$", output):
+            return "The test runner collected no tests (exit 5). A run without tests never counts as a pass."
+        return None
+    if returncode == 1:
+        if COMMAND_MISSING_RE.search(output) or FAILURE_OR_CRASH_RE.search(output) or None in summary_verdicts(output):
+            return None
+        scripts = npm_sections(output)
+        if scripts:
+            checked = [text for command, text in scripts if not NPM_CALL_RE.fullmatch(command.strip())]
+            if not checked or not all(JS_NO_TESTS_RE.search(text) for text in checked):
+                return None
+        elif not JS_NO_TESTS_RE.search(output):
+            return None
+        return "The test runner found no tests (exit 1). A run without tests never counts as a pass."
+    if returncode != 0:
+        return None
+    return runner_ran_nothing(output)
+
+
+ZERO_TESTS = "Test runner ran 0 tests. A run without tests never counts as a pass."
+
+
+def summary_verdicts(output: str) -> list[str | None]:
+    """One verdict per runner summary in the output: None when tests ran in it, else the reason it shows none. Covers
+    pytest, unittest, node:test, go test and cargo test."""
+    verdicts: list[str | None] = []
+    verdicts += [ZERO_TESTS for _ in re.findall(r"(?im)^collected 0 items\b|^no tests ran\b", output)]
+    verdicts += [None for _ in re.findall(r"(?m)^=+ .*\b[1-9]\d* passed\b", output)]
+    verdicts += ["pytest skipped every test. A run where every test was skipped never counts as a pass."
+                 for n in re.findall(r"(?m)^=+\s*(\d+)\s+skipped\b(?![^=]*\bpassed\b)", output) if int(n) > 0]
+    verdicts += ["node:test ran 0 tests. A run without tests never counts as a pass." if int(n) == 0 else None
+                 for n in re.findall(r"(?m)^(?:#|ℹ)\s*tests\s+(\d+)\b", output)]
+    verdicts += ["go test found no test files. A run without tests never counts as a pass."
+                 for _ in re.findall(r"(?m)^\?\s+\S+\s+\[no test files\]", output)]  # Go separates fields with tabs.
+    verdicts += [None for _ in re.findall(r"(?m)^ok\s+", output)]
+    verdicts += ["cargo test ran 0 tests. A run without tests never counts as a pass." if int(p) == 0 else None
+                 for p, _ in re.findall(r"(?m)^test result: ok\.\s+(\d+) passed;\s+0 failed;\s+(\d+) ignored;", output)]
+    marks = list(re.finditer(r"(?m)^Ran (\d+) tests? in ", output))  # unittest: each run's own skip line follows it.
+    for i, mark in enumerate(marks):
+        end = marks[i + 1].start() if i + 1 < len(marks) else len(output)
+        skipped = re.search(r"(?m)^OK \(skipped=(\d+)\)", output[mark.end():end])
+        count = int(mark.group(1))
+        if count == 0:
+            verdicts.append("unittest ran 0 tests. A run without tests never counts as a pass.")
+        elif skipped and int(skipped.group(1)) == count:
+            verdicts.append("unittest skipped every test. A run where every test was skipped never counts as a pass.")
+        else:
+            verdicts.append(None)
+    return verdicts
 
 
 def runner_ran_nothing(output: str) -> str | None:
-    """Detect zero-test or all-skipped summaries from pytest, node:test, vitest/jest, go test, and cargo test."""
-    if re.search(r"(?im)^collected 0 items\b|^no tests ran\b", output):
-        return "Test runner ran 0 tests. A run without tests never counts as a pass."
-    pytest_m = re.search(r"(?im)^=+\s*(\d+)\s+skipped\b(?![^=]*\bpassed\b)", output)
-    if pytest_m and int(pytest_m.group(1)) > 0:
-        return "pytest skipped every test. A run where every test was skipped never counts as a pass."
-    node_m = re.search(r"(?m)^(?:#|ℹ)\s*tests\s+(\d+)\b", output)
-    if node_m and int(node_m.group(1)) == 0:
-        return "node:test ran 0 tests. A run without tests never counts as a pass."
-    go_matches = re.findall(r"(?m)^\[no test files\]|^\?   \S+\s+\[no test files\]", output)
-    if go_matches and not re.search(r"(?m)^ok\s+", output):
-        return "go test found no test files. A run without tests never counts as a pass."
-    cargo_m = re.findall(r"(?m)^test result: ok\.\s+(\d+) passed;\s+0 failed;\s+(\d+) ignored;", output)
-    if cargo_m and all(int(p) == 0 for p, _ in cargo_m):
-        return "cargo test ran 0 tests. A run without tests never counts as a pass."
-    return None
+    """Why the runner summaries show that no test ran (zero tests, or only skipped tests), or None. Each summary is judged
+    on its own, and the output is empty only when every summary is empty. A chained run with one empty part (npm
+    workspaces, `pytest a && pytest b`) therefore still counts as a run."""
+    verdicts = summary_verdicts(output)
+    reasons = [v for v in verdicts if v]
+    return reasons[0] if verdicts and len(reasons) == len(verdicts) else None
 
 
 _CONFLICT_RE = re.compile(r"^[+](<{7}|>{7})(\s|$)", re.M)
@@ -360,18 +427,6 @@ def diff_hygiene_problems(diff_text: str) -> list[str]:
     return problems
 
 
-def unittest_ran_nothing(output: str) -> str | None:
-    """unittest's own summary of zero tests, or of only skipped tests. Other runners are judged by exit code."""
-    ran = re.findall(r"(?m)^Ran (\d+) tests? in ", output)
-    if not ran:
-        return None
-    count = int(ran[-1])
-    skipped = re.findall(r"(?m)^OK \(skipped=(\d+)\)", output)
-    if count == 0:
-        return "unittest ran 0 tests. A run without tests never counts as a pass."
-    if skipped and int(skipped[-1]) == count:
-        return "unittest skipped every test. A run where every test was skipped never counts as a pass."
-    return None
 
 
 def check_problem(root, head, line: str, installed: bool = True):

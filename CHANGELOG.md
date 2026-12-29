@@ -2,6 +2,62 @@
 
 All notable changes to bong-skills are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [10.7.0] - 2026-12-29
+
+### Added
+
+- **Full test suite:** an optional `Full tests:` header line names one plain command for every test. `green` runs it after Verification (unless identical), merge runs it on the assembled commit, and `finish` runs it on the plan's head before the final review. A pass is reused for that commit; a failure or a not-run result runs again on the next finish, and the refusal says that rerunning finish repeats the suite. A failure is a failed try that names the existing tests that broke. A run with zero tests is `not run` until a passing suite covers the work being tested, and a failure after that; it is never a pass. A pass covers the work when it was recorded for the plan (its base check or a full run) or for a merged ticket, and its commit is in the tested history. Abandoned and unmerged attempts never count. Lint and accept warn `full-tests-missing` with a suggested line when code tickets have none, and error when a Readiness section exists.
+- **Repairing a failing suite:** a plan may start on a failing suite only with the header line `Full tests now: failing`, which the user approves. The base check is skipped, a failing suite at green or merge is a warning with the end of the log (not a failed try), the worker and reviewer briefs say the suite was failing at the start, and finish still needs a pass. Without a `Full tests:` line, the header is a lint and accept error.
+- **Regression `full-tests`:** a readiness regression check may be `"full-tests"`, which needs the `Full tests:` line and a passing run on the delivered commit. Plan scaffolds emit both.
+- **Requirement IDs:** any ID style (`REQ-1`, `FR-12`, `NFR-2.1`, `REQ-FUN-001`, `US-3`) is accepted; `AC-n` is not. Every ID leading a heading, bullet, numbered item or first table cell in a current source needs a `Requirement` row or a deferral. Unmapped IDs are stored at accept; the user approved the plan without them, the final review blocks on one only if the plan's Goal claims it, and delivery lists them.
+- **Deferred requirements:** one `- Requirements deferred: <IDs> | <reason>` row defers a list or same-prefix numeric ranges (`FR-6, FR-9..FR-40`) for later phases, at most 500 IDs. Malformed, reversed or duplicate entries, and an ID both mapped and deferred, are refused. Outputs show the compact form, and the unmapped-IDs warning suggests this row.
+- **Sources comparison:** when a plan has current sources, the final review compares them with the result and blocks on any requirement in the Goal that is neither built nor deferred.
+- **Criterion requirement link:** `- [ ] AC-1 (REQ-1): text` (with `(keeps)` where needed) links a criterion to a requirement.
+- **Delivery notes:** `finish` output repeats the source-changed warning, warns when the target branch moved since the plan base (not when the delivered commit is already in it), names UI tickets whose visual check was not performed, and lists non-blocking review findings (capped).
+- **Readiness text:** a Readiness section may hold text and HTML comments around its one ```json block. Readiness check commands that name a local script are refused at lint and accept unless the script is tracked in HEAD or allowed by a ticket's Touches.
+- **Final requirement evidence:** when the final review brief asks for it, a pass must give evidence for each non-deferred requirement ID.
+- **Full-suite decision:** `Full tests: none | <reason>` records that the user approved running no suite; `accept --require-readiness` refuses a code plan that does not decide on the full suite, and lint errors on it when a Readiness section exists.
+- **Unnumbered sources:** a plan with several tickets, or standard or critical risk, that cites sources with no requirement IDs and no requirement rows gets one warning to number the requirements in the plan's rows, using the source's own words. A delivery lists requirements that are neither built nor deferred as a note.
+- **New plan sources:** `plan new` lists `docs/context.md` only when it exists, otherwise existing requirement-style docs under `docs/`, otherwise a placeholder that lint reports.
+- **Requirement wording in briefs:** the test, implementation and review briefs quote the source's own wording for each requirement the ticket maps: the matching line or heading and the lines after it, 300 characters each, 1500 per brief. Text already inlined through Source sections is not repeated. A worker stops on a contradiction, and the reviewer blocks on one. When no source line numbers an ID, the brief quotes the wording of its plan row (`| FR-1 (plan): ...`), within the same caps; the final review brief does the same.
+
+### Changed
+
+- **Review passes:** a pass verdict with any blocker finding (default severity included) is refused. Every ticket review pass needs `criteria` evidence for each criterion, when the brief asked for it.
+- **Red re-records:** a re-recorded test is kept with its tree; the next review diffs the first recorded tests against the latest red tree (HEAD for attempts begun before this version) and blocks a weakened check. At red, Touches refusals say only test files may change.
+- **Test brief:** asks the worker to update now any existing test whose expected behaviour the ticket changes on purpose. A failing full suite names both ways forward: fix the code, or record the change with `red --redo` (and `amend --add-touch` for a test file outside Touches).
+- **Final reviewer:** receives every current source, including `when: planning` and conditional sources that match no ticket. Lint warns for a conditional source that no ticket matches.
+- **Architect default:** the `Reviewer:` free text is stored as the architect model only when it exactly matches a listed model name.
+- **Lint `next`:** the accept step names `--require-readiness` when the plan has a Readiness section, and lint warns `readiness-missing`.
+- **Finish advice:** a full-suite failure names the repair that works for the plan. A readiness plan is revised in place, because `accept --onto` refuses an undelivered readiness plan; a legacy plan may take a follow-up plan with `accept --onto`.
+- **Auto-advance:** `auto_advance` only saves passing `--advance` for direct runs. bong-orchestrate always passes `--advance` on `green`, `review` and `finish`. Setup leaves the setting off unless the user agrees.
+- **Skills and docs:** bong-plan, plan-format, readiness, bong-orchestrate, bong-review, protocol and the README describe the rules above. `--parallel N` applies to every begin while attempts are open; `--deliver-with-findings` is for legacy plans without readiness. The README lists all five verification styles.
+
+### Fixed
+
+- **Scaffolds:** plan scaffolds lint clean once their placeholders are filled, including greenfield plans whose criteria are all mapped.
+- **Requirement matching:** `FR-1` no longer matches `FR-12` or `FR-1.2`. An ID in prose such as UTF-8, SHA-256 or ISO-8601 is not a requirement. A source ID counts in a heading, a list or checkbox item, a table cell, or a plain line with a colon or dash after the ID; names such as GPT, HTTP, COVID and PHASE are excluded.
+- **Amend and keeps:** `amend --mark-keeps` marks a linked criterion (`AC-1 (FR-1): text`), refuses a criterion the ticket does not have, and refuses one already marked. A red refusal for an already-holding criterion gives the approved steps and says a keeps criterion needs a test whose name holds its ID.
+- **Undeclared links:** a criterion linked to a requirement with no row (`AC-1 (FR-7)`) is an error, as an undeclared `REQ-7` is.
+- **No-rows warning:** names a real source ID and shows both row forms.
+- **Crashed suites:** a suite that crashes (a collection or setup error, or no result) is a failure, not a run with no tests. Only exit 0 with no tests, pytest's exit 5, and unittest's `NO TESTS RAN` without errors count as not run; see the npm, Jest and Vitest entry below for exit 1.
+- **Go packages:** `go test` output with `[no test files]` counts as no tests, and passes only when some package ran tests.
+- **No-test JS runs:** an npm, Jest or Vitest run that exits 1 and reports no tests is not run until a passing suite covers the work, and a failure after that. Any failure line (an `Error:` line other than npm's `Error: no test specified`, mocha's `N failing`, TAP `not ok`, `✖`, `error TSnnnn`), or a summary that ran tests, makes the run a failure; npm's own `npm error` lines do not. With npm's script headers, every script other than npm calling npm again must show its own no-tests line, so a package that prints anything else is a failure. With exit 1, `jest: not found` or `command not found` is a failure too. A workspace where one package has the placeholder script and another passes fails at begin, and the refusal names the package without tests.
+- **Run summaries:** a run counts as empty only when every runner summary in its output shows no test ran, so a chained or workspace run with one empty part still counts. Green's `full_tests` gives the reason for a run that was not run.
+- **Requirement links on merged tickets:** adding a `(FR-1)` link to a criterion that had none no longer reopens a merged, unchanged ticket; moving, changing or removing an existing link does. The link is stored with the ticket for the final review.
+- **Broken-test route:** the route after a failing existing test prints `amend <ticket> --add-touch 'literal:<file>'`.
+- **Plan sources with spaces:** a file name with spaces is listed by `plan new` and read by lint and accept.
+- **Final review findings:** the delivery output lists the final review's non-blocking findings first, before ticket findings, after a branch or PR delivery and on a repeated finish. A delivery that already lists them as delivered with findings does not list them again.
+- **Repair after a blocked review:** the repair brief allows a change to exactly the test that a finding asks for (missing or wrong), and the next step runs `red --redo` before `green`. The first such redo after a blocked review costs no try; with no test changed, the refusal says to run green.
+- **Bootstrap plans:** the base suite is not checked while a bootstrap ticket is unmerged, the next ticket begins on the plan branch's tip, and bootstrap tickets are not judged by the full suite.
+- **Re-accepting:** a plan keeps its base when accepted again. When its full suite fails before any ticket began, the fixed plan is saved under a new file name; status and resume skip the old plan while another plan is open, and the failure record clears once its base check passes. A plan with carried tickets is never skipped, and the skipped plan's line names its file and the `begin` command that retries it. `status --ticket` works for a ticket in a skipped plan.
+- **Readiness scripts:** a script that the plan's Setup command builds, or that git ignores, is no longer refused; an accepted plan's scripts are looked up on its plan branch.
+- **Finish reuse:** finish reuses a passing full-suite result when the only changes since the tested commit are this plan's own documents.
+- **Review findings:** `review --advance` shows the last ticket's non-blocking findings too.
+- **Accept output:** a missing Out of Scope section is not reported as bypassed lint, and the preview offers `pr` delivery only when the repository has a remote that can take a pull or merge request.
+- **Plan-level warnings:** a missing full-suite line and a narrow Verification are one warning, not two.
+- **Compact failure output:** compact output keeps 150 characters of the start and 450 of the end of a failing log, where the test summary is. A failing full suite names its two routes in a separate `routes` field.
+
 ## [10.6.0] - 2026-12-29
 
 ### Added

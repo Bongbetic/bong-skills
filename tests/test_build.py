@@ -245,8 +245,9 @@ class BuildTests(unittest.TestCase):
         result = json.loads(out.getvalue())
         self.assertIn("next", result)
         self.assertNotIn("warning", result)  # Everything the user must see is in warnings, a list left out when empty.
-        if "warnings" in result:
-            self.assertTrue(result["warnings"] and all(isinstance(w, str) and w for w in result["warnings"]), result)
+        if "warnings" in result:  # Text warnings, or lint's structured ones (a code and a message).
+            self.assertTrue(result["warnings"] and all(
+                (isinstance(w, str) and w) or (isinstance(w, dict) and w.get("message")) for w in result["warnings"]), result)
         self.assertEqual(code == 0, result["status"] in ("ok", "passed"), result)
         return result
 
@@ -286,9 +287,21 @@ class BuildTests(unittest.TestCase):
         self.write("src/calc.py", GOOD)
         return self.ok("green", "1-T1")
 
+    def pass_criteria(self, commit=None) -> dict:
+        """Criteria evidence for a pass: one entry per criterion of the ticket whose attempt reviewed `commit`
+        (ticket 1-T1 when no commit is given), as the review brief now asks."""
+        state = self.state()
+        key = "1-T1"
+        for attempt in state.get("attempts", {}).values():
+            if commit and attempt.get("candidate") == commit:
+                key = attempt["ticket"]
+        ids = [c["id"] for c in state["tickets"][key]["criteria"]] if key in state.get("tickets", {}) else ["AC-1"]
+        return {i: "checked by the test" for i in ids}
+
     def answer(self, verdict, findings=(), commit=None, fenced=False) -> str:
         brief = self.ok("review", "1-T1")
-        data = json.dumps({"commit": commit or brief["commit"], "verdict": verdict, "findings": list(findings)})
+        data = json.dumps({"commit": commit or brief["commit"], "verdict": verdict, "findings": list(findings),
+                           **({"criteria": self.pass_criteria(commit or brief["commit"])} if verdict == "pass" else {})})
         path = self.top / f"answer-{verdict}-{len(list(self.top.glob('answer-*')))}.json"
         path.write_text(f"```json\n{data}\n```\n" if fenced else data)
         return str(path)
@@ -569,7 +582,9 @@ class BuildTests(unittest.TestCase):
         for problem, text in cases.items():
             with self.subTest(problem=problem):
                 self.write("tests/test_calc.py", text)
-                self.assertIn(problem, self.refused("red", "1-T1")["error"])
+                # A passing test that names no criterion ID is "no test was added", not "already passing" (item 9).
+                expected = "No test was added for AC-1" if problem == "already passing" else problem
+                self.assertIn(expected, self.refused("red", "1-T1")["error"])
         for name, text in {"unrelated import": "import not_a_module_xyz\n" + header + "    def test_a(self): pass\n",
                            "name error": header + "    def test_sub(self):\n        self.assertEqual(sub(5, 3), 2)\n"}.items():
             with self.subTest(problem=name):
@@ -653,7 +668,7 @@ class BuildTests(unittest.TestCase):
         self.refused("review", "1-T1", "--result", str(self.top / "missing.json"), contains="Get the review brief")
         stale = self.answer("pass", commit=first)
         self.refused("review", "1-T1", "--result", stale, contains="commit to review is")
-        passed = self.ok("review", "1-T1", "--result", self.answer("pass", [{"file": "src/calc.py", "problem": "nit"}],
+        passed = self.ok("review", "1-T1", "--result", self.answer("pass", [{"file": "src/calc.py", "problem": "nit", "severity": "minor"}],
                                                                    fenced=True))
         self.assertEqual(passed["commit"], second)
         self.assertEqual(passed["review"]["findings"][0]["problem"], "nit")
@@ -931,7 +946,9 @@ class BuildTests(unittest.TestCase):
     def pass_review(self, key) -> dict:
         brief = self.ok("review", key)
         path = self.top / f"answer-{key}-{len(list(self.top.glob('answer-*')))}.json"
-        path.write_text(json.dumps({"commit": brief["commit"], "verdict": "pass", "findings": []}))
+        ids = [c["id"] for c in self.state()["tickets"][key]["criteria"]]  # Every pass gives evidence per criterion now.
+        path.write_text(json.dumps({"commit": brief["commit"], "verdict": "pass", "findings": [],
+                                    "criteria": {i: "checked by the test" for i in ids}}))
         return self.ok("review", key, "--result", str(path))
 
     def test_a_blocked_ticket_waits_for_its_blocker_to_merge(self) -> None:
@@ -1210,7 +1227,8 @@ class BuildTests(unittest.TestCase):
 
     def answer_file(self, verdict, commit, findings=()) -> str:
         path = self.top / f"answer-{verdict}-{len(list(self.top.glob('answer-*')))}.json"
-        path.write_text(json.dumps({"commit": commit, "verdict": verdict, "findings": list(findings)}))
+        path.write_text(json.dumps({"commit": commit, "verdict": verdict, "findings": list(findings),
+                                    **({"criteria": self.pass_criteria(commit)} if verdict == "pass" else {})}))
         return str(path)
 
     def test_the_final_review_has_its_own_copy_and_checks_the_main_checkout(self) -> None:
@@ -1548,8 +1566,8 @@ class BuildTests(unittest.TestCase):
         self.assertIn("without a Decision", self.accept(text=bare.replace("## Tickets", review.format("")), name="b.md")["error"])
         self.assertEqual(self.accept(text=bare.replace("## Tickets", review.format("keep it")), name="c.md")["status"], "ok")
         settings = json.loads((self.top / "home" / "settings.json").read_text())
-        self.assertEqual(settings["models"]["codex"]["architect"], "big-model")
-        self.assertEqual(self.ok("accept", str(self.repo / "docs/plans/c.md"))["remembered"]["architect"], "big-model")
+        self.assertNotIn("architect", settings["models"]["codex"])  # Free text is kept only when the model list has that name.
+        self.assertIsNone(self.ok("accept", str(self.repo / "docs/plans/c.md"))["remembered"].get("architect"))
         self.assertEqual(self.accept()["status"], "ok")  # One ticket needs no review.
 
     def test_sources_are_recorded_and_a_changed_one_is_reported(self) -> None:
@@ -1647,7 +1665,7 @@ class BuildTests(unittest.TestCase):
             self.assertEqual(self.accept(text=filled)["status"], "ok")
         plan = self.state()["plans"]["1"]
         self.assertEqual((plan["setup"], plan["runner"].split()[0], list(plan["sources"]), plan["architect"]),
-                         ("npm ci", "node", ["docs/prd.md"], "big-model"))
+                         ("npm ci", "node", ["docs/prd.md"], None))  # "big-model" is not in the model list, so it is not stored.
 
     def write_plan(self, text, name="sub.md") -> Path:
         plan = self.repo / "docs" / "plans" / name
@@ -1791,20 +1809,21 @@ class BuildTests(unittest.TestCase):
     def test_the_repair_brief_allows_a_test_fix_only_for_a_test_finding(self) -> None:
         self.to_green()
         self.run_cmd("review", "1-T1", "--result", self.answer("blocked", [{"file": "tests/test_calc.py", "problem": "weak"}]))
-        self.assertIn("unless a finding is about a test", self.attempt()["brief"])
+        self.assertIn("unless a finding asks for a missing or wrong test", self.attempt()["brief"])
+        self.assertIn("make no production change for it", self.attempt()["brief"])
 
     def test_both_review_briefs_ask_for_every_blocking_finding_at_once(self) -> None:
         self.to_green()
         self.assertIn("Report everything that blocks in this one answer, because each round costs a try.",
                       self.ok("review", "1-T1")["brief"])
 
-    def test_a_criterion_that_already_holds_is_not_given_an_invented_failure(self) -> None:
+    def test_a_passing_test_that_names_no_criterion_is_not_taken_as_a_failure(self) -> None:
         self.accept()
         self.assertIn("do not invent a failure", self.ok("begin", "1-T1")["brief"])
         self.write("tests/test_calc.py", TEST.replace("from src.calc import sub", "from src.calc import add as sub")
                    .replace("sub(5, 3), 2", "sub(5, 3), 8"))
-        refused = self.refused("red", "1-T1", contains="already holds")
-        self.assertIn("plan", refused["next"])
+        refused = self.refused("red", "1-T1", contains="No test was added for AC-1")
+        self.assertIn("test_ac1", refused["next"])
 
     # Changed requirements -------------------------------------------------------------------------
 
@@ -2309,7 +2328,10 @@ class BuildTests(unittest.TestCase):
         self.ok("begin", "1-T1")
         self.write("tests/test_calc.py", self.KEEPS_TEST.format(added=5))
         stop = self.refused("red", "1-T1", contains="AC-2 already holds")
-        self.assertIn("AC-2 (keeps)", stop["next"])
+        self.assertIn("--mark-keeps AC-2 --confirm", stop["next"])  # Asks the user first; the amend route is the mark.
+        self.assertIn("bong_build.py red 1-T1. That records the criterion", stop["next"])  # A first red has no red to redo.
+        self.assertNotIn("--redo", stop["next"])
+        self.assertIn("test_ac2_", stop["next"])  # A keeps criterion needs a test whose name holds its ID.
         self.assertIn("An earlier or general approval never covers a changed plan or an abandon", stop["next"])
 
     def test_a_tdd_ticket_needs_a_criterion_that_is_not_keeps_and_the_mark_is_approved_text(self) -> None:

@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 from pathlib import Path
+import posixpath
 import re
 import secrets
 import shlex
@@ -14,10 +15,16 @@ import subprocess
 import sys
 import tempfile
 
+import bong_contract
 import bong_tracker
-from bong_build_checks import check_problem, clean_checkout, git, quiet, run_check, sha, CHECK_TIMEOUT_S
+from bong_build_checks import blob, check_problem, clean_checkout, git, quiet, run_check, sha, CHECK_TIMEOUT_S
 
 SUITES = {"integration", "e2e", "regression", "security"}
+FULL_TESTS = "full-tests"  # regression only: the plan's Full tests: line is the gate, so it needs no JSON adapter.
+_INTERPRETERS = {"python", "python3", "node", "sh", "bash", "ruby", "perl"}
+_SCRIPT_SUFFIXES = (".py", ".js", ".mjs", ".cjs", ".ts", ".sh", ".rb", ".pl")
+_INSTALLED_DIRS = ("node_modules/", ".venv/", "venv/")  # Made by a Setup command, so they are not expected in HEAD.
+_FENCE_RE = re.compile(r"(?m)^[ \t]*```[ \t]*(?:json)?[ \t]*$\n(.*?)^[ \t]*```[ \t]*$", re.S)
 VERIFICATION_GATES = SUITES | {"performance"}
 GATES = VERIFICATION_GATES | {"release"}
 _EVIDENCE_SECRET_RE = re.compile(
@@ -83,8 +90,65 @@ def limits(budgets, perf=False):
             require(number(spec["regression_pct"]) and spec["regression_pct"] >= 0, "invalid regression budget")
 
 
+def readiness_json(raw):
+    """The configuration of a Readiness section: its one ```json block. HTML comments, blank lines and other text
+    around the block are ignored. Two blocks are refused, because only one can be the configuration."""
+    text = re.sub(r"<!--.*?-->", "", raw, flags=re.S)
+    blocks = _FENCE_RE.findall(text + "\n")
+    require(len(blocks) <= 1, "use exactly one ```json block in ## Readiness")
+    return blocks[0].strip() if blocks else text.strip()
+
+
+def _git_ignored(root: Path, path: str) -> bool:
+    """True when git ignores the path, as it does for build output."""
+    proc = subprocess.run(["git", "-C", str(root), "check-ignore", "-q", "--", path], capture_output=True, check=False)
+    return proc.returncode == 0
+
+
+def local_script(line):
+    """The relative path of the local script a command runs: './path', or an interpreter then a path. None when the
+    command does not clearly name a file (for example `npm test`, `python3 -m pytest` or `node --test`)."""
+    try:
+        words = shlex.split(line)
+    except ValueError:
+        return None
+    if not words:
+        return None
+    if words[0].startswith("./"):
+        candidate = words[0]
+    elif words[0].rsplit("/", 1)[-1] in _INTERPRETERS and len(words) > 1:
+        candidate = words[1]
+    else:
+        return None
+    if candidate.startswith("-") or candidate.startswith("/") or ".." in candidate.split("/"):
+        return None
+    if words[0].startswith("./") or "/" in candidate or candidate.endswith(_SCRIPT_SUFFIXES):
+        return posixpath.normpath(candidate.removeprefix("./"))
+    return None
+
+
+def _touch_allows(selector, path):
+    try:
+        return bong_contract.selector_matches(selector if ":" in selector else "literal:" + selector, path)
+    except ValueError:
+        return False
+
+
+def case_problem(reported, expected):
+    """Why reported cases differ from the expected ones: the unexpected and the missing names, capped and made printable."""
+    def safe(name):
+        return re.sub(r"[^\w .:/\[\]()-]", "?", str(name))[:80]
+
+    def listed(names):
+        shown = ", ".join(safe(n) for n in names[:8]) or "none"
+        return shown + (f" and {len(names) - 8} more" if len(names) > 8 else "")
+    unexpected, missing = sorted(set(reported) - expected), sorted(expected - set(reported))
+    return f"reported cases differ from the expected cases. Unexpected: {listed(unexpected)}. Missing: {listed(missing)}."
+
+
 def parse(text, tickets, root, head):
     visible = bong_tracker._masked_lines(text.splitlines())
+    setup_declared = bool(re.search(r"(?m)^Setup:\s*\S", text))
     headings = [i for i, line in enumerate(visible)
                 if re.match(r"^\s*(?:#{2,}\s*|\*\*)readiness(?:\*\*)?\s*:?\s*$", line, re.I)]
     e2e_headers = [x for x in visible if re.match(r"^\s*(?:#+\s+|\*\*)End-to-End Verification\b", x, re.I)]
@@ -97,7 +161,7 @@ def parse(text, tickets, root, head):
     require(not any(re.match(r"^\s*#+\s+Tickets\s*$", line, re.I) for line in visible[:headings[0]]),
             "place ## Readiness before ## Tickets")
     raw = bong_tracker._section(text, "Readiness")
-    config = decode(raw.removeprefix("```json").removesuffix("```").strip())
+    config = decode(readiness_json(raw))
     fields(config, {"risk", "reason", "checks", "omit"}, "Readiness")
     risk, checks, omit = config["risk"], config["checks"], config["omit"]
     require(risk in ("small", "standard", "critical") and words(config["reason"]), "give a risk and rationale")
@@ -128,12 +192,27 @@ def parse(text, tickets, root, head):
     ids = {c["id"] for t in tickets for c in t["criteria"]}
     covered = set()
     for name, gate in checks.items():
+        if gate == FULL_TESTS:
+            require(name == "regression", "only the regression check may be \"full-tests\"")
+            require(len(bong_tracker.plan_full_tests(text)) == 1,
+                    "regression \"full-tests\" needs exactly one Full tests: line in the plan header")
+            covered.update(ids)
+            continue
         keys = ({"command", "cases"} if name in SUITES else {"command", "budgets"} if name == "performance"
                 else {"command", "artifact", "operations", "steps", "signals"})
         fields(gate, keys, name)
         line = gate["command"]
         require(words(line) and "\x00" not in line and "\n" not in line and not check_problem(root, head, line, installed=False),
                 f"{name} needs one plain local command")
+        script = local_script(line)
+        if script and not script.startswith(_INSTALLED_DIRS):
+            tracked = bool(head and blob(root, head, script))
+            listed = any(_touch_allows(sel, script) for t in tickets for sel in t.get("touches", []))
+            # A script the plan's Setup command builds is absent until setup runs, or git ignores it as build output.
+            built = setup_declared and (not (root / script).exists() or _git_ignored(root, script))
+            require(tracked or listed or built, f"{name} runs {script}, which is neither tracked in HEAD nor listed in any "
+                    "ticket's Touches, nor built by the plan's Setup command. Commit the script, or list it in a ticket's "
+                    "Touches.")
         if name in SUITES:
             cases = gate["cases"]
             require(isinstance(cases, dict) and cases, f"{name} needs expected cases")
@@ -224,7 +303,8 @@ def execute(root, revision, setup, gate, build=False, copy=None):
 def suite(root, revision, setup, gate):
     report = execute(root, revision, setup, gate)
     fields(report, {"cases", "complete"}, "suite")
-    fields(report["cases"], set(gate["cases"]), "cases")
+    require(isinstance(report["cases"], dict), "cases must be a JSON object")
+    require(set(report["cases"]) == set(gate["cases"]), case_problem(report["cases"], set(gate["cases"])))
     require(report["complete"] is True and all(v == "pass" for v in report["cases"].values()),
             "failed, skipped or incomplete suite")
     return {"passed": len(report["cases"]), "digest": sha(report), "commit": revision, "label": "observed"}
@@ -236,6 +316,12 @@ def verify(root, plan, head, home, reused=None):
     for name in sorted(checks, key=lambda k: (k == "release", k)):
         gate = checks[name]
         try:
+            if gate == FULL_TESTS:  # Passed by Bong's own full-suite run on this commit; no second run.
+                record = (reused or {}).get("full_tests") or {}
+                require(record.get("commit") == head and record.get("passed") is True,
+                        "the full test suite has not passed on this commit")
+                results[name] = {"command": record["command"], "passed": True, "commit": head, "label": "observed"}
+                continue
             if name == "integration" and reused and reused.get("integration", {}).get("commit") == head:
                 results[name] = reused["integration"]
                 continue

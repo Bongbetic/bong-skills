@@ -38,7 +38,7 @@ class Phase2Tests(unittest.TestCase):
         self.assertEqual(rev["advanced"], ["green", "review"])
         self.assertIn("commit", rev)
         self.assertIn("brief_file", rev)
-        answer = json.dumps({"commit": rev["commit"], "verdict": "pass", "findings": []})
+        answer = json.dumps({"commit": rev["commit"], "verdict": "pass", "findings": [], "criteria": {"AC-1": "checked by the test"}})
         with mock.patch.object(bong_build.sys, "stdin", io.TextIOWrapper(io.BytesIO(answer.encode("utf-8")))):
             done = c.ok("review", "1-T1", "--result", "-", "--advance", "--compact")
         self.assertEqual(done["delivered"], "branch")
@@ -71,7 +71,7 @@ class Phase2Tests(unittest.TestCase):
         self.assertEqual(refused.get("code"), "MISSING_LENS_EVIDENCE")
         good_file = Path(c.top) / "lens-pass.json"
         good_file.write_text(json.dumps({
-            "commit": rev["commit"], "verdict": "pass", "findings": [],
+            "commit": rev["commit"], "verdict": "pass", "findings": [], "criteria": {"AC-1": "checked by the test"},
             "lenses": {"security": "Checked input types and bounds."}
         }), encoding="utf-8")
         self.assertEqual(c.ok("review", "1-T1", "--result", str(good_file))["status"], "passed")
@@ -265,6 +265,9 @@ class Phase3Tests(unittest.TestCase):
         c = self.case
         created = c.ok("plan", "new", "docs/plans/feat.md", "--lane", "L2")
         self.assertEqual(created["lane"], "L2")
+        feat = c.repo / "docs/plans/feat.md"  # The scaffold's placeholder source is lint's error until the user names one.
+        feat.write_text(feat.read_text(encoding="utf-8").replace("- <path to the requirements document> | current",
+                                                                 "- docs/spec.md | current"), encoding="utf-8")
         lint = c.ok("plan", "lint", "docs/plans/feat.md")
         self.assertEqual(lint["status"], "ok")
         # Bounded glob: allows creating new files matching the glob!
