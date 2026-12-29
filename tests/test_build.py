@@ -226,7 +226,8 @@ class BuildTests(unittest.TestCase):
         os.environ["PATH"] = f"{fake}:{os.environ['PATH']}"
         # No real harness detection or model listing in tests.
         for name, value in (("capabilities", {"status": "ok", "harness": "codex", "models": [{"id": "small"}]}),
-                            ("detect", {"harness": "codex"})):
+                            ("detect", {"harness": "codex"}),
+                            ("models", {"source": "codex debug models", "models": [{"id": "small"}, {"id": "large"}]})):
             patch = mock.patch.object(bong_build.bong_harness, name, return_value=value)
             patch.start()
             self.addCleanup(patch.stop)
@@ -665,9 +666,10 @@ class BuildTests(unittest.TestCase):
             result = self.run_cmd("green", "1-T1")
             self.assertEqual(result["status"], "failed" if n < 3 else "stopped")
             self.assertEqual(result["tries"], n)
-        self.assertIn("(1) diagnose", result["next"])
-        self.assertIn("(2) continue in-place", result["next"])
-        self.assertIn("(4) abandon", result["next"])
+        # The choices sit in `options` (one per label, each with its command); `next` tells the user to choose one.
+        self.assertEqual(result["next"], bong_build.CHOOSE_OPTIONS)
+        self.assertEqual([o["label"] for o in result["options"]], ["diagnose", "continue", "amend", "abandon"])
+        self.assertTrue(all(o["command"].startswith("python3 ") and o["what"] for o in result["options"]))
         self.write("src/calc.py", GOOD)
         self.refused("green", "1-T1", contains="not at this step")
         self.refused("abandon", "1-T1", contains="confirmation")
@@ -2020,7 +2022,7 @@ class BuildTests(unittest.TestCase):
 
     def test_the_review_brief_asks_for_a_test_past_each_limit(self) -> None:
         self.to_green()
-        self.assertIn("A limit, cap or boundary needs a test past it, one that fails if the limit is removed", self.ok("review", "1-T1")["brief"])
+        self.assertIn("each limit, cap or boundary needs a test past it that fails if the limit is removed", self.ok("review", "1-T1")["brief"])  # Changed wording: one list now.
 
     # A keeps criterion first, with redos and blocked reviews ----------------------------------------------
 

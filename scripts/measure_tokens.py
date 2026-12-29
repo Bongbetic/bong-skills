@@ -122,14 +122,6 @@ def fixture(scenario, compact, count):
             btext = Path(path).read_text(encoding="utf-8")
             role = "reviewer" if command in ("review", "finish") or (command == "green" and "review" in (out.get("advanced") or [])) else "worker"
             sizes[role] += count(btext)
-            if role == "worker":
-                sizes["worker_required_read_bytes"] += count(btext)
-                for line in btext.splitlines():
-                    if line.startswith("- ") and "/briefs/ctx-" in line:
-                        sp_path = Path(line[2:].strip())
-                        if sp_path.is_file() and str(sp_path) not in seen:
-                            seen.add(str(sp_path))
-                            sizes["worker_required_read_bytes"] += count(sp_path.read_text(encoding="utf-8"))
         return out
 
     try:

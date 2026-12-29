@@ -385,12 +385,17 @@ class HarnessTests(unittest.TestCase):
         path = self.c.top / "advance-pass.json"
         path.write_text(json.dumps({"commit": brief["commit"], "verdict": "pass", "findings": []}))
         out = self.c.ok("review", "1-T1", "--result", str(path), "--advance", "--compact")
-        self.assertIn("begin:1-T2", out["advanced"])
+        # Pause: the merge is advanced, but T2 is not begun in this chat. `next` names its begin; the hint says resume.
+        self.assertEqual(out["advanced"], ["review", "merge"])
         self.assertIn("resume", out["session_hint"])
+        self.assertIn("begin", out["next"])
+        self.assertIn("1-T2", out["next"])
+        state = json.loads(next((self.c.top / "home" / "projects").glob("*/state.json")).read_text())
+        self.assertEqual(state["tickets"]["1-T2"]["attempts"], [])
 
     def test_worker_briefs_carry_the_reviewer_checks_and_the_lens_text(self) -> None:
-        for text in bong_build.REVIEW_BLOCKS.values():
-            self.assertLessEqual(len(text.encode("utf-8")), 450)
+        for items in bong_build.REVIEW_CRITERIA.values():  # Renamed from REVIEW_BLOCKS; now a tuple of checks per part.
+            self.assertLessEqual(len("; ".join(items).encode("utf-8")), 450)
         self.assertEqual(self.c.accept(text=make_plan(review="deep (security)"))["status"], "ok")
         brief = Path(self.c.ok("begin", "1-T1", "--compact")["brief_file"]).read_text()
         self.assertIn("The reviewer blocks on these.", brief)

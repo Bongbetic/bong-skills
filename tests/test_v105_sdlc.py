@@ -337,39 +337,6 @@ class Phase6PackingAndRecoveryTests(unittest.TestCase):
         self.case.setUp()
         self.addCleanup(self.case.doCleanups)
 
-    def test_r8_priority_packer_spills_without_truncating_and_refuses_hard_limit(self) -> None:
-        import os
-        import bong_build
-        c = self.case
-        c.accept()
-        prev = os.getcwd()
-        os.chdir(c.repo)
-        p = None
-        try:
-            p = bong_build.Project()
-            # Multibyte UTF-8 mandatory sections > inline_limit spill cleanly intact into ctx-*.md
-            sections = [
-                (1, "Scope", "é" * 1600),
-                (2, "Criteria", "α" * 1600),
-                (3, "Design", "中" * 1000),
-                (7, "Supplementary", "note " * 300),
-            ]
-            inline, spilled = bong_build.pack_brief_sections(p, sections, inline_limit=4500, hard_limit=24576)
-            self.assertTrue(spilled)
-            self.assertIn("Required reading", inline)
-            for sp in spilled:
-                txt = Path(sp).read_text(encoding="utf-8")
-                self.assertTrue(txt.endswith("\n"))
-            # Mandatory tiers > hard_limit refuse with BRIEF_BUDGET_EXCEEDED
-            huge = [(1, "Scope", "x" * 15000), (2, "Criteria", "y" * 15000)]
-            with self.assertRaises(bong_build.Refusal) as ctx:
-                bong_build.pack_brief_sections(p, huge, inline_limit=4500, hard_limit=24576)
-            self.assertEqual(ctx.exception.code, "BRIEF_BUDGET_EXCEEDED")
-        finally:
-            if p is not None:
-                os.close(p.lock)
-            os.chdir(prev)
-
     def test_r11_parallel_recovery_capsule_via_resume_and_status_compact(self) -> None:
         c = self.case
         two = (

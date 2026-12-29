@@ -56,6 +56,12 @@ MUST_KEEP = {
         "old installation": "leave it untouched",
         "rules decision": "what project-specific rules must we follow",
         "design deferral": "decide later",
+        "model defaults may be skipped": "decide at each plan",
+        "unknown harness asked": "ask which it is",
+        "trust model reference": "trust-model.md",
+        "rules avoid half": "what should we avoid?",
+        "output unanswered is off": "unanswered: off",
+        "advance still stops": "advance still stops for approvals and failures",
     },
     "bong-plan": {
         "empty project stop": "no commits? stop before planning or reading scripts",
@@ -80,6 +86,7 @@ MUST_KEEP = {
         "subagent": SUBAGENT,
         "fallback": SAME_HARNESS,
         "literal touches": "literal:src/calc.mjs",
+        "refactor and characterize": "use `refactor`/`characterize` where apt",
     },
     "bong-prototype": {
         "production UI approval": "no production ui before approval",

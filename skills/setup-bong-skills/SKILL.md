@@ -5,11 +5,12 @@ description: Use when setting up Bong Skills in a project, checking prerequisite
 
 # Set up Bong Skills
 
-Bong Skills needs no installation in the project; records stay outside it. The scripts are in this skill's own `scripts` folder (`<scripts>` below). References: `references/protocol.md`, `references/trust-model.md`, `references/host-tools.md`, `references/human-decisions.md`, `references/interview.md`.
+Bong Skills needs no installation in the project. The scripts are in this skill's own `scripts` folder (`<scripts>`). References (`references/`): `protocol.md`, `trust-model.md`, `host-tools.md`, `human-decisions.md`, `interview.md`.
 
-1. **Check tools.** Run `python3 --version` (3.10+), `git --version`, and `python3 <scripts>/bong_build.py capabilities` (harness, models, `trackers`). If unclear, ask and rerun with `--harness <name>`. Mention `bong_build.py config` for personal defaults (`--compact on`, `--auto-advance on`).
-2. **Offer starter docs** from `templates/`: `AGENTS.md`, `docs/context.md`, `docs/rules.md`, `docs/principles.md`, `docs/design.md`. Copy only picked files; never overwrite an existing file (show additions and let the user decide).
-3. **Rules.** Ask: "What project-specific rules must we follow? What should we avoid?" Write answers to `docs/rules.md` if present/picked. No rules is valid.
-4. **Design.** Ask if the project has a UI. If yes and `docs/design.md` is empty/`pending`, offer `bong-prototype` now or "Decide later".
-5. **Legacy `.bong/`.** If `.bong/runtime/`, `.bong/scripts/`, or `.bong/config.json` exists, leave it untouched and read `references/legacy.md`.
-6. **Inventory** checks, CI, deploy, rollback, and monitoring from docs (never run release commands), then hand off to `bong-plan`.
+1. **Check tools.** Run `python3 --version` (3.10+), `git --version`, `python3 <scripts>/bong_build.py capabilities`. Unknown harness: ask which it is; never guess. Offer worker, reviewer and architect defaults from `model_menu` (your harness's question tool or a numbered list). Save picks only via `next`. Skipping means: decide at each plan.
+2. **Output.** Offer compact output and auto-advance, "on" recommended; save `config --compact on --auto-advance on` only if agreed. Unanswered: off. Advance still stops for approvals and failures, and after merges that leave tickets.
+3. **Starter docs.** Offer `templates/` docs; copy picks only; never overwrite an existing file: show additions; the user decides.
+4. **Rules.** Ask: "What project-specific rules must we follow? What should we avoid?" Write answers to `docs/rules.md` if present or picked; no rules is valid.
+5. **Design.** UI? If so and `docs/design.md` is empty/`pending`, offer `bong-prototype` now or "Decide later".
+6. **Legacy `.bong/`.** If present, leave it untouched; read `references/legacy.md`.
+7. **Inventory** checks, CI, deploy, rollback and monitoring from docs (never run release commands); hand off to `bong-plan`.

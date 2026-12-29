@@ -1580,19 +1580,6 @@ class Authority:
             row = db.execute("SELECT * FROM attempts WHERE project=? AND parent=? AND assignment=? AND attempt_key=?", (project_id, parent, assignment, attempt_key)).fetchone()
             return None if row is None else dict(row)
 
-    def require_phase(self, project_id, parent, assignment, attempt_key, owner_generation,
-                      decision_snapshot, work_grant_id, *, writer_phase=None):
-        """Revalidate a phase grant when accepting a result, including after settlement."""
-        self._project(project_id)
-        context = {"project": project_id, "parent": parent, "assignment": assignment,
-                   "attempt": attempt_key, "phase": writer_phase}
-        if not callable(self._settlement_verifier) or self._settlement_verifier(context, "phase_grant", decision_snapshot) is not True:
-            raise AuthorityError("result source or scoped access is unverified")
-        with self._transaction(owner_generation, readonly=True) as db:
-            parent = self._parent(db, project_id, parent)
-            return self._require_result_phase(db, project_id, parent, assignment, attempt_key,
-                                              owner_generation, decision_snapshot, work_grant_id, writer_phase)
-
     def _require_result_phase(self, db, project_id, parent, assignment, attempt_key, owner_generation,
                               decision_snapshot, work_grant_id, writer_phase):
         if (not isinstance(decision_snapshot, dict)

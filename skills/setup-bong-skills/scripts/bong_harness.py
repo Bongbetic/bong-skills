@@ -25,8 +25,19 @@ def _codex_models(text: str) -> list[dict[str, Any]]:
     items = data.get("models") if isinstance(data, dict) else None
     if not isinstance(items, list):
         raise ValueError("unexpected model catalog")
-    return [{"id": item["slug"], "efforts": [level["effort"] for level in item.get("supported_reasoning_levels", [])]}
-            for item in items if item.get("visibility") == "list"]
+    found: list[dict[str, Any]] = []
+    for item in items:  # A malformed row makes the whole listing count as failed, like any other failed listing.
+        if not isinstance(item, dict):
+            raise ValueError("unexpected model row")
+        if item.get("visibility") != "list":
+            continue
+        slug = item.get("slug")
+        if not isinstance(slug, str) or not slug.strip():
+            raise ValueError("model without a slug")
+        levels = item.get("supported_reasoning_levels")
+        efforts = [level["effort"] for level in levels or [] if isinstance(level, dict) and isinstance(level.get("effort"), str)]
+        found.append({"id": slug.strip(), "efforts": efforts})
+    return found
 
 
 def _pi_models(text: str) -> list[dict[str, Any]]:
@@ -51,6 +62,25 @@ def _copilot_models(text: str) -> list[dict[str, Any]]:
                 break
     if not found:
         raise ValueError("no model names in the help text")
+    return found
+
+
+_ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+
+
+def _agy_models(text: str) -> list[dict[str, Any]]:
+    """Rows of `agy models`: a slug, a tab, then the display name the subagent tool accepts (the second column only).
+    Colour codes are removed first. Other lines are skipped."""
+    found: list[dict[str, Any]] = []
+    for line in text.splitlines():
+        columns = _ANSI.sub("", line).split("\t")
+        if len(columns) < 2:
+            continue
+        slug, name = columns[0].strip(), columns[1].strip()
+        if re.fullmatch(r"[A-Za-z0-9._-]+", slug) and name:
+            found.append({"id": name, "slug": slug})
+    if not found:
+        raise ValueError("no model rows")
     return found
 
 
@@ -90,8 +120,8 @@ HARNESSES: dict[str, dict[str, Any]] = {
     "antigravity": {
         "markers": ("ANTIGRAVITY_CONVERSATION_ID",),
         "processes": ("agy", "antigravity", "Antigravity", "language_server"), "binary": "agy",
-        "weak": (("ANTIGRAVITY_AGENT", "1"),), "list": None, "resumable": True,
-        "aliases": ("inherit", "pro", "flash", "flash_lite"),
+        "weak": (("ANTIGRAVITY_AGENT", "1"),), "list": (("models",), _agy_models), "resumable": True,
+        "aliases": ("inherit", "pro", "flash", "flash_lite"), "keep_on_list": ("inherit",),
         "current": (None, None),
         "delegate": "invoke_subagent tool with its Model parameter",
     },
@@ -220,17 +250,53 @@ def models(name: str, env: Mapping[str, str], run: Callable[[list[str]], str] = 
     if current and item.get("provider") and env.get(item["provider"]):
         current = f"{env[item['provider']]}/{current}"
     result: dict[str, Any] = {"current": {"model": current or None, "effort": (env.get(effort_key) if effort_key else None) or None}}
+    aliases = [{"id": alias} for alias in item.get("aliases", ())]
     if item["list"] is None:
-        return {**result, "source": "aliases", "models": [{"id": alias} for alias in item["aliases"]],
+        return {**result, "source": "aliases", "models": aliases,
                 "note": "This harness has no listing command. Prefer the models its delegation tool offers, or type a full name."}
     args, parse = item["list"]
     binary = shutil.which(item["binary"])
     try:
         if binary is None:
             raise OSError(f"{item['binary']} is not on PATH")
-        return {**result, "source": " ".join((item["binary"], *args)), "models": parse(run([binary, *args]))}
+        listed = parse(run([binary, *args]))
     except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError) as exc:
+        if aliases:  # The aliases still work when the listing does not.
+            return {**result, "source": "aliases", "models": aliases,
+                    "note": f"Listing failed: {type(exc).__name__}. Choose one of these aliases or type a full name."}
         return {**result, "source": "unavailable", "models": [], "note": f"Choose from the model picker or type a name. Listing failed: {type(exc).__name__}"}
+    kept = [{"id": alias} for alias in item.get("keep_on_list", ())]
+    return {**result, "source": " ".join((item["binary"], *args)), "models": [*listed, *kept]}
+
+
+EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max", "ultra", "persistent"})
+NAME_FORMAT = 'Pass "<family> (<effort>)" with one listed effort, or "<family>" alone when that name is listed.'
+
+
+def model_families(models: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Group listed models into families, keeping the harness order. "Gemini Helium (High)" is family "Gemini
+    Helium" with effort "High"; a trailing parenthesis that is not an effort word stays part of the name."""
+    grouped: dict[str, list[str]] = {}
+    bare: set[str] = set()  # families whose bare name is listed too; only they need the marker when efforts exist
+    for model in models:
+        match = re.fullmatch(r"(.*\S) \(([^()]+)\)", model["id"])
+        family, effort = (match.group(1), match.group(2)) if match and match.group(2).lower() in EFFORTS else (model["id"], None)
+        efforts = grouped.setdefault(family, [])
+        if effort is None:
+            bare.add(family)
+        for item in [effort, *(model.get("efforts") or [])]:
+            if item and item not in efforts:
+                efforts.append(item)
+    return [{"family": family, **({"efforts": efforts} if efforts else {}),
+             **({"bare": True} if efforts and family in bare else {})} for family, efforts in grouped.items()]
+
+
+def accepted_names(models: list[dict[str, Any]]) -> set[str]:
+    """Names the harness list supports: each listed id, each slug, and each family with one of its efforts."""
+    names = {model["id"] for model in models} | {model["slug"] for model in models if model.get("slug")}
+    for item in model_families(models):
+        names.update(f"{item['family']} ({effort})" for effort in item.get("efforts", []))
+    return names
 
 
 def surface(name: str, env: Mapping[str, str]) -> str:

@@ -7,9 +7,9 @@ description: Use when planning features, multi-file edits, new projects, or non-
 
 `<scripts>` is the `setup-bong-skills/scripts` folder beside this skill's folder.
 
-## 1. Pick a lane (read-only first)
+## 1. Pick a lane
 
-No commits? Stop before planning or reading scripts. Ask for Git name/email and offer first commit (`git init`, `.gitignore`, `README`). Never invent an identity. Wait for approval.
+No commits? Stop before planning or reading scripts. Ask for Git name/email and offer a first commit. Never invent an identity. Wait for approval.
 
 | Lane | When | Process |
 | --- | --- | --- |
@@ -24,21 +24,21 @@ Inspect docs/ADRs/designs/plans. Ask which are current; reuse `Sources`; keep ID
 
 ## 3. Ask only what changes the result
 
-L3: ask relevant `references/interview.md` tags. For `standard`/`critical`, ask whether to enable/omit `bong-release`. Missing/`pending` `docs/design.md` on UI → run `bong-prototype`.
+L3: ask relevant `references/interview.md` tags. For `standard`/`critical`, ask to enable/omit `bong-release`. Missing/`pending` `docs/design.md` on UI: run `bong-prototype`.
 
 ## 4. Write the spec
 
-Save `docs/plans/<name>.md` (`plan new`/`plan lint`; `--greenfield`, `--from-investigation <id>`) per `references/plan-format.md` & `references/readiness.md`.
-- Lint fallback: 1st fail → inline `fix`; 2nd → `reference_section`; ≥3 → full reference.
+Save `docs/plans/<name>.md` (`plan new`/`plan lint`; `--greenfield`, `--from-investigation <id>`) per `references/plan-format.md` & `readiness.md`.
+- Lint fallback: inline `fix`, then `reference_section`, then the full reference.
 - A `tdd` criterion describes something that does not work yet; `(keeps)` only if passing. Use `refactor`/`characterize` where apt.
 - UI binds `Design: docs/design.md#<screen>` (`Status: active`, `current`).
-- `Touches`: `literal:<path>` (e.g. `literal:src/calc.mjs`) or bounded `glob:<dir/**>`.
+- `Touches`: `literal:src/calc.mjs` or bounded `glob:<dir/**>`.
 - A current source with `REQ-<n>` headings gets a `- Requirement REQ-<n>: <text> | Tickets: ...` row (or `| Deferred: <reason>`).
 
 ## 5. Architecture review (>1 ticket)
 
-Ask which model reviews. Start a fresh reviewer with your harness's own subagent tool (or a fresh session of the same harness). Share plan/docs read-only for `{"blockers":[],"concerns":[],"alternatives":[]}`. A blocker is wrong or unbuildable, not work the plan already contains. The user decides every blocker; write only what the user said (`- Blocker: <t> | Decision: <t>`, or `- Skipped by user: <r>`).
+Ask which model reviews; start a fresh reviewer with your harness's own subagent tool (or a fresh session of the same harness). Share plan/docs read-only for `{"blockers":[],"concerns":[],"alternatives":[]}`. A blocker is wrong or unbuildable, not work the plan already contains. The user decides every blocker; write only what the user said (`- Blocker: <t> | Decision: <t>`, or `- Skipped by user: <r>`).
 
 ## 6. Preview and accept
 
-Run `python3 <scripts>/bong_build.py accept --compact --require-readiness <plan>`. Show plan, release choice, models (reviewer ≥ worker). Only after they approve, run `accept` from `next`, show `warnings`.
+Run `python3 <scripts>/bong_build.py accept --compact --require-readiness <plan>`. Show the plan; offer choices with your harness's own question tool or a numbered list; never pick for them: worker and reviewer from `model_menu` (reviewer ≥ worker), tracking and delivery from `options`, release enable/omit. Only after they approve, run `accept` from `next`, show `warnings`.

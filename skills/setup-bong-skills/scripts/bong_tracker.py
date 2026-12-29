@@ -989,23 +989,23 @@ def lint_plan(source: Path | str, strict: bool = False) -> dict[str, Any]:
     format_lines = re.findall(r"(?m)^Bong plan format: (\S+)\s*$", visible)
     format_headers = re.findall(r"(?m)^Bong plan format:.*$", visible)
     current = format_lines == ["2"]
+    domains = re.findall(r"(?m)^- Domain ([a-z]+): (resolved|n/a|deferred) \| (.+)$", visible)
     if strict or format_headers:
         if not current or len(format_headers) != 1:
             errors.append(_finding(None, None, "plan-format", "exactly one Bong plan format: 2 line is required"))
-        if current:
-            domains = re.findall(r"(?m)^- Domain ([a-z]+): (resolved|n/a|deferred) \| (.+)$", visible)
-            raw_domains = re.findall(r"(?m)^- Domain .*$", visible)
-            if len(raw_domains) != len(domains):
-                errors.append(_finding(None, None, "domain-format", "malformed domain row"))
-            for domain in PLAN_DOMAINS:
-                rows = [(state, detail) for name, state, detail in domains if name == domain]
-                if len(rows) != 1 or _plan_placeholder(rows[0][1]):
-                    errors.append(_finding(None, None, "domain", f"domain {domain} needs exactly one disposition and rationale"))
-                elif rows[0][0] == "deferred" and not re.search(r"owner=\S+.*gate=\S+", rows[0][1]):
-                    errors.append(_finding(None, None, "domain-deferred", f"domain {domain} needs owner and gate"))
-            extra = [name for name, _, _ in domains if name not in PLAN_DOMAINS]
-            if extra:
-                errors.append(_finding(None, None, "domain-unknown", f"unknown domains: {', '.join(extra)}"))
+    if current and strict:  # The 20 domain dispositions are checked only by strict callers, not by normal lint or accept.
+        raw_domains = re.findall(r"(?m)^- Domain .*$", visible)
+        if len(raw_domains) != len(domains):
+            errors.append(_finding(None, None, "domain-format", "malformed domain row"))
+        for domain in PLAN_DOMAINS:
+            rows = [(state, detail) for name, state, detail in domains if name == domain]
+            if len(rows) != 1 or _plan_placeholder(rows[0][1]):
+                errors.append(_finding(None, None, "domain", f"domain {domain} needs exactly one disposition and rationale"))
+            elif rows[0][0] == "deferred" and not re.search(r"owner=\S+.*gate=\S+", rows[0][1]):
+                errors.append(_finding(None, None, "domain-deferred", f"domain {domain} needs owner and gate"))
+        extra = [name for name, _, _ in domains if name not in PLAN_DOMAINS]
+        if extra:
+            errors.append(_finding(None, None, "domain-unknown", f"unknown domains: {', '.join(extra)}"))
 
     has_title = _plan_has_title(lines)
     if not has_title:
@@ -1028,7 +1028,7 @@ def lint_plan(source: Path | str, strict: bool = False) -> dict[str, Any]:
         errors.extend(_ticket_errors(ticket, ids))
         warnings.extend(_ticket_warnings(ticket))
     if current:
-        errors.extend(_current_plan_errors(visible, domains, tickets))
+        errors.extend(_current_plan_errors(visible, domains if strict else [], tickets))
     if not duplicates:
         # With a repeated id the blocker graph is ambiguous; the duplicate-id error is the one to fix first.
         errors.extend(_cycle_errors(tickets))

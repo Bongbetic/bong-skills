@@ -102,8 +102,9 @@ class ModelTests(unittest.TestCase):
         self.assertEqual(self.listed("pi", PI, env)["current"], {"model": "acme/fast-1", "effort": "high"})
 
     def test_claude_code_runs_nothing(self) -> None:
+        # antigravity now lists with its own command when agy is installed; without the binary it runs nothing either.
         for name in ("claude-code", "antigravity"):
-            with self.subTest(name=name):
+            with self.subTest(name=name), mock.patch.object(bong_harness.shutil, "which", return_value=None):
                 result = bong_harness.models(name, {}, lambda argv: self.fail("no command expected"))
                 self.assertEqual(result["source"], "aliases")
 

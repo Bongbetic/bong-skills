@@ -136,7 +136,9 @@ class Phase3Tests(unittest.TestCase):
             c.write("src/calc.py", f"def sub(a, b): return {expr}\n")
             res = c.run_cmd("green", "1-T1")
         self.assertEqual(res["status"], "stopped")
-        self.assertIn("(2) continue in-place", res["next"])
+        # The choices sit in `options`; `next` tells the user to choose one of them.
+        self.assertEqual(res["next"], "Ask the user to choose one of options and run only the command they pick.")
+        self.assertIn("continue", [o["label"] for o in res["options"]])
         # Non-destructive continue preview then confirm in the SAME worktree
         cprev = c.ok("continue", "1-T1", "--more-tries", "2", "--worker-model", "stronger")
         self.assertTrue(cprev["preview"])
