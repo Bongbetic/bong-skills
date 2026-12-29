@@ -630,7 +630,7 @@ class Phase4Tests(unittest.TestCase):
         self.assertIn("Resume the worker", f1["next"])
         c.write("src/calc.py", "def sub(a, b): return a * b\n")
         f2 = c.run_cmd("green", "1-T1", "--compact")
-        self.assertFalse(f2["worker_resumable"])
+        self.assertFalse(f2.get("worker_resumable", False))
         self.assertNotIn("delta_file", f2)
         self.assertIn("Start a fresh worker", f2["next"])
 

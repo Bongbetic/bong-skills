@@ -3,10 +3,12 @@ requirement IDs of any style, scaffolds that lint clean, readiness script checks
 from __future__ import annotations
 
 import contextlib
+import inspect
 import json
 import os
 import re
 import subprocess
+import sysconfig
 import tempfile
 import types
 import unittest
@@ -1222,7 +1224,7 @@ class RequirementWordingTests(unittest.TestCase):
             text = self.brief_for(Path(folder), SPEC_WORDING, {"sections": ["docs/spec.md#FR-1 Login"]})
         self.assertEqual(text, "")
 
-    def test_the_block_is_capped_and_each_wording_is_cut_to_300_characters(self) -> None:
+    def test_the_block_is_capped_and_each_wording_is_cut_to_600_characters_with_a_mark(self) -> None:
         spec = "".join(f"### FR-{n} Topic\n" + "word " * 120 + "\n\n" for n in range(1, 13))
         ids = [f"FR-{n}" for n in range(1, 13)]
         with tempfile.TemporaryDirectory(prefix="bong-wording-") as folder:
@@ -1230,7 +1232,8 @@ class RequirementWordingTests(unittest.TestCase):
         self.assertLessEqual(len(text.encode("utf-8")), bong_build.REQUIREMENT_BRIEF_MAX)
         lines = [line for line in text.splitlines() if line.startswith("| ")]
         self.assertTrue(lines)
-        self.assertTrue(all(len(line.split("): ", 1)[1]) <= 300 for line in lines))
+        self.assertTrue(all(len(line.split("): ", 1)[1]) <= 600 + len(" … (cut; continues at line 1)") for line in lines))
+        self.assertTrue(all("(cut; continues at line " in line for line in lines if len(line) > 640))
 
 
 class WordingSourceTests(unittest.TestCase):
@@ -2256,3 +2259,542 @@ class RoundSevenTests(CaseTests):
         self.assertIsNone(bong_build_checks.empty_run(1, "bash: jest: command not found\n"))
         self.assertIsNone(bong_build_checks.empty_run(1, "No tests found, exiting with code 1\nsh: 1: jest: not found\n"))
         self.assertIsNotNone(bong_build_checks.empty_run(1, "No tests found, exiting with code 1\n"))  # Jest called directly.
+
+
+# Round eight: efficiency. Briefs name their folder once, large documents are searched, failure text is cleaned, and
+# compact output leaves out empty and default fields.
+SRS_FILLER = "Filler line for a long document.\n"  # 33 bytes a line.
+SAMPLE_TRACE = """Ticket tests: 1 test(s) did not pass
+Traceback (most recent call last):
+  File "/home/u/.cache/tmp/bong-run-s4k3/checkout/tests/test_calc.py", line 7, in test_sub
+    self.assertEqual(sub(5, 3), 2)
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^
+  File "/home/u/.local/share/uv/python/cpython-3.13/lib/python3.13/unittest/case.py", line 907, in assertEqual
+    assertion_func(first, second, msg=msg)
+  File "/home/u/.cache/tmp/bong-run-s4k3/runner.py", line 20, in call
+    return method(*args, **kwargs)
+  File "<frozen importlib._bootstrap>", line 488, in _call
+  File "/home/u/proj/.bong/worktrees/1-T1-a1/src/calc.py", line 4, in sub
+    return a - b
+AssertionError: 8 != 2
+"""
+
+
+class RoundEightTests(CaseTests):
+
+    def start_with_source(self) -> None:
+        self.commit("docs/prd.md", "# PRD\n\nSubtraction reads two numbers.\n")
+        text = plan_text().replace("## Tickets", "## Sources\n- docs/prd.md | current\n\n## Tickets", 1)
+        self.assertEqual(self.accept_text(text)["status"], "ok")
+
+    def test_item1_a_brief_names_its_folder_once_and_gives_documents_relative_to_it(self) -> None:
+        self.start_with_source()
+        begin = self.c.ok("begin", "1-T1")
+        folder = begin["worktree"]
+        self.assertEqual(begin["brief"].count(folder), 1)
+        self.assertIn("docs/prd.md", begin["brief"])
+        self.assertNotIn(str(Path(folder) / "docs/prd.md"), begin["brief"])
+
+    def test_item1_the_review_brief_runs_its_git_diff_in_the_copy_with_git_c(self) -> None:
+        self.start_with_source()
+        self.c.ok("begin", "1-T1")
+        self.c.write("tests/test_calc.py", tb.TEST)
+        self.c.ok("red", "1-T1")
+        self.c.write("src/calc.py", tb.GOOD)
+        self.c.ok("green", "1-T1")
+        review = self.c.ok("review", "1-T1")
+        copy = review["brief"].split("Work only in ", 1)[1].split(",", 1)[0]
+        self.assertIn(f"See the change with: git -C {copy} diff", review["brief"])
+        self.assertEqual(re.findall(r"\bgit (?!-C )\w+", review["brief"]), [])  # Every brief command works from any directory.
+
+    def test_item1_the_re_recorded_tests_check_runs_its_git_diff_with_git_c(self) -> None:
+        self.start_with_source()
+        self.c.ok("begin", "1-T1")
+        self.c.write("tests/test_calc.py", tb.TEST)
+        self.c.ok("red", "1-T1")
+        self.c.write("tests/test_calc.py", tb.TEST + "\n# re-recorded\n")
+        self.c.ok("red", "1-T1", "--redo")
+        self.c.write("src/calc.py", tb.GOOD)
+        self.c.ok("green", "1-T1")
+        review = self.c.ok("review", "1-T1")
+        copy = review["brief"].split("Work only in ", 1)[1].split(",", 1)[0]
+        self.assertIn(f"Check they were not weakened: git -C {copy} diff ", review["brief"])
+        self.assertEqual(re.findall(r"\bgit (?!-C )\w+", review["brief"]), [])
+
+    def test_item2_a_large_document_is_searched_and_a_small_one_is_not(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder) / "docs").mkdir()
+            (Path(folder) / "docs/big.md").write_text("# Big\n" + SRS_FILLER * 270, encoding="utf-8")  # 9 KB
+            (Path(folder) / "docs/small.md").write_text("# Small\n", encoding="utf-8")
+            plan = {"path": "docs/plans/sub.md", "sources": {"docs/big.md": "x", "docs/small.md": "y"}}
+            ticket = {"ref": "T1", "sections": [], "criteria": [], "method": "tdd"}
+            text = bong_build.sources_line(plan, folder, ticket=ticket, inline=True)
+        self.assertIn("docs/big.md (9 KB; search it for this ticket's requirement IDs and headings", text)
+        self.assertIn("docs/small.md", text)
+        self.assertNotIn("docs/small.md (", text)
+        self.assertNotIn(folder, text)
+
+    def test_item2_a_large_document_with_a_requirement_gives_the_line_to_start_at(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            body = "# Big\n" + SRS_FILLER * 10 + "- FR-1: subtraction reads two numbers.\n" + SRS_FILLER * 260
+            (Path(folder) / "docs").mkdir()
+            (Path(folder) / "docs/big.md").write_text(body, encoding="utf-8")
+            plan = {"path": "docs/plans/sub.md", "sources": {"docs/big.md": bong_build.sha(body.encode("utf-8"))},
+                    "requirements": [{"id": "FR-1", "tickets": {"T1": "1"}, "text": "subtraction reads two numbers."}]}
+            ticket = {"ref": "T1", "sections": [], "criteria": [], "method": "tdd"}
+            text = bong_build.sources_line(plan, folder, ticket=ticket, inline=True)
+        self.assertIn("docs/big.md (9 KB; start at line 12, and search it", text)
+
+    def test_item2_the_final_review_reads_a_large_document_in_parts_and_compares_all_of_it(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder) / "docs").mkdir()
+            (Path(folder) / "docs/big.md").write_text("# Big\n" + SRS_FILLER * 270, encoding="utf-8")
+            plan = {"path": "docs/plans/sub.md", "sources": {"docs/big.md": "x"}}
+            ticket = {"ref": "T1", "sections": [], "criteria": [], "method": "tdd"}
+            text = bong_build.sources_line(plan, folder, True, tickets=[ticket], everything=True)
+        self.assertIn("docs/big.md (9 KB; read all of it, in parts if needed)", text)
+        self.assertNotIn("search it", text)
+
+    def test_item3_failure_text_keeps_the_assertion_and_project_frames_and_drops_the_rest(self) -> None:
+        text = bong_build_checks.clean_failure_text(SAMPLE_TRACE, ("/home/u/proj/.bong/worktrees/1-T1-a1",))
+        for kept in ("AssertionError: 8 != 2", 'File "tests/test_calc.py", line 7', 'File "src/calc.py", line 4', "return a - b"):
+            self.assertIn(kept, text)
+        for dropped in ("unittest/case.py", "runner.py", "<frozen", "bong-run-", "checkout/", "worktrees/", "/home/"):
+            self.assertNotIn(dropped, text)
+
+    def test_item3_paths_lose_only_this_runs_folder_and_relative_paths_and_urls_never_change(self) -> None:
+        worktree = "/home/u/proj/.bong/worktrees/1-T1-a1"
+        text = ("Traceback (most recent call last):\n"
+                f'  File "{worktree}/src/calc.py", line 4, in sub\n    return a - b\n'
+                '  File "src/checkout/cart.js", line 3, in pay\n    see http://host/checkout/pay\n'
+                '  File "/home/u/.cache/tmp/bong-run-s4k3/checkout/tests/test_calc.py", line 7, in test_sub\n'
+                "    self.assertEqual(sub(5, 3), 2)\nAssertionError: 8 != 2\n")
+        cleaned = bong_build_checks.clean_failure_text(text, (worktree,))
+        self.assertIn('File "src/calc.py", line 4, in sub', cleaned)
+        self.assertIn('File "src/checkout/cart.js", line 3, in pay', cleaned)
+        self.assertIn("see http://host/checkout/pay", cleaned)
+        self.assertIn('File "tests/test_calc.py", line 7, in test_sub', cleaned)
+        self.assertIn(f"{worktree}/src/calc.py", bong_build_checks.clean_failure_text(text))  # Only a known folder goes.
+
+    def test_item3_frames_named_like_the_runner_or_unittest_stay_when_they_are_project_code(self) -> None:
+        std = sysconfig.get_paths()["stdlib"]
+        text = ("Traceback (most recent call last):\n"
+                '  File "/proj/src/task_runner.py", line 4, in run\n    return go()\n'
+                '  File "/proj/tests/unittest/test_x.py", line 9, in test_x\n    check()\n'
+                f'  File "{std}/unittest/case.py", line 907, in assertEqual\n    fail()\n'
+                '  File "/home/u/.cache/tmp/bong-run-ab12cd34/runner.py", line 20, in call\n    run()\n'
+                '  File "/proj/src/calc.py", line 2, in sub\n    return a\n'
+                "AssertionError: boom\n")
+        cleaned = bong_build_checks.clean_failure_text(text)
+        for kept in ("/proj/src/task_runner.py", "/proj/tests/unittest/test_x.py", "/proj/src/calc.py", "AssertionError: boom"):
+            self.assertIn(kept, cleaned)
+        for dropped in ("unittest/case.py", "bong-run-ab12cd34/runner.py"):
+            self.assertNotIn(dropped, cleaned)
+
+    def test_item3_a_traceback_of_only_non_project_frames_keeps_its_last_frame(self) -> None:
+        std = sysconfig.get_paths()["stdlib"]
+        text = (f'Traceback (most recent call last):\n  File "{std}/unittest/case.py", line 907, in assertEqual\n'
+                "    fail()\n  File \"/home/u/.cache/tmp/bong-run-ab12cd34/runner.py\", line 20, in call\n    run()\n"
+                "AssertionError: boom\n")
+        cleaned = bong_build_checks.clean_failure_text(text)
+        self.assertEqual(cleaned.count("File "), 1)
+        self.assertIn('File "/home/u/.cache/tmp/bong-run-ab12cd34/runner.py", line 20, in call', cleaned)
+        self.assertNotIn("case.py", cleaned)
+        self.assertIn("AssertionError: boom", cleaned)
+
+    def test_item4_the_protocol_says_when_a_full_suite_pass_is_reused(self) -> None:
+        text = (helpers.REPO_ROOT / "skills/setup-bong-skills/references/protocol.md").read_text(encoding="utf-8")
+        self.assertIn("for that commit, or when only the plan's own documents changed since", text)
+
+    def test_item3_a_repair_delta_sends_only_what_the_warm_worker_lacks(self) -> None:
+        text = bong_build.repair_delta(None, {"ref": "T1", "tests": ["tests/test_calc.py"]},
+                                       {"worktree": "/w/t1", "tries": 2}, "AssertionError: 8 != 2")
+        self.assertNotIn("Do not commit", text)
+        self.assertNotIn("Edit only", text)
+        self.assertIn("Problems:\nAssertionError: 8 != 2", text)
+        self.assertIn("make no production change", text)
+        self.assertTrue(text.endswith("Stop when fixed."))
+
+    def test_item4_compact_output_leaves_out_empty_and_default_fields_except_full_tests_at_green(self) -> None:
+        out = {"status": "ok", "warnings": [], "brief": None, "worker_resumable": False,
+               "retry_ledger": {"legacy_allowance": 0, "total_tries": 1, "applied_grants": []},
+               "model_menu": {"unlisted": []}, "full_tests": {"passed": None}}
+        self.assertEqual(bong_build.prune_empty(out, False),
+                         {"status": "ok", "retry_ledger": {"total_tries": 1}, "model_menu": {"unlisted": []}})
+        self.assertEqual(bong_build.prune_empty(out, True)["full_tests"], {"passed": None})
+
+    def test_item4_resume_states_a_single_ticket_step_once(self) -> None:
+        self.start_with_source()
+        self.c.ok("begin", "1-T1")
+        resume = self.c.ok("resume")
+        self.assertNotIn("next_by_ticket", resume)  # One open ticket: its full step is next, said once.
+        self.assertIn("1-T1", resume["next"])
+
+
+# Round nine: general sections of a source are named (and quoted when small), requirement wording is cut between words
+# with a mark that says where it continues, and a requirement's wording is read whole up to a blank line.
+SRS_RULES = ("# Library system\n\n## 1. Introduction\n\nThis document describes the library system.\n\n"
+             "## 2. Rules for every requirement\n\n- Every refusal raises ValueError.\n- Money is held in whole paise.\n\n"
+             "## 3. Loans\n\n### FR-1 Late fee\n\nA returned loan is charged 250 paise for each full day late.\n"
+             "The fee never exceeds the price of the item.\n"
+             "A negative number of days late, or a negative price, is refused.\n\n")
+
+
+class RoundNineTests(CaseTests):
+
+    TICKET = {"ref": "T1", "sections": [], "criteria": [], "method": "tdd", "lenses": []}
+
+    def make(self, docs: dict[str, str], rows=("FR-1",), source_when=None):
+        tmp = tempfile.TemporaryDirectory(prefix="bong-r9-")
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        for path, text in docs.items():
+            (root / path).parent.mkdir(parents=True, exist_ok=True)
+            (root / path).write_text(text, encoding="utf-8")
+        plan = {"path": "docs/plans/sub.md",
+                "sources": {path: bong_build.sha((root / path).read_bytes()) for path in docs},
+                "requirements": [{"id": rid, "tickets": {"T1": []}, "deferred": None, "text": ""} for rid in rows]}
+        if source_when:
+            plan["source_when"] = source_when
+        return root, plan
+
+    def general(self, root, plan, ticket=None, reviewer=False) -> str:
+        return bong_build.general_sections_text(plan, ticket, root, list(plan["sources"]), reviewer)
+
+    # Part A: general sections.
+
+    def test_the_setup_shaped_source_names_its_rules_section_and_quotes_it_as_data(self) -> None:
+        root, plan = self.make({"docs/srs.md": SRS_RULES})
+        text = self.general(root, plan, self.TICKET)
+        self.assertIn("The sources also have sections that may apply to every requirement; read these before you start: "
+                      "docs/srs.md: Rules for every requirement (lines 7-11), Introduction (lines 3-6).", text)
+        self.assertIn("| - Every refusal raises ValueError.", text)
+        self.assertNotIn("| This document describes", text)  # Only the rule-like section is quoted.
+
+    def test_a_source_without_general_sections_adds_no_line_at_all(self) -> None:
+        root, plan = self.make({"docs/spec.md": "# Spec\n\n### FR-1 Login\nThe user signs in.\n"})
+        self.assertEqual(self.general(root, plan, self.TICKET), "")
+        text = bong_build.sources_line(plan, root, ticket=self.TICKET, inline=True)
+        self.assertNotIn("also have sections", text)
+        self.assertNotIn("sections that may apply", text)
+
+    def test_rule_headings_come_first_then_document_order_and_at_most_eight_are_named(self) -> None:
+        notes = "".join(f"## Note {n}\n\nNote text {n}.\n\n" for n in range(1, 10))
+        spec = notes + "## Units\n\nMetres.\n\n## Security\n\nTLS only.\n\n### FR-1 Login\nThe user signs in.\n"
+        root, plan = self.make({"docs/spec.md": spec})
+        text = self.general(root, plan, self.TICKET)
+        labels = [label.strip() for label in re.findall(r"([^,:;]+?) \(lines \d+-\d+\)", text.splitlines()[0])]
+        self.assertEqual(labels[:2], ["Units", "Security"])
+        self.assertEqual(len(labels), 8)
+        self.assertIn("3 more general sections are not named.", text)
+
+    def test_the_naming_sentence_stays_within_500_bytes_and_says_how_many_are_left(self) -> None:
+        heads = "".join(f"## Rules group {n} " + "with a long descriptive title " * 4 + f"number {n}\n\nText {n}.\n\n"
+                        for n in range(1, 13))
+        root, plan = self.make({"docs/spec.md": heads + "### FR-1 Login\nThe user signs in.\n"})
+        text = self.general(root, plan, self.TICKET)
+        names = text.splitlines()[0].split("before you start: ", 1)[1].rsplit(". ", 1)[0]
+        self.assertLessEqual(len(names.encode("utf-8")), bong_build.GENERAL_NAMES_BYTES)
+        shown = names.count("(lines ")
+        self.assertIn(f"{12 - shown} more general sections are not named.", text)
+
+    def test_small_rule_text_is_quoted_and_large_rule_text_is_only_named(self) -> None:
+        big = "## Rules for storage\n\n" + ("Keep every record for seven years and never edit it. " * 30) + "\n\n"
+        root, plan = self.make({"docs/spec.md": big + "### FR-1 Login\nThe user signs in.\n"})
+        text = self.general(root, plan, self.TICKET)
+        self.assertIn("docs/spec.md: Rules for storage (lines 1-4)", text)
+        self.assertNotIn("| Keep every record", text)  # Over 1,200 bytes: pointed at, not quoted.
+        root, plan = self.make({"docs/spec.md": "## Rules\n\nNo rule is longer than this.\n\n### FR-1 Login\nx\n"})
+        self.assertIn("| No rule is longer than this.", self.general(root, plan, self.TICKET))
+
+    def test_text_already_inlined_by_source_sections_is_not_repeated_and_rules_doc_is_never_named(self) -> None:
+        spec = SRS_RULES
+        root, plan = self.make({"docs/srs.md": spec, "docs/rules.md": "## Project rules\n\nUse UTC.\n"})
+        ticket = {**self.TICKET, "sections": ["docs/srs.md#2. Rules for every requirement"]}
+        text = bong_build.sources_line(plan, root, ticket=ticket, inline=True)
+        self.assertEqual(text.count("Every refusal raises ValueError"), 1)  # Inlined once, through Source sections.
+        self.assertNotIn("Project rules", text)
+        self.assertNotIn("docs/rules.md: Project", text)
+
+    def test_a_source_with_no_requirement_ids_names_only_its_rule_headings(self) -> None:
+        root, plan = self.make({"docs/notes.md": "## 1. Introduction\n\nBackground.\n\n## Rules\n\nUse UTC.\n"})
+        text = self.general(root, plan, self.TICKET)
+        self.assertIn("docs/notes.md: Rules (lines 5-7)", text)
+        self.assertNotIn("Introduction", text)
+
+    def test_sections_under_a_requirement_heading_empty_sections_and_sections_naming_an_id_are_not_general(self) -> None:
+        text = ("# Spec\n\n## Rules\n\nUse UTC.\n\n### FR-1 Login\n\n#### Rules for login\n\nLock after five tries.\n\n"
+                "## Constraints\n\n### FR-2 Export\n\n## Errors\n\n- FR-3: an error code is kept.\n")
+        found = [(title, rules) for _, _, title, rules in bong_tracker.general_sections(text.splitlines())]
+        self.assertEqual(found, [("Rules", True)])
+
+    def test_planning_sources_never_reach_a_ticket_brief(self) -> None:
+        # A current source keeps the sources line in the brief, so the planning source is the only thing that could leak.
+        root, plan = self.make({"docs/notes.md": "## Rules\n\nPlanning only.\n\n",
+                                "docs/spec.md": "### FR-1 Login\nThe user signs in.\n"},
+                               source_when={"docs/notes.md": ["planning"]})
+        text = bong_build.sources_line(plan, root, ticket=self.TICKET, inline=True)
+        self.assertIn("docs/spec.md", text)
+        self.assertNotIn("notes.md", text)
+        self.assertNotIn("Planning only", text)
+
+    def test_headings_inside_a_code_fence_are_not_sections(self) -> None:
+        # The text after the fence belongs to no heading; a '# Rules' inside the fence must not claim it.
+        root, plan = self.make({"docs/spec.md": "```\n# Rules\n```\n\nSome text after the fence.\n\n### FR-1 Login\nx\n"})
+        self.assertEqual(self.general(root, plan, self.TICKET), "")
+
+    def test_the_reviewer_is_asked_to_check_the_result_against_these(self) -> None:
+        root, plan = self.make({"docs/srs.md": SRS_RULES})
+        text = bong_build.sources_line(plan, root, reviewer=True, ticket=self.TICKET, inline=True)
+        self.assertIn("Check the result against these.", text)
+        self.assertNotIn("Check the result against these.", bong_build.sources_line(plan, root, ticket=self.TICKET,
+                                                                                  inline=True))
+
+    def test_warm_worker_deltas_never_carry_general_sections(self) -> None:
+        for function in (bong_build.implementation_delta, bong_build.repair_delta):
+            source = inspect.getsource(function)
+            self.assertNotIn("sources_line", source)
+            self.assertNotIn("general_sections_text", source)
+
+    def test_a_real_test_brief_for_the_setup_shaped_source_names_the_rules(self) -> None:
+        self.commit("docs/srs.md", SRS_RULES)
+        text = plan_text().replace("## Tickets", "## Sources\n- docs/srs.md | current\n\n## Tickets", 1)
+        self.assertEqual(self.accept_text(text)["status"], "ok")
+        brief = self.c.ok("begin", "1-T1")["brief"]
+        self.assertIn("docs/srs.md: Rules for every requirement (lines 7-11)", brief)
+        self.assertIn("| - Every refusal raises ValueError.", brief)
+
+    def test_the_bong_plan_skill_says_where_rules_in_a_source_go(self) -> None:
+        skill = (helpers.REPO_ROOT / "skills/bong-plan/SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("Source rules for every requirement go into `docs/rules.md` (with the user's agreement) or each "
+                      "affected ticket's criteria.", skill)
+        self.assertIn("A `tdd` criterion describes something that does not work yet", skill)  # Kept: a must-keep rule.
+
+    # Part B: requirement wording.
+
+    def test_wording_of_600_characters_or_less_is_quoted_whole_without_a_mark(self) -> None:
+        text = "word " * 99 + "end."  # 500 characters
+        root, plan = self.make({"docs/spec.md": f"### FR-1 Login\n{text}\n"})
+        wording = bong_build.requirement_wording(plan, self.TICKET, root)
+        self.assertIn(f"| FR-1 (docs/spec.md, line 1): ### FR-1 Login {text}", wording)
+        self.assertNotIn("(cut;", wording)
+
+    def test_a_longer_wording_is_cut_between_words_and_says_the_line_where_it_continues(self) -> None:
+        spec = "### FR-1 Topic\n" + "alpha " * 80 + "\n" + "beta " * 80 + "\n"
+        root, plan = self.make({"docs/spec.md": spec})
+        wording = bong_build.requirement_wording(plan, self.TICKET, root)
+        self.assertIn("(cut; continues at line 3)", wording)
+        head = wording.split(" … (cut;", 1)[0].split("): ", 1)[1]
+        self.assertTrue(head.endswith("beta"))  # Cut between words: the last word shown is whole.
+        self.assertTrue(all(word in ("alpha", "beta", "###", "FR-1", "Topic") for word in head.split()))
+
+    def test_a_requirement_paragraph_is_read_whole_up_to_its_blank_line(self) -> None:
+        root, plan = self.make({"docs/srs.md": SRS_RULES})
+        wording = bong_build.requirement_wording(plan, self.TICKET, root)
+        self.assertIn("A negative number of days late, or a negative price, is refused.", wording)
+        self.assertNotIn("(cut;", wording)
+
+    def test_the_brief_cap_is_2000_bytes_and_the_requirements_left_out_are_named(self) -> None:
+        spec = "".join(f"### FR-{n} Topic\n" + "word " * 80 + "\n\n" for n in range(1, 31))
+        rows = [f"FR-{n}" for n in range(1, 31)]
+        root, plan = self.make({"docs/spec.md": spec}, rows=rows)
+        wording = bong_build.requirement_wording(plan, self.TICKET, root)
+        self.assertLessEqual(len(wording.encode("utf-8")), bong_build.REQUIREMENT_BRIEF_MAX)
+        quoted = [line.split(" (", 1)[0].removeprefix("| ") for line in wording.splitlines() if line.startswith("| ")]
+        left = wording.rsplit("more requirements are not quoted: ", 1)[1].rstrip(".\n").split(", ")
+        self.assertEqual(quoted + left, rows)
+        self.assertEqual(len(quoted), 3)  # Two thousand bytes admit three wordings of this length, not two.
+        self.assertIn(f"{len(left)} more requirements are not quoted: FR-{30 - len(left) + 1}", wording)
+
+    def test_the_note_about_many_left_out_requirements_lists_a_bounded_set_and_stays_within_the_cap(self) -> None:
+        spec = "".join(f"### FR-{n} Topic\n" + "word " * 80 + "\n\n" for n in range(1, 401))
+        root, plan = self.make({"docs/spec.md": spec}, rows=[f"FR-{n}" for n in range(1, 401)])
+        wording = bong_build.requirement_wording(plan, self.TICKET, root)
+        self.assertLessEqual(len(wording.encode("utf-8")), bong_build.REQUIREMENT_BRIEF_MAX)
+        self.assertIn("397 more requirements are not quoted: FR-4, ", wording)
+        self.assertIn(", and 339 more.", wording)  # The note names as many IDs as its own 400 bytes allow.
+
+    def test_a_plan_row_cut_says_where_the_row_continues_in_the_plan(self) -> None:
+        long_row = "plan wording " * 60
+        root, plan = self.make({"docs/plans/sub.md": f"# Plan\n\n- Requirement FR-1: {long_row.strip()} | Tickets: T1\n"},
+                               rows=())
+        plan["requirements"] = [{"id": "FR-1", "tickets": {"T1": []}, "deferred": None, "text": long_row.strip()}]
+        wording = bong_build.requirement_wording(plan, self.TICKET, root)
+        self.assertIn("| FR-1 (plan): ", wording)
+        self.assertIn("(cut; continues at line 3 of the plan)", wording)
+
+    def test_cut_wording_never_splits_a_word_and_a_single_long_word_is_kept_whole(self) -> None:
+        self.assertEqual(bong_tracker.cut_wording([(1, "word " * 30)], 30), "word word word word word word … (cut; continues at line 1)")
+        self.assertEqual(bong_tracker.cut_wording([(1, "x" * 50)], 30), "x" * 50)
+        self.assertEqual(bong_tracker.cut_wording([(1, "abcdefghij " * 10)], 25),
+                         "abcdefghij abcdefghij … (cut; continues at line 1)")
+
+
+# Round ten: five fixes from the independent review. Each fix has one test, which fails without that fix.
+class RoundTenTests(CaseTests):
+
+    TICKET = RoundNineTests.TICKET
+    make = RoundNineTests.make
+
+    def general_names(self, text: str) -> list[str]:
+        return [title for _, _, title, _ in bong_tracker.general_sections(text.splitlines())]
+
+    def test_fix1_prose_ids_setext_and_bold_headings_count_and_front_matter_is_not_read(self) -> None:
+        prose = ("# Spec\n\n### FR-1 Login\nThe user signs in.\n\n"
+                 "## Rules\n\nInvoice numbers look like INV-0001.\nErrors use the format of FR-12 in the log.\n"
+                 "P-256 is the curve.\n\n"
+                 "## Notes\n\n- FR-9: a listed requirement inside notes.\n")
+        self.assertEqual(self.general_names(prose), ["Rules"])  # Prose IDs do not exclude; a list item with an ID does.
+        setext = "# Spec\n\n### FR-1 Login\nThe user signs in.\n\nGeneral rules\n=============\n\nUse UTC.\n\nLimits\n---\n\nAt most ten.\n"
+        self.assertEqual(self.general_names(setext), ["General rules", "Limits"])
+        bold = "# Spec\n\n## Output\n\nText here.\n\n**Conventions**\n\nUse snake_case.\n"
+        self.assertEqual(self.general_names(bold), ["Output", "Conventions"])  # Under a requirement it would be nested.
+        front = ("---\n# Rules of the project\nowner: team\nstatus: draft\n---\n\n### FR-1 Login\nThe user signs in.\n\n"
+                 "## Errors\n\nNo rule here.\n")
+        self.assertEqual(self.general_names(front), ["Errors"])  # The '#' line in front matter is not a heading.
+        big = "# Spec\n\n### FR-1 Login\nThe user signs in.\n\n" + ("Lorem ipsum dolor sit amet. " * 400) + "\n"
+        root, plan = self.make({"docs/big.md": big, "docs/plain.md": big.replace("FR-1", "Login")})
+        text = bong_build.sources_line(plan, root, ticket=self.TICKET, inline=True)
+        self.assertIn("general rules, constraints and conventions, whatever their heading style", text)
+        self.assertEqual(text.count("whatever their heading style"), 2)  # Both large-document labels send the reader there.
+        self.assertNotIn("reading only those parts", text)
+
+    def test_fix2_resume_checks_each_brief_file_with_one_ticket_and_with_several(self) -> None:
+        self.assertEqual(self.accept_text(plan_text())["status"], "ok")
+        begin = self.c.ok("begin", "1-T1", "--compact")
+        path = Path(begin["brief_file"])
+        original = path.read_text(encoding="utf-8")
+        single = self.c.ok("resume", "--compact")
+        self.assertNotIn("next_by_ticket", single)  # One open ticket: the step lives in next alone.
+        self.assertNotIn("warnings", single)
+        path.write_text("wrong assignment", encoding="utf-8")
+        changed = self.c.ok("resume", "--compact")
+        self.assertEqual(changed["brief"], original)  # The inline brief comes back, with the warning, as in v10.7.0.
+        self.assertIn("Brief file missing or changed. Use the inline brief.", changed["warnings"])
+        self.assertIn("give it the exact inline brief to follow", changed["next"])
+        self.case = tb.BuildTests()  # A fresh project for several open tickets: a brief, and a ready ticket beside it.
+        self.case.setUp()
+        self.addCleanup(self.case.doCleanups)
+        accepted = self.accept_text(two_ticket_text(None))
+        self.assertEqual(accepted["status"], "ok")
+        first, second_key = f"{accepted['spec']}-T1", f"{accepted['spec']}-T2"
+        path = Path(self.c.ok("begin", first, "--compact")["brief_file"])
+        original = path.read_text(encoding="utf-8")
+        many = self.c.ok("resume", "--compact")
+        self.assertIn(second_key, many["next_by_ticket"])
+        self.assertIn(str(path), many["next_by_ticket"][first])  # Intact: the step keeps the brief's real path.
+        self.assertNotIn("inline_briefs", many)
+        path.unlink()
+        gone = self.c.ok("resume", "--compact")
+        self.assertEqual(gone["inline_briefs"], {first: original})  # A deleted brief is given inline for its ticket.
+        self.assertIn("Brief file missing or changed. Use the inline brief.", gone["warnings"])
+        self.assertIn("give it the exact inline brief to follow", gone["next_by_ticket"][first])
+
+    def test_fix3_a_check_tickets_first_handoff_is_the_full_brief_and_its_delta_says_do_not_commit(self) -> None:
+        self.assertEqual(self.accept_text(two_ticket_text(None))["status"], "ok")
+        begin = self.c.ok("begin", "1-T2", "--compact")
+        self.assertIn("Start a fresh worker", begin["next"])  # No worker has been handed a brief yet: never a resume.
+        self.assertNotIn("Resume the worker", begin["next"])
+        brief = Path(begin["brief_file"])
+        delta = brief.with_name(brief.stem + ".delta.md").read_text(encoding="utf-8")
+        self.assertIn("Do not commit.", delta)
+
+    def test_fix4_only_node_internal_names_are_dropped_and_a_project_internal_folder_stays(self) -> None:
+        text = ("Error: boom\n    at Module._compile (node:internal/modules/cjs/loader:1234:14)\n"
+                "    at listOnTimeout (internal/timers.js:569:17)\n"
+                "    at handler (internal/billing/charge.js:10:5)\n"
+                "    at run (/home/u/app/src/app.js:3:9)\n")
+        cleaned = bong_build_checks.clean_failure_text(text)
+        self.assertNotIn("node:internal", cleaned)
+        self.assertNotIn("listOnTimeout", cleaned)
+        self.assertIn("internal/billing/charge.js:10:5", cleaned)  # The project's own internal/ folder stays.
+        self.assertIn("/home/u/app/src/app.js:3:9", cleaned)
+
+    def test_fix5_a_frame_in_the_runs_own_folder_stays_unless_it_is_a_dependency(self) -> None:
+        folder = "/home/u/proj/.bong/worktrees/1-T1-a1"
+        text = ("Traceback (most recent call last):\n"
+                f'  File "{folder}/vendor/lib/python3.12/helpers.py", line 3, in helper\n    return 1\n'
+                f'  File "{folder}/.venv/lib/python3.12/site-packages/dep.py", line 2, in dep\n    return 2\n'
+                '  File "/usr/lib/python3.12/unittest/case.py", line 9, in run\n    go()\n'
+                '  File "/home/u/proj/src/calc.py", line 4, in sub\n    return 3\n'
+                "AssertionError: boom\n"
+                f"    at helper ({folder}/node_modules/lib/index.js:1:2)\n"
+                f"    at project ({folder}/src/app.js:5:6)\n")
+        cleaned = bong_build_checks.clean_failure_text(text, (folder,))
+        self.assertIn("vendor/lib/python3.12/helpers.py", cleaned)  # In the run's folder: kept, though it looks like stdlib.
+        self.assertIn("src/app.js:5:6", cleaned)
+        self.assertIn("src/calc.py", cleaned)
+        self.assertNotIn("site-packages/dep.py", cleaned)  # A dependency is dropped, in the run's folder too.
+        self.assertNotIn("node_modules/lib/index.js", cleaned)
+        self.assertNotIn("unittest/case.py", cleaned)  # Outside the run, the standard library is dropped as before.
+
+
+class RoundElevenTests(CaseTests):
+
+    def resume_both(self) -> list[dict]:
+        """The resume output with and without --compact, so every check covers both."""
+        return [self.c.ok("resume"), self.c.ok("resume", "--compact")]
+
+    def test_fix_several_open_tickets_keep_each_brief_and_delta_path_with_and_without_compact(self) -> None:
+        accepted = self.accept_text(two_ticket_text(None))
+        self.assertEqual(accepted["status"], "ok")
+        spec = accepted["spec"]
+        t1, t2 = f"{spec}-T1", f"{spec}-T2"
+        first_t1 = Path(self.c.ok("begin", t1, "--parallel", "2")["brief_file"])  # T1 stays at the test stage.
+        brief_t2 = Path(self.c.ok("begin", t2, "--parallel", "2")["brief_file"])  # T2, a check ticket, is at implement.
+        for out in self.resume_both():
+            self.assertIn(str(first_t1), out["next_by_ticket"][t1])
+            self.assertIn(str(brief_t2), out["next_by_ticket"][t2])
+        self.c.write("tests/test_calc.py", tb.TEST)
+        self.c.ok("red", t1)  # T1 moves to implement with a warm worker: a delta file beside its second brief.
+        brief_t1 = first_t1.with_name(f"{spec}-T1-a1-2.md")
+        delta = first_t1.with_name(f"{spec}-T1-a1-2.delta.md")
+        self.assertTrue(delta.is_file())
+        for out in self.resume_both():
+            steps = out["next_by_ticket"]
+            self.assertIn(str(delta), steps[t1])
+            self.assertIn(str(brief_t1), steps[t1])
+            self.assertIn(str(brief_t2), steps[t2])
+        original_t2 = brief_t2.read_text(encoding="utf-8")
+        brief_t2.unlink()
+        for out in self.resume_both():
+            steps = out["next_by_ticket"]
+            self.assertEqual(out["inline_briefs"], {t2: original_t2})  # The deleted brief goes inline, for its ticket only.
+            self.assertIn("give it the exact inline brief to follow", steps[t2])
+            self.assertIn("Brief file missing or changed. Use the inline brief.", out["warnings"])
+            self.assertIn(str(delta), steps[t1])  # The other ticket keeps its paths.
+            self.assertIn(str(brief_t1), steps[t1])
+        original_t1 = brief_t1.read_text(encoding="utf-8")
+        brief_t1.write_text("wrong assignment", encoding="utf-8")
+        for out in self.resume_both():
+            steps = out["next_by_ticket"]
+            self.assertEqual(out["inline_briefs"], {t1: original_t1, t2: original_t2})
+            self.assertIn("give it the exact inline brief to follow", steps[t1])
+            self.assertIn(str(delta), steps[t1])  # The intact delta keeps its path beside the inline brief.
+        brief_t1.write_text(original_t1, encoding="utf-8")
+        delta.unlink()
+        for out in self.resume_both():
+            steps = out["next_by_ticket"]
+            self.assertIn(f"with the brief at {brief_t1}; its delta file is missing", steps[t1])  # The brief path is given.
+            self.assertNotIn(str(delta), steps[t1])
+            self.assertIn("Delta file missing or changed; use brief_file instead.", out["warnings"])
+            self.assertEqual(out["inline_briefs"], {t2: original_t2})
+
+    def test_fix_a_fresh_worker_step_whose_delta_is_missing_keeps_its_brief_path(self) -> None:
+        accepted = self.accept_text(two_ticket_text(None))
+        self.assertEqual(accepted["status"], "ok")
+        t1, t2 = f"{accepted['spec']}-T1", f"{accepted['spec']}-T2"
+        first_t1 = Path(self.c.ok("begin", t1, "--parallel", "2")["brief_file"])
+        self.c.ok("begin", t2, "--parallel", "2")
+        self.c.write("tests/test_calc.py", tb.TEST)
+        self.c.ok("red", t1)
+        brief_t1 = first_t1.with_name(f"{accepted['spec']}-T1-a1-2.md")
+        delta = first_t1.with_name(f"{accepted['spec']}-T1-a1-2.delta.md")
+        handoff_text = f"give it the path {brief_t1} and tell it to read and follow that file"
+        with mock.patch.object(bong_build, "_can_resume_worker", return_value=False):  # T1 gets a fresh worker, though its attempt has a delta.
+            for out in self.resume_both():
+                self.assertIn(handoff_text, out["next_by_ticket"][t1])
+            delta.unlink()
+            for out in self.resume_both():
+                self.assertIn(handoff_text, out["next_by_ticket"][t1])  # The brief path survives a missing delta file.
+                self.assertIn("Delta file missing or changed; use brief_file instead.", out["warnings"])

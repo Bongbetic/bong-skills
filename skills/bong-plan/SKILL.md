@@ -31,9 +31,9 @@ L3: ask relevant `references/interview.md` tags; for standard/critical, ask abou
 Save `docs/plans/<name>.md` (`plan new`, `--greenfield` for a new project; `plan lint`) per `references/plan-format.md` & `readiness.md`. Fix lint per `fix`.
 - Header `Full tests: <one plain command for every test>` (or `none | <reason>` if approved); regression: `"full-tests"`.
 - A `tdd` criterion describes something that does not work yet; `(keeps)` only if passing. Link `(REQ-1)`; use `refactor`/`characterize` where apt.
+- Source rules for every requirement go into `docs/rules.md` (with the user's agreement) or each affected ticket's criteria.
 - UI binds `Design: docs/design.md#<screen>` that is active and current; otherwise run `bong-prototype`.
 - `Touches`: `literal:src/calc.mjs` or `glob:<dir/**>`.
-- Source IDs need a `Requirement` or `Requirements deferred:` row (`plan-format.md`); unnumbered sources: write numbered rows in their words.
 
 ## 5. Architecture review (>1 ticket)
 

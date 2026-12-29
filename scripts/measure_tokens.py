@@ -82,6 +82,11 @@ def static_pack_sizes():
     }
 
 
+def present(value):
+    """Compact output leaves out empty fields, so an empty value and a missing one compare as the same outcome."""
+    return value or None
+
+
 def fixture(scenario, compact, count):
     sys.path.insert(0, str(ROOT))
     sys.path.insert(0, str(ROOT / "tests"))
@@ -104,9 +109,9 @@ def fixture(scenario, compact, count):
         nonlocal cumulative_coord, quadratic_coord
         out = original(command, *(("--compact",) if compact else ()), *args, **kwargs)
         tries = out.get("tries") if command != "status" else None
-        outcomes.append((command, out["status"], tries, bool(out.get("warnings")), out.get("ready"),
-                         out.get("readiness"), out.get("delivered"), out.get("findings"),
-                         out.get("review", {}).get("findings"), out.get("labels")))
+        outcomes.append((command, out["status"], tries, bool(out.get("warnings")), present(out.get("ready")),
+                         present(out.get("readiness")), present(out.get("delivered")), present(out.get("findings")),
+                         present(out.get("review", {}).get("findings")), present(out.get("labels"))))
         options = {"separators": (",", ":")} if compact else {"indent": 1}
         turn_size = count(json.dumps(out, ensure_ascii=False, **options))
         sizes["coordinator"] += turn_size

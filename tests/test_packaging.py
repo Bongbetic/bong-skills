@@ -81,7 +81,14 @@ class PackageTests(unittest.TestCase):
 
     def test_template_and_reference_budgets_and_license(self) -> None:
         self.assertLessEqual(len((TEMPLATES / "AGENTS.md").read_bytes()), 2200)
-        self.assertLessEqual(len((SKILLS / "setup-bong-skills" / "references" / "protocol.md").read_bytes()), 5908)
+        # Round eight cut protocol.md from 5,625 to about 4,640 bytes; the budget follows it. Behaviour rules the first cut
+        # had dropped (re-record cost, display names, pass reuse, merge pause, release approval, gc scope) were restored,
+        # and the finish row now states pass reuse exactly (same commit, or only the plan's own documents changed).
+        self.assertLessEqual(len((SKILLS / "setup-bong-skills" / "references" / "protocol.md").read_bytes()), 4700)
+        self.assertLessEqual(len((SKILLS / "bong-plan" / "references" / "readiness.md").read_bytes()), 3700)
+        adapter = read(SKILLS / "bong-plan" / "references" / "readiness-adapters.md")
+        self.assertIn("references/readiness-adapters.md", read(SKILLS / "bong-plan" / "references" / "readiness.md"))
+        self.assertIn("\"complete\"", adapter)
         self.assertIn("Discuss before prototyping", read(TEMPLATES / "design.md"))
         self.assertIn("GPL-3.0-or-later", read(REPO_ROOT / "README.md"))
         self.assertIn("GNU GENERAL PUBLIC LICENSE", read(REPO_ROOT / "LICENSE"))

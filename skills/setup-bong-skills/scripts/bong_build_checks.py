@@ -11,6 +11,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import sysconfig
 import tempfile
 from pathlib import Path
 from xml.etree import ElementTree
@@ -337,6 +338,79 @@ def npm_sections(output: str) -> list[tuple[str, str]]:
     found = list(NPM_HEADER_RE.finditer(output))
     return [(m.group(1), output[m.start(): found[i + 1].start() if i + 1 < len(found) else len(output)])
             for i, m in enumerate(found)]
+
+
+# Frames that are not the project's: the interpreter's own standard library, installed packages, the frozen import
+# bootstrap, Node's internals, and the runner Bong writes into its own temporary folder. Other frames are project code.
+STDLIB_DIRS = tuple({os.path.normpath(path) + os.sep for path in (sysconfig.get_paths()["stdlib"],
+                                                                  sysconfig.get_paths()["platstdlib"])})
+RUNNER_FILE_RE = re.compile(r"(?:^|/)bong-run-[A-Za-z0-9_]+/runner\.py$")
+PY_STDLIB_RE = re.compile(r"/lib/python\d\.\d+/")  # Any Python install keeps its standard library here.
+RUN_CHECKOUT_RE = re.compile(r"""(?<![\w:./-])/[^\s"'()<>]*?/bong-run-[A-Za-z0-9_]+/checkout/""")
+FILE_FRAME_RE = re.compile(r'^\s*File "([^"]*)"')
+NODE_FRAME_RE = re.compile(r"^\s+at \S.*:\d+:\d+\)?\s*$")
+# Node's own modules: node:internal/ anywhere, and the internal/ names Node has used for its modules. A project's own internal/
+# folder is not in that list, so its frames stay.
+NODE_INTERNAL_RE = re.compile(r"[(\s](?:node:internal/|internal/(?:modules/|process/|main/|timers|streams/))")
+NODE_LOCATION_RE = re.compile(r"(?:\(|\bat )([^()]*?):\d+:\d+\)?\s*$")  # The file of a Node frame, before its line and column.
+RUN_DEPENDENCY_DIRS = ("/site-packages/", "/dist-packages/", "/node_modules/")
+
+
+def inside_run(path: str, folders) -> bool:
+    """True when path is in this run's own folder: its worktree, or Bong's temporary checkout form."""
+    if RUN_CHECKOUT_RE.search(path):
+        return True
+    return any(path.startswith(folder + os.sep) for folder in {os.path.normpath(f) for f in folders if f and os.path.isabs(f)})
+
+
+def non_project_file(path: str, folders=()) -> bool:
+    if inside_run(path, folders):  # A frame in the run's own folders stays, unless it is a dependency.
+        return any(part in path for part in RUN_DEPENDENCY_DIRS)
+    return (path.startswith("<frozen ") or path.startswith(STDLIB_DIRS) or PY_STDLIB_RE.search(path) is not None
+            or "/site-packages/" in path or "/dist-packages/" in path or RUNNER_FILE_RE.search(path) is not None)
+
+
+def node_frame_dropped(line: str, folders=()) -> bool:
+    location = NODE_LOCATION_RE.search(line)
+    path = location.group(1) if location else ""
+    if inside_run(path, folders):
+        return "/node_modules/" in path
+    return NODE_INTERNAL_RE.search(line) is not None
+
+
+def strip_run_folders(line: str, folders) -> str:
+    """Remove only this run's own absolute folders, and Bong's temporary checkout form, from a path. A relative path or a
+    URL has no such prefix and is left as it is."""
+    line = RUN_CHECKOUT_RE.sub("", line)
+    for folder in sorted({os.path.normpath(f) for f in folders if f and os.path.isabs(f)}, key=len, reverse=True):
+        line = re.sub(r"(?<![\w:./-])" + re.escape(folder + os.sep), "", line)
+    return line
+
+
+def clean_failure_text(text: str, folders=()) -> str:
+    """Failure text for briefs and coordinator output. Paths lose only the run's own folders (`folders`, absolute) and
+    Bong's temporary checkout form. Stack frames outside the project go with their source and caret lines: the standard
+    library, site-packages, the frozen bootstrap, Node internals and Bong's runner. Assertions, messages and project
+    frames stay, and if every frame would go, the last one stays. The full log on disk is not changed."""
+    items = []  # [is_frame, python_frame_open, lines, drop]
+    for line in (text or "").splitlines():
+        match = FILE_FRAME_RE.match(line)
+        if match:
+            items.append([True, True, [line], non_project_file(match.group(1), folders)])
+        elif NODE_FRAME_RE.match(line):
+            items.append([True, False, [line], node_frame_dropped(line, folders)])
+        elif items and items[-1][1] and line.startswith("    "):  # Source and caret lines of the Python frame above.
+            items[-1][2].append(line)
+        else:
+            items.append([False, False, [line], False])
+    frames = [item for item in items if item[0]]
+    if frames and all(item[3] for item in frames):
+        frames[-1][3] = False
+    out = []
+    for _, _, lines, drop in items:
+        if not drop:
+            out.extend(strip_run_folders(line, folders) for line in lines)
+    return "\n".join(out)
 
 
 def empty_run(returncode: int, output: str) -> str | None:

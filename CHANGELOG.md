@@ -2,6 +2,31 @@
 
 All notable changes to bong-skills are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [10.7.1] - 2026-12-29
+
+### Changed
+
+- **Smaller coordinator output:** compact output leaves out empty and default fields (for example `worker_resumable: false`, zero retry-ledger counters and empty lists). `full_tests` is kept at `green` and `finish`, and `model_menu` is always kept because its empty lists say why they are empty. Failed-try problems and red details drop frames from the standard library, site-packages, Node internals and Bong's own runner, matched by exact path, and this run's temporary checkout path only; relative paths and URLs never change. Frames inside this run's own folder stay unless they are in site-packages, dist-packages or node_modules. Assertion lines, messages, project frames and the full log stay. A file named like the runner or unittest is project code, and if every frame would drop, the last one stays.
+- **Shorter briefs:** a brief names its folder once, and its Sources line gives documents relative to that folder. Review and final briefs name their copy twice, in the work line and in the `git -C` diff command, which works from any directory; worker and repair briefs name the folder once. A source over 8 KB with no hinted section gets its size and where to look: the first line of its ticket's requirement, or a search for the ticket's requirement IDs and headings. The final review reads such a source in parts and still compares all of it.
+- **General sections of a source:** a test, implementation, repair, review or final brief names the sections of each current source that may apply to every requirement, with their lines. Rule-like headings come first, then document order, at most 8 per document and 500 bytes per brief, and the brief says how many are left out. Rule-like text of 1,200 bytes or less is quoted as data; a reviewer is asked to check the result against these. Sections the brief already inlines and `docs/rules.md` are not repeated. A source with no requirement IDs names only its rule-like headings. Warm-worker deltas never carry this, and a source with no such section adds no line.
+- **Requirement wording:** each requirement's wording is up to 600 characters (was 300) and is read through its whole paragraph, up to a blank line, heading, list item or ID line. The earlier reader stopped two lines after the heading, which cut the last sentence of REQ-121. A cut is always marked, between words, as `… (cut; continues at line N)`, and plan-row wording gets the same mark. A brief quotes up to 2,000 bytes (was 1,500), the note about left-out requirements included, and says `N more requirements are not quoted: IDs.`
+- **Warm-worker deltas:** a repair delta sends only the new problems and the stop rule. The edit and commit rules stay in the first brief the worker already has.
+- **Stopped-ticket resume:** `resume` gives the step for a single open ticket once, in `next`; with several open tickets, each step is in `next_by_ticket`.
+- **Reference files:** `setup-bong-skills/references/protocol.md` has one line per command; flags are listed by `--help`, and every behaviour rule it carried is kept. `bong-plan/references/plan-format.md` is tightened with every rule kept. The finish row says when a full-suite pass is reused: for that commit, or when only the plan's own documents changed since. `bong-plan/SKILL.md` says that rules in a source that apply to every requirement go into `docs/rules.md` (with the user's agreement) or into each affected ticket's criteria; its source-ID bullet and the unnumbered-source clause were removed, because `plan-format.md` already states both. The Playwright adapter example moved from `readiness.md` to `bong-plan/references/readiness-adapters.md`, which is read only when a non-JSON runner is wired into `checks.e2e`.
+- **Budgets:** the `protocol.md` budget is now 4,700 bytes (was 5,908), because the file is now about 4,675 bytes. The `readiness.md` budget is 3,700 bytes, and `bong-plan/SKILL.md` stays within 3,000 bytes.
+
+### Fixed
+
+- **General sections:** an ID-like token in prose (`INV-0001`, `P-256`) no longer hides a section; only a line that makes an ID a requirement does. Setext headings (text over `===` or `---`) and a line of bold text count as headings for general sections, and YAML front matter is not read. Requirement detection is unchanged. The large-document labels send the reader to general rules, constraints and conventions, whatever their heading style.
+- **Resume:** with one open ticket, `resume --compact` gives the full step in `next` again, checked against its brief and delta files. With several, each step in `next_by_ticket` is checked the same way, and a deleted or changed brief is given inline in `inline_briefs`, with the warning.
+- **Resume with several open tickets:** each step keeps its real brief and delta paths while those files are intact, with and without `--compact`. A step whose files changed or went missing keeps the paths that survive. When a delta file is missing, the step now reads "start a fresh worker with the brief at <path>; its delta file is missing".
+- **First handoff of a non-tdd ticket:** a check, characterize, refactor or inspection ticket's first handoff is its full brief, because no worker exists yet to resume. Its delta says "Do not commit." again.
+- **Failure text:** only Node's own internal modules are dropped (`node:internal/`, and the known `internal/` names of Node), so a project's own `internal/` folder stays.
+
+### Maintenance
+
+- `scripts/measure_tokens.py` compares a controller outcome with an empty value and a missing one as the same outcome, since compact output omits empty fields. Non-empty differences still fail the comparison.
+
 ## [10.7.0] - 2026-12-29
 
 ### Added

@@ -202,7 +202,7 @@ class ReadinessTests(unittest.TestCase):
         build.git(c.repo, "update-ref", "refs/heads/bong/spec-1", moved)
         status = c.ok("status", "--compact")
         self.assertEqual(status["readiness"], "STALE")
-        self.assertFalse(status["ready"])
+        self.assertFalse(status.get("ready", []))
         c.refused("begin", "1-T1", contains="Stale")
         self.assertFalse(c.state()["attempts"])
 
@@ -234,7 +234,7 @@ class ReadinessTests(unittest.TestCase):
         tip = build.git(c.repo, "rev-parse", "bong/spec-1")
         build.git(c.repo, "update-ref", "refs/heads/bong/spec-1", "HEAD")
         stale = c.ok("status", "--compact")
-        self.assertNotIn("1-T1", stale["ready"])
+        self.assertNotIn("1-T1", stale.get("ready", []))
         self.assertEqual(stale["spec"], "3")
         self.assertIn("bong/spec-1", str(stale["warnings"]))
         self.assertEqual(c.ok("status", "--ticket", "1-T1")["readiness"], "STALE")

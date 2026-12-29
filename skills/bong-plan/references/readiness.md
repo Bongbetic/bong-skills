@@ -31,15 +31,7 @@ Each of the 6 gates appears once in `checks` or `omit` (`small` may use `"omit":
 
 Supply one plain local command and `cases` mapping case IDs to criterion IDs (covering every criterion across suites). Prefer `"regression": "full-tests"`: no adapter or cases; it needs a `Full tests:` command (not `none`) and a passing full-suite run on the delivered commit. A command naming a local script (`python3 tools/x.py`, `./x.sh`) must be tracked in HEAD or allowed by a ticket's Touches, or lint and accept refuse it, naming the file. A case mismatch lists unexpected and missing names. Commands exit 0 and print **only** JSON to stdout: `{"complete":true,"cases":{"consumer":"pass"}}`. Failed, skipped, empty or incomplete reports block delivery. An existing `End-to-End Verification` section must match `checks.e2e.command`. `integration` runs before moving the last affected ticket and again on the assembled commit.
 
-Playwright and other non-JSON runners are smoke hints only, never wired raw into `checks.e2e`. Wrap them in a stdlib adapter:
-
-```python
-import json, subprocess
-r = subprocess.run(["./node_modules/.bin/playwright", "test", "--reporter=json"], capture_output=True, text=True)
-d = json.loads(r.stdout or "{}")
-c = {s["title"]: "pass" if s["ok"] else "fail" for f in d.get("suites", []) for s in f.get("specs", [])}
-print(json.dumps({"complete": r.returncode == 0 and bool(c) and all(v == "pass" for v in c.values()), "cases": c}))
-```
+Playwright and other non-JSON runners are smoke hints only, never wired raw into `checks.e2e`. Wrap them in a stdlib adapter; the example is in `references/readiness-adapters.md`.
 
 ## Performance
 

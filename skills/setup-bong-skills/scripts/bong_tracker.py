@@ -1055,15 +1055,36 @@ def source_line_ids(line: str) -> list[str]:
     return _ids_of(plain.group(1)) if plain else []
 
 
-REQUIREMENT_LINE_MAX = 300  # Characters of a source's wording shown for one requirement in a brief.
+REQUIREMENT_LINE_MAX = 600  # Characters of a source's wording shown for one requirement in a brief.
+
+
+def cut_wording(pieces: list[tuple[int, str]], limit: int, where=lambda line: f"at line {line}") -> str:
+    """Wording from (line, text) pieces joined with spaces, cut to limit characters between two words. A cut is always
+    marked with where the rest continues, as '… (cut; continues at line N)'. A single word longer than the limit is kept."""
+    full = " ".join(text for _, text in pieces)
+    if len(full) <= limit:
+        return full
+    cut = full.rfind(" ", 0, limit + 1)
+    if cut <= 0:
+        cut = full.find(" ", limit)
+    if cut == -1:
+        return full
+    rest_start = len(full) - len(full[cut:].lstrip(" "))
+    starts, offset = [], 0
+    for line, text in pieces:
+        starts.append((offset, line))
+        offset += len(text) + 1
+    line = next(line for start, line in reversed(starts) if start <= rest_start)
+    return full[:cut].rstrip() + f" … (cut; continues {where(line)})"
 
 
 def requirement_excerpts(docs: dict[str, list[str]], ids: Sequence[str],
                          skip: dict[str, list[tuple[int, int]]] | None = None) -> dict[str, tuple[str, int, str]]:
     """The best place each ID is named by a source line (see source_line_ids): {ID: (path, line, wording)}. A heading or
     a list item beats a plain line, and a plain line beats a table cell; among equals the first path and line win. The
-    wording is that line with up to two lines after it, stopping at a blank line, a heading, a new list item or a line
-    that names a requirement. After a heading, blank lines are skipped first. Cut to REQUIREMENT_LINE_MAX characters.
+    wording is that line and the rest of its paragraph, stopping at a blank line, a heading, a new list item or a line
+    that names a requirement. After a heading, blank lines are skipped first. Longer wording is cut between words to
+    REQUIREMENT_LINE_MAX characters, with a mark that says where it continues.
     Lines in a skip range (path -> [(first, last)]) are ignored, because their text is already inlined."""
     skip = skip or {}
     wanted, best = set(ids), {}
@@ -1080,17 +1101,84 @@ def requirement_excerpts(docs: dict[str, list[str]], ids: Sequence[str],
             if _HEADING_RE.match(line):
                 while start < len(raw) and not raw[start].strip():
                     start += 1
-            parts = [raw[i - 1].strip()]
-            for j in range(start, min(start + 2, len(raw))):
+            pieces = [(i, raw[i - 1].strip())]  # The paragraph under the match, up to a blank line, heading, item or ID line.
+            for j in range(start, len(raw)):
                 if (not raw[j].strip() or _HEADING_RE.match(raw[j]) or _ITEM_LEAD_RE.match(raw[j])
                         or source_line_ids(raw[j])):
                     break
-                parts.append(raw[j].strip())
-            wording = " ".join(parts)[:REQUIREMENT_LINE_MAX]
+                pieces.append((j + 1, raw[j].strip()))
+            wording = cut_wording(pieces, REQUIREMENT_LINE_MAX)
             for rid in hits:
                 if rid not in best or rank < best[rid][0]:
                     best[rid] = (rank, path, i, wording)
     return {rid: (path, i, wording) for rid, (_, path, i, wording) in best.items()}
+
+
+RULE_HEADING_RE = re.compile(r"(?i)\b(?:rules?|constraints?|general|conventions?|global|common|security|errors?|"
+                             r"non-functional|standards?|polic(?:y|ies)|assumptions?|formats?|units?)\b")
+
+
+_SETEXT_UNDERLINE_RE = re.compile(r"^ {0,3}(?:=+|-+)\s*$")
+_BOLD_LINE_RE = re.compile(r"^ {0,3}\*\*(?=\S)(.+?)(?<=\S)\*\*:?\s*$")
+GENERAL_BOLD_DEPTH = 6  # A line that is only bold text is the lowest heading level, for general sections only.
+
+
+def _front_matter_end(lines: list[str]) -> int:
+    """The index just after a YAML-style front matter block at the top of a document, or 0 when there is none."""
+    if not lines or lines[0].strip() != "---":
+        return 0
+    for j in range(1, min(len(lines), 200)):
+        if lines[j].strip() in ("---", "..."):
+            yaml_like = all(not line.strip() or line.lstrip().startswith(("#", "-")) or ":" in line or line[:1].isspace()
+                            for line in lines[1:j])
+            return j + 1 if yaml_like else 0
+    return 0
+
+
+def section_headings(lines: list[str]) -> tuple[list[str], list[tuple[int, int, str, int]]]:
+    """A document's lines with code fences and front matter blanked, and its headings for general sections as
+    (line, depth, title, underline lines). Headings are ATX (# ...), setext (text over a line of = or -) and a line that
+    is only bold text. Requirement detection reads markdown_headings, which does not change."""
+    masked = list(_masked_lines(lines))
+    for i in range(_front_matter_end(lines)):
+        masked[i] = ""
+    heads: list[tuple[int, int, str, int]] = []
+    i = 0
+    while i < len(masked):
+        line = masked[i]
+        atx = _HEADING_LINE_RE.match(line)
+        if atx:
+            heads.append((i + 1, len(atx.group(1)), atx.group(2).strip(), 0))
+        elif (line.strip() and not line.lstrip().startswith("|") and i + 1 < len(masked)
+              and _SETEXT_UNDERLINE_RE.match(masked[i + 1])):
+            heads.append((i + 1, 1 if masked[i + 1].strip().startswith("=") else 2, line.strip(), 1))
+            i += 1
+        elif (bold := _BOLD_LINE_RE.match(line)):
+            heads.append((i + 1, GENERAL_BOLD_DEPTH, bold.group(1).strip(), 0))
+        i += 1
+    return masked, heads
+
+
+def general_sections(lines: list[str]) -> list[tuple[int, int, str, bool]]:
+    """Sections that may apply to every requirement, as (first line, last line, heading, suggests rules) in document
+    order. A section has text of its own, up to the next heading of any level. It is excluded when its heading or one of
+    its lines makes a requirement ID a requirement (see source_line_ids), or when it is nested under a heading that does.
+    An ID-like token in prose, such as 'INV-0001' or 'P-256', does not exclude a section."""
+    masked, heads = section_headings(lines)
+    found: list[tuple[int, int, str, bool]] = []
+    stack: list[tuple[int, str]] = []
+    for k, (line_no, depth, title, underline) in enumerate(heads):
+        while stack and stack[-1][0] >= depth:
+            stack.pop()
+        nested = any(source_line_ids("# " + name) for _, name in stack)
+        stack.append((depth, title))
+        end = heads[k + 1][0] - 1 if k + 1 < len(heads) else len(lines)
+        body = masked[line_no + underline:end]
+        if nested or source_line_ids("# " + title) or any(source_line_ids(line) for line in body):
+            continue
+        if any(line.strip() for line in body):
+            found.append((line_no, end, title, RULE_HEADING_RE.search(title) is not None))
+    return found
 
 
 def source_ids(sources: dict[str, Path]) -> dict[str, str]:

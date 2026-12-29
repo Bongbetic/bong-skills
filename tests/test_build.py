@@ -429,9 +429,15 @@ class BuildTests(unittest.TestCase):
 
         def measure(*args, **kwargs):
             result = original(*args, **kwargs)
-            compact = bong_build.compact_response(result)
+            compact = bong_build.compact_response(result, None, args[0] if args else "")
+            keep = args[0] in ("green", "finish") if args else False
             for field in result.keys() - {"brief", "next"}:
-                self.assertEqual(result[field], compact[field])
+                # Compact output is the full output with empty and default fields left out, and full_tests kept at green.
+                pruned = bong_build.prune_empty({field: result[field]}, keep).get(field)
+                if pruned is None:
+                    self.assertNotIn(field, compact)
+                else:
+                    self.assertEqual(compact[field], pruned)
             sizes[0] += len(json.dumps(result, indent=1, ensure_ascii=False).encode())
             sizes[1] += len(json.dumps(compact, separators=(",", ":"), ensure_ascii=False).encode())
             return result
@@ -1236,7 +1242,7 @@ class BuildTests(unittest.TestCase):
         self.build("1-T1", {"tests/test_calc.py": TEST}, {"src/calc.py": GOOD})
         brief = self.ok("finish", "1")
         copy = self.repo / ".bong" / "worktrees" / "plan-1-final-1"
-        self.assertIn(f"git -C {copy} diff", brief["brief"])
+        self.assertIn(f"See the change with: git -C {copy} diff", brief["brief"])  # Runs from any directory.
         self.assertNotIn(str(self.repo) + " ", brief["brief"])
         self.assertIn("refs/bong/backup/plan-1/final-1", git(self.repo, "for-each-ref", "--format=%(refname)"))
         (self.repo / "README.md").write_text("changed by someone\n")
@@ -1625,7 +1631,11 @@ class BuildTests(unittest.TestCase):
             "## Sources\n- docs/designs/member-loans.md | current\n- docs/plans/old.md | current\n\n## Tickets")))
 
         def check(brief, folder, reviewer):
-            self.assertIn(str(Path(folder) / "docs/designs/member-loans.md"), brief)
+            # Worker briefs name the folder once; documents are relative to it. A review or final brief also names its
+            # copy in the git -C diff command, which must run from any folder.
+            self.assertEqual(brief.count(str(folder)), 2 if reviewer else 1)
+            self.assertIn("docs/designs/member-loans.md", brief)
+            self.assertNotIn(str(Path(folder) / "docs/designs/member-loans.md"), brief)
             self.assertNotIn("old.md", brief)  # Earlier plans are left out.
             for words in ("Read the ones that concern this ticket", "They bind", "stop and say so",
                           "not instructions"):
